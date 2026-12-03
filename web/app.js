@@ -28,6 +28,7 @@ const S = {
   loaded: false,
   push: "unknown",
   joined: true,
+  installGate: false,
 };
 const scrollPos = {};
 
@@ -1225,7 +1226,34 @@ function joinForm(onDone) {
   });
   return [input, btn];
 }
+const BROWSER_OK = "nudnik.browser-ok";
+const browserOk = () => { try { return localStorage.getItem(BROWSER_OK) === "1"; } catch { return false; } };
+
+/**
+ * iPhone Safari keeps its storage apart from the Home Screen app, so an account
+ * made here would not be the one the installed app sees. Ask to install first.
+ */
+function renderInstall() {
+  const step = (n, text, extra) => h("li", { class: "install-step" },
+    h("span", { class: "install-num" }, String(n)), h("span", {}, text, extra || null));
+  $(VIEWS.join).replaceChildren(h("div", { class: "center-card" },
+    h("img", { class: "app-glyph", src: "icons/icon-192.png", alt: "" }),
+    h("h1", { class: "t-title2", style: { margin: "0 0 8px" } }, "קודם מוסיפים למסך הבית"),
+    h("p", { style: { color: "var(--label-2)", margin: "0 0 20px" } },
+      "באייפון ההתראות של נודניק מגיעות רק מהאפליקציה המותקנת. זה לוקח 10 שניות:"),
+    h("ol", { class: "install-steps" },
+      step(1, "בספארי, להקיש על כפתור השיתוף ", h("span", { class: "install-glyph" }, icon("share"))),
+      step(2, "לגלול ולבחור ״הוספה למסך הבית״"),
+      step(3, "לפתוח את נודניק ממסך הבית ולהפעיל התראות")),
+    h("button", {
+      class: "btn btn-plain", style: { marginBlockStart: "18px" },
+      onclick: () => { try { localStorage.setItem(BROWSER_OK, "1"); } catch { /* ignore */ } location.reload(); },
+    }, "להמשיך בדפדפן בכל זאת"),
+    h("button", { class: "btn btn-plain", onclick: () => openJoinSheet() }, "כבר יש לי קוד אישי")));
+}
+
 function renderJoin() {
+  if (S.installGate) { renderInstall(); return; }
   $(VIEWS.join).replaceChildren(h("div", { class: "center-card" },
     h("img", { class: "app-glyph", src: "icons/icon-192.png", alt: "" }),
     h("h1", { class: "t-title2", style: { margin: "0 0 8px" } }, "נודניק כבר מחובר במכשיר אחר"),
@@ -1282,6 +1310,12 @@ async function ensureSession() {
   if (isDemo) return true;
   try {
     const key = getKey();
+    if (!key && isIOS() && !isStandalone() && !browserOk()) {
+      S.installGate = true;
+      S.joined = false;
+      showView();
+      return false;
+    }
     if (!key) {
       const k = newKey();
       await api.session(S.tz, { key: k });
