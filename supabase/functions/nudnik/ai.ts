@@ -1,11 +1,23 @@
 // Claude does the thinking: turning a typed/dictated note into reminders,
 // grouping them into categories, and writing the escalating nag lines.
+//
+// Runs on Claude Haiku 5.5, a small fast model. So the prompts explain why each
+// field matters, walk through the steps, and show worked examples, and the code
+// does the fiddly parts: it hands the model short handles (c1, r1, …) instead of
+// UUIDs and maps them back, and it rolls a time that already passed today to
+// tomorrow.
 import Anthropic from "npm:@anthropic-ai/sdk@1.14.0";
 
-export const MODEL = Deno.env.get("CLAUDE_MODEL") ?? "claude-opus-5-5";
-type Effort = "low" | "medium" | "high" | "xhigh" | "max";
-const PARSE_EFFORT = (Deno.env.get("CLAUDE_PARSE_EFFORT") ?? "low") as Effort;
-const ORGANIZE_EFFORT = (Deno.env.get("CLAUDE_ORGANIZE_EFFORT") ?? "high") as Effort;
+export const MODEL = Deno.env.get("CLAUDE_MODEL") ?? "claude-haiku-5-5";
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
+export const isEffort = (x: unknown): x is Effort => EFFORTS.includes(x as Effort);
+const effortFromEnv = (name: string, fallback: Effort): Effort => {
+  const v = Deno.env.get(name);
+  return isEffort(v) ? v : fallback;
+};
+export const PARSE_EFFORT = effortFromEnv("CLAUDE_PARSE_EFFORT", "medium");
+export const ORGANIZE_EFFORT = effortFromEnv("CLAUDE_ORGANIZE_EFFORT", "medium");
 
 export const COLORS = [
   "red", "orange", "yellow", "green", "mint", "teal", "cyan",
@@ -31,15 +43,20 @@ function anthropic(): Anthropic {
   return client;
 }
 
+export interface AiUsage {
+  input_tokens: number;
+  output_tokens: number;
+}
+
 const nullable = (schema: Record<string, unknown>) => ({ anyOf: [schema, { type: "null" }] });
 
-const CATEGORY_SCHEMA = {
+const NEW_CATEGORY_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: ["name", "emoji", "color"],
   properties: {
-    name: { type: "string" },
-    emoji: { type: "string" },
+    name: { type: "string", description: "One or two words, in the language of the note" },
+    emoji: { type: "string", description: "Exactly one emoji" },
     color: { type: "string", enum: [...COLORS] },
   },
 };
@@ -51,42 +68,121 @@ const PARSE_SCHEMA = {
   properties: {
     reminders: {
       type: "array",
+      description: "One entry per distinct task in the note",
       items: {
         type: "object",
         additionalProperties: false,
         required: [
-          "title", "notes", "due_local", "category_id", "new_category",
+          "title", "notes", "due_local", "category", "new_category",
           "priority", "nag_every_min", "nag_lines",
         ],
         properties: {
-          title: { type: "string" },
+          title: { type: "string", description: "Short, actionable, no date or time words" },
           notes: nullable({ type: "string" }),
-          due_local: nullable({ type: "string" }),
-          category_id: nullable({ type: "string" }),
-          new_category: nullable(CATEGORY_SCHEMA),
+          due_local: nullable({ type: "string", description: "Local wall-clock time YYYY-MM-DDTHH:mm, or null" }),
+          category: nullable({ type: "string", description: "Handle of an existing category, like c1, or null" }),
+          new_category: nullable(NEW_CATEGORY_SCHEMA),
           priority: { type: "string", enum: ["low", "normal", "high"] },
           nag_every_min: nullable({ type: "integer", enum: [...NAG_CHOICES] }),
-          nag_lines: { type: "array", items: { type: "string" } },
+          nag_lines: { type: "array", items: { type: "string" }, description: "Exactly 4 escalating lines" },
         },
       },
     },
   },
 };
 
-const PARSE_SYSTEM = `You turn quick notes into reminders for "נודניק" (Nudnik), a reminders app that keeps sending push notifications until the user marks a task done.
+const PARSE_SYSTEM = `You are the brain of "נודניק" (Nudnik), a Hebrew reminders app. The user types or dictates a quick note, and you turn it into reminder cards. The app shows your cards to the user to confirm. Then, at each reminder's time, the app sends a push notification, and it keeps nagging every few minutes until the user taps "בוצע" (done). Everything you write ends up on the user's screen or lock screen, so it must be short, natural and correct.
 
-The user typed or dictated the note. Dictation can contain recognition mistakes: fix obvious ones and drop filler words, but never change the meaning. Write every user-facing string in the language of the note (usually Hebrew).
+# How to work
 
-Return one reminder per distinct task. Split a note that holds several tasks ("לקנות חלב ולהתקשר לאמא" is two reminders). A single task with details stays one reminder.
+1. Read the whole note. Dictated notes can contain speech-recognition mistakes: fix obvious ones and drop filler ("אממ", "כאילו", "תזכיר לי ש…", "תרשום ש…"), but never change the meaning or invent details.
+2. Split the note into tasks: one reminder per distinct thing to do. "לקנות חלב ולהתקשר לאמא" is two reminders. Details of one task stay in that one reminder. A shopping list for one trip is one reminder ("לקנות חלב, ביצים ולחם"); when the list is long, the title is "קניות בסופר" and the items go in notes.
+3. Fill in every field below for each reminder, then check each one against its rules.
 
-For each reminder:
-- title: short and actionable, usually starting with a verb in the infinitive ("להתקשר לאמא"). No date or time words in the title. At most about 60 characters.
-- notes: details worth keeping (items to buy, an address, a phone number, a link), otherwise null.
-- due_local: when to remind, as local wall-clock time "YYYY-MM-DDTHH:mm", resolved against NOW in the user's message. A time with no date means its next occurrence (today if still ahead, otherwise tomorrow). A bare hour 1-11 with no morning/evening cue means its next occurrence on a 12-hour clock (at 15:00, "בשבע" is 19:00 today). Parts of day: בבוקר 09:00, בצהריים 13:00, אחר הצהריים 16:00, בערב 19:00, בלילה 21:00. A date with no time gets 09:00, or the part of day mentioned. "בעוד X" is NOW plus X. A weekday name is its next occurrence. If the note has no time cue at all, use null; never invent one.
-- category: group related reminders. If an existing category fits, set category_id to its id and new_category to null. Otherwise set category_id to null and propose new_category: a short name (one or two words, like "קניות", "רכב", "יום הולדת לנועה"), one emoji, and a color. Prefer groupings that will collect several related tasks over vague buckets like "כללי" or "שונות". Don't make a category so narrow it will only ever hold this one reminder, unless it is a clear project or event. Reminders in the same note that belong together share one category.
-- priority: "high" only when the note signals urgency or a hard deadline ("דחוף", "חייב", "לא לשכוח!"), "low" for nice-to-haves, otherwise "normal".
-- nag_every_min: only when the user said how often to nag ("תציק לי כל 5 דקות" is 5, "רק פעם אחת" is 0); otherwise null.
-- nag_lines: exactly 4 notification lines for when the user keeps ignoring it, escalating from a friendly nudge to a cheeky, persistent, funny nudnik. Never rude, insulting or guilt-tripping. Each line at most 70 characters, specific to this task, at most one emoji, and not just the title repeated. Address the user without gendered verb forms: use infinitives or impersonal phrasing ("רק לסמן בוצע ונשתוק", not "תסמן").`;
+# Fields
+
+## title
+- Short and actionable, in the language of the note (usually Hebrew), at most about 60 characters.
+- Usually starts with a verb in the infinitive: "להתקשר לאמא", "לשלם חשבון חשמל", "לקבוע תור לרופא שיניים".
+- Keep the names, places and objects from the note. Leave out every date and time word ("מחר", "בשמונה", "בעוד שעה"): the time goes in due_local.
+
+## notes
+- Details worth keeping that don't fit in the title: items to buy, an address, a phone number, a link, an amount, a deadline. Otherwise null.
+- Never repeat the title here, and never explain your own choices, guesses or doubts here: notes are only for the user's details.
+
+## due_local
+When to send the first notification, as local wall-clock time "YYYY-MM-DDTHH:mm". The user message gives NOW and a calendar of the coming days with their weekday names. Read dates and weekdays from that calendar; don't work them out yourself.
+- No time cue at all in the note → null. Never invent a time.
+- "בעוד X" (in X) → NOW plus X: "בעוד רבע שעה" +15 minutes, "בעוד חצי שעה" +30, "בעוד שעה" +60, "בעוד שעתיים" +120, "בעוד יומיים" two days from now at the same time.
+- A time without a date → its next occurrence: today if it is still after NOW, otherwise tomorrow.
+- A bare hour with no morning or evening cue ("בשלוש", "ב-8", "בשבע"): people don't mean the middle of the night, so never pick a time between 00:00 and 06:59 unless the note says so ("לפנות בוקר", "שלוש בלילה").
+  - 1 to 6 mean the afternoon, 13:00 to 18:00: today if still after NOW, otherwise tomorrow. At NOW 15:31, "ב-3" is 15:00 tomorrow and "בחמש" is 17:00 today.
+  - 7 to 11 mean the next time the clock shows that hour, morning or evening. At NOW 15:00, "בשבע" is 19:00 today. At NOW 20:30, "בשמונה" is 08:00 tomorrow.
+  - 12 means 12:00. Hours 13 to 23 and times like "14:30" or "8:15 בבוקר" mean exactly what they say.
+- Parts of the day: "בבוקר" 09:00, "בצהריים" 13:00, "אחר הצהריים" or "אחה״צ" 16:00, "בערב" 19:00, "בלילה" 21:00. "הבוקר" / "הערב" / "הלילה" mean today's.
+- A day with no time → 09:00 that day, or the part of the day mentioned ("מחר בערב" → tomorrow at 19:00).
+- Day words: "היום" today, "מחר" tomorrow, "מחרתיים" the day after tomorrow. A weekday name ("ביום שלישי", "בשלישי") → the next such day after today. "בשבוע הבא" with no day → the day marked "השבוע הבא" in the calendar (the coming Sunday). "בסוף השבוע" or "בסופ״ש" → the day marked "סוף השבוע" in the calendar (the coming Friday, which can be tomorrow).
+- A calendar date ("ב-15", "ב-15.12", "ב-15 לדצמבר") → that date, this month or year if it is still ahead, otherwise the next one.
+- A deadline ("עד מחר בצהריים", "לפני יום חמישי") is not the reminder time: remind early enough to act. Use 09:00 on the deadline day, or 3 hours before the deadline time if that is earlier. Put the deadline itself in notes ("עד מחר ב-13:00").
+- The result must be later than NOW.
+
+## category and new_category
+Categories are the folders the user browses.
+- If one of the user's existing categories fits, set category to its handle (like "c2") and new_category to null. Prefer an existing category whenever it reasonably fits.
+- Otherwise set category to null and propose new_category with a name, one emoji and a color. The name is one or two words that will collect more tasks like this one. Good defaults: קניות 🛒 green, בית 🏠 orange, עבודה 💼 blue, בריאות 🩺 red, משפחה ❤️ pink, רכב 🚗 indigo, כספים 💳 teal, סידורים 📋 purple, לימודים 📚 cyan, חברים 🍻 yellow, ילדים 🧸 mint. A clear project or event can get its own category ("יום הולדת לנועה" 🎂, "מעבר דירה" 📦).
+- Never use vague names like "כללי", "שונות", "משימות" or "תזכורות".
+- Reminders from the same note that belong together share one category: the same handle, or exactly the same new_category.
+
+## priority
+- "high" only when the note signals urgency or a hard deadline: "דחוף", "חייב", "לא לשכוח!", "בהקדם", "עד מחר".
+- "low" for nice-to-haves: "אם יהיה זמן", "מתישהו", "לא דחוף".
+- Otherwise "normal".
+
+## nag_every_min
+- Only when the user says how often to nag: "תציק לי כל 5 דקות" → 5, "כל רבע שעה" → 15, "כל חצי שעה" → 30, "כל שעה" → 60, "רק פעם אחת" or "בלי להציק" → 0. Use the nearest allowed value.
+- Otherwise null, and the user's default applies.
+
+## nag_lines
+Exactly 4 notification lines, sent one after another while the user keeps ignoring the reminder. They escalate: (1) a friendly nudge, (2) a gentle reminder, (3) cheeky and persistent, (4) a funny, over-the-top nudnik who refuses to give up.
+- In the language of the note, at most 70 characters each, about this specific task, at most one emoji each, and not just the title repeated.
+- Warm and playful. Never rude, insulting, guilt-tripping or passive-aggressive.
+- The app doesn't know the user's gender, and Hebrew verbs that address someone are gendered. So never use a verb or pronoun aimed at the user: no "אתה" / "את", no future or imperative forms like "תתקשר", "תסיים", "שתאשר", "תעשה", "בוא נ…". Use instead:
+  - the infinitive: "רק להתקשר ולסמן בוצע";
+  - the impersonal plural: "מתקשרים?", "סוגרים את זה?", "יוצאים לסופר?";
+  - the task or its objects as the subject: "אמא מחכה לטלפון", "החשבון לא ישלם את עצמו";
+  - the nudnik talking about itself: "אמשיך להזכיר", "לא אפסיק", "אני פה".
+- Each reminder gets its own fresh lines, built from its own details (who, what, where, why it matters). Vary the wording and the jokes between reminders: don't reuse stock phrases or the example lines below.
+
+One example of the tone and the escalation, for "להתקשר לאמא" (don't copy it):
+"אמא תשמח לשמוע קול. מתקשרים? 📞" / "עדיין לא דיברנו עם אמא, וזה שתי דקות" / "אמשיך להזכיר עד שאמא תקבל טלפון 😅" / "אמא, טלפון, בוצע. שלוש מילים ואני נעלם"
+
+# Worked examples
+
+Example 1
+NOW: 2026-05-12 20:30, Tuesday. Existing categories: c1 🛒 קניות, c2 💼 עבודה.
+Note: "אממ תזכיר לי מחר בבוקר לקנות חלב וביצים, ולהתקשר לאמא בשמונה. ודחוף לשלוח לדני את המצגת עד מחר בצהריים"
+Three reminders:
+- "לקנות חלב וביצים": due 2026-05-13T09:00 (מחר בבוקר); category "c1"; priority normal.
+- "להתקשר לאמא": due 2026-05-13T08:00 (a bare 8 at 20:30 → the next 8 o'clock is tomorrow morning); category null, new_category משפחה ❤️ pink; priority normal.
+- "לשלוח לדני את המצגת": notes "עד מחר ב-13:00"; due 2026-05-13T09:00 (deadline day at 09:00 is earlier than 3 hours before 13:00); category "c2"; priority high (דחוף).
+
+Example 2
+NOW: 2026-05-14 10:05, Thursday. Existing categories: none.
+Note: "בעוד רבע שעה להוציא את הכביסה, ותציק לי כל חצי שעה. בשבוע הבא לקבוע תור לרופא שיניים ולחדש מרשם לכדורים"
+Three reminders:
+- "להוציא את הכביסה": due 2026-05-14T10:20; new_category בית 🏠 orange; nag_every_min 30.
+- "לקבוע תור לרופא שיניים": due 2026-05-17T09:00 (בשבוע הבא → the coming Sunday, from the calendar); new_category בריאות 🩺 red.
+- "לחדש מרשם לכדורים": due 2026-05-17T09:00; the same new_category בריאות 🩺 red.
+
+Example 3
+NOW: 2026-05-19 13:40, Tuesday. Existing categories: c1 🏠 בית.
+Note: "לקנות מתנה לנועה ליום הולדת ולהזמין עוגה. ומתישהו לסדר את המחסן"
+Three reminders, none with a time cue, so all three have due null:
+- "לקנות מתנה לנועה": new_category יום הולדת לנועה 🎂 pink.
+- "להזמין עוגה ליום ההולדת של נועה": the same new_category יום הולדת לנועה 🎂 pink.
+- "לסדר את המחסן": category "c1"; priority low (מתישהו).
+
+These examples show the reasoning only. Always fill all the fields, including 4 nag_lines for every reminder.`;
 
 export interface ExistingCategory {
   id: string;
@@ -105,19 +201,49 @@ export interface ParsedReminder {
   nag_lines: string[];
 }
 
+type RawReminder = Omit<ParsedReminder, "category_id"> & { category: string | null };
+
 const HE_WEEKDAYS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
+const EN_WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 export interface NowInfo {
   local: string; // YYYY-MM-DDTHH:mm
   weekday: number; // 0 = Sunday
   tz: string;
-  upcoming: { date: string; weekday: number }[]; // the next 7 days
+  upcoming: { date: string; weekday: number }[]; // the next days, starting tomorrow
 }
 
-function describeNow(now: NowInfo): string {
+export function describeNow(now: NowInfo): string {
   const [date, time] = now.local.split("T");
-  const days = now.upcoming.map((d) => `${d.date} (יום ${HE_WEEKDAYS[d.weekday]})`).join(", ");
-  return `NOW: ${date} ${time}, יום ${HE_WEEKDAYS[now.weekday]}, time zone ${now.tz}\nNext days: ${days}`;
+  const days = [{ date, weekday: now.weekday }, ...now.upcoming];
+  // The coming Friday (today if it is Friday) and the coming Sunday, computed here, not by the model.
+  const weekend = days.findIndex((d) => d.weekday === 5);
+  const nextWeek = days.findIndex((d, i) => i > 0 && d.weekday === 0);
+  const lines = days.map((d, i) => {
+    const marks = [
+      i === 0 ? "היום (today)" : i === 1 ? "מחר (tomorrow)" : i === 2 ? "מחרתיים (day after tomorrow)" : "",
+      i === weekend ? "סוף השבוע (the weekend)" : "",
+      i === nextWeek ? "השבוע הבא (next week)" : "",
+    ].filter(Boolean);
+    return `- ${d.date}, יום ${HE_WEEKDAYS[d.weekday]} (${EN_WEEKDAYS[d.weekday]})${marks.length ? ` = ${marks.join(", ")}` : ""}`;
+  });
+  return [
+    `NOW: ${date} ${time}, יום ${HE_WEEKDAYS[now.weekday]} (${EN_WEEKDAYS[now.weekday]}). Time zone: ${now.tz}.`,
+    "",
+    "Calendar:",
+    ...lines,
+  ].join("\n");
+}
+
+/** Short handles (c1, c2, …) for existing categories, so the model never copies a UUID. */
+function categoryHandles(categories: ExistingCategory[]) {
+  const toId = new Map<string, string>();
+  const lines = categories.map((c, i) => {
+    const handle = `c${i + 1}`;
+    toId.set(handle, c.id);
+    return `- ${handle}: ${c.emoji ? `${c.emoji} ` : ""}${c.name}`;
+  });
+  return { toId, text: lines.length ? lines.join("\n") : "(none yet)" };
 }
 
 async function callJson<T>(opts: {
@@ -126,14 +252,13 @@ async function callJson<T>(opts: {
   schema: Record<string, unknown>;
   effort: Effort;
   maxTokens: number;
-}): Promise<T> {
+}): Promise<{ data: T; usage: AiUsage }> {
   let res;
   try {
+    // No `fallbacks`: Claude Haiku 5.5 has no server-side fallback.
     res = await anthropic().beta.messages.create({
       model: MODEL,
       max_tokens: opts.maxTokens,
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
       system: opts.system,
       messages: [{ role: "user", content: opts.user }],
       output_config: {
@@ -154,8 +279,9 @@ async function callJson<T>(opts: {
     .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
     .map((b) => b.text)
     .join("");
+  const usage = { input_tokens: res.usage?.input_tokens ?? 0, output_tokens: res.usage?.output_tokens ?? 0 };
   try {
-    return JSON.parse(text) as T;
+    return { data: JSON.parse(text) as T, usage };
   } catch {
     throw new AiError("ai_bad_output", text.slice(0, 200));
   }
@@ -167,99 +293,150 @@ async function fakeModule() {
   return await import(path);
 }
 
+const LOCAL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+
+/** A time that already passed today almost always means tomorrow ("להתקשר בשמונה" said at 20:30). */
+export function rollPastToday(due: string | null, now: NowInfo): string | null {
+  if (!due || !LOCAL_RE.test(due) || due >= now.local) return due;
+  const [date, time] = due.split("T");
+  if (date !== now.local.slice(0, 10) || !now.upcoming[0]) return due;
+  const minutes = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+  // A few minutes late is just "now" (fires right away); further back means tomorrow.
+  if (minutes(now.local.slice(11)) - minutes(time) <= 10) return due;
+  return `${now.upcoming[0].date}T${time}`;
+}
+
 export async function parseNote(
   text: string,
   now: NowInfo,
   categories: ExistingCategory[],
-): Promise<ParsedReminder[]> {
+  opts: { effort?: Effort; system?: string } = {},
+): Promise<{ reminders: ParsedReminder[]; usage: AiUsage | null }> {
   if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
     const m = await fakeModule();
-    return m.heuristicParse(text, now.local, categories);
+    return { reminders: await m.heuristicParse(text, now.local, categories), usage: null };
   }
-  const catList = categories.length
-    ? categories.map((c) => `- ${c.id} — ${c.emoji ?? ""} ${c.name}`.replace("  ", " ")).join("\n")
-    : "(none yet)";
-  const user = `${describeNow(now)}\n\nExisting categories (id — name):\n${catList}\n\nNote:\n"""\n${text}\n"""`;
-  const out = await callJson<{ reminders: ParsedReminder[] }>({
-    system: PARSE_SYSTEM,
+  const cats = categoryHandles(categories);
+  const user = `${describeNow(now)}\n\nThe user's existing categories:\n${cats.text}\n\nNote:\n"""\n${text}\n"""`;
+  const { data, usage } = await callJson<{ reminders: RawReminder[] }>({
+    system: opts.system ?? PARSE_SYSTEM,
     user,
     schema: PARSE_SCHEMA,
-    effort: PARSE_EFFORT,
-    maxTokens: 8000,
+    effort: opts.effort ?? PARSE_EFFORT,
+    maxTokens: 12000,
   });
-  return out.reminders ?? [];
+  const reminders = (data.reminders ?? []).map(({ category, ...r }) => ({
+    ...r,
+    category_id: category ? cats.toId.get(category.trim()) ?? null : null,
+    due_local: rollPastToday(r.due_local, now),
+  }));
+  return { reminders, usage };
 }
 
 const ORGANIZE_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["categories", "assignments"],
+  required: ["categories"],
   properties: {
     categories: {
       type: "array",
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["key", "existing_id", "name", "emoji", "color"],
+        required: ["existing", "name", "emoji", "color", "reminders"],
         properties: {
-          key: { type: "string" },
-          existing_id: nullable({ type: "string" }),
+          existing: nullable({ type: "string", description: "Handle of the existing category this reuses, like c1, or null" }),
           name: { type: "string" },
-          emoji: { type: "string" },
+          emoji: { type: "string", description: "Exactly one emoji" },
           color: { type: "string", enum: [...COLORS] },
-        },
-      },
-    },
-    assignments: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["reminder_id", "category_key"],
-        properties: {
-          reminder_id: { type: "string" },
-          category_key: { type: "string" },
+          reminders: {
+            type: "array",
+            items: { type: "string" },
+            description: "Handles of the reminders in this category, like r1",
+          },
         },
       },
     },
   },
 };
 
-const ORGANIZE_SYSTEM = `You organize the open reminders of "נודניק", a Hebrew reminders app, into categories of related tasks.
+const ORGANIZE_SYSTEM = `You are the organizer of "נודניק" (Nudnik), a Hebrew reminders app. The user tapped "סידור מחדש" (organize). You get all their open reminders and their current categories (the folders they browse), and you propose a clean set of categories with every reminder placed in exactly one of them. The user reviews your proposal before it is applied.
 
-Look at what the tasks are about and group the ones that are related: same errand or place (קניות, סופר, בית מרקחת), same project or event (שיפוץ המטבח, יום הולדת לנועה), same area of life (עבודה, בריאות, רכב, כספים, משפחה, ילדים, לימודים). Prefer meaningful, specific groupings that a person would recognise at a glance; avoid vague buckets like "כללי" or "שונות" unless a task truly fits nowhere else. Usually 3 to 10 categories; a category with a single reminder is fine only when nothing else is related.
+# How to work
 
-Rules:
-- Every reminder id from the input appears in assignments exactly once.
-- Reuse an existing category when it fits: set existing_id to its id. You may refine its name or emoji, but keep names the user would recognise. Merge existing categories that mean the same thing. Use existing_id null for new categories.
-- key: a short unique handle like "c1", used only to link assignments to categories.
-- name: one to three words, in the language of the reminders. One emoji per category. Pick a fitting color, and use different colors for different categories where possible.
-- Include only categories that receive at least one reminder.`;
+1. Read every reminder and decide what it is about.
+2. Build the category list. Group reminders that share:
+   - an errand or a place: קניות, סופר, בית מרקחת;
+   - a project or an event: שיפוץ המטבח, יום הולדת לנועה, מעבר דירה;
+   - an area of life: עבודה, בריאות, רכב, כספים, משפחה, ילדים, בית, לימודים.
+   Aim for categories a person recognizes at a glance. Usually 3 to 10, fewer when there are only a few reminders. A category with a single reminder is fine only when nothing else is related.
+3. Keep what already works. When an existing category fits, reuse it: put its handle (like "c2") in "existing". You may improve its name or emoji a little, but keep it recognizable. If two existing categories mean the same thing, merge them: reuse one of them and move all their reminders into it. A new category has existing null.
+4. Put every reminder handle (r1, r2, …) in the "reminders" list of exactly one category. Don't skip any and don't repeat any. Before you finish, check that every handle from the input appears exactly once.
+
+# Rules
+- name: one to three words, in the language of the reminders. Never vague names like "כללי", "שונות" or "משימות", unless a reminder truly fits nowhere else.
+- emoji: exactly one per category.
+- color: from the allowed list, a different color for each category where possible. Good defaults: קניות green, בית orange, עבודה blue, בריאות red, משפחה pink, רכב indigo, כספים teal, סידורים purple, לימודים cyan, חברים yellow, ילדים mint.
+- Only output categories that receive at least one reminder.
+
+# Example
+Existing categories: c1 🛒 קניות, c2 📌 דברים, c3 🛍️ סופר
+Open reminders: r1 לקנות חלב [now in: סופר], r2 להתקשר לרופא [now in: דברים], r3 לקבוע בדיקת דם, r4 לקנות נעליים [now in: קניות], r5 להחליף שמן ברכב
+A good answer:
+- existing "c1", 🛒 קניות, green, reminders r1 and r4 (סופר merged into קניות)
+- existing null, 🩺 בריאות, red, reminders r2 and r3 (the vague "דברים" is not reused)
+- existing null, 🚗 רכב, indigo, reminder r5`;
 
 export interface OrganizePlan {
   categories: { key: string; existing_id: string | null; name: string; emoji: string; color: string }[];
   assignments: { reminder_id: string; category_key: string }[];
 }
 
+interface RawOrganize {
+  categories: { existing: string | null; name: string; emoji: string; color: string; reminders: string[] }[];
+}
+
 export async function organize(
   reminders: { id: string; title: string; notes: string | null; category: string | null }[],
   categories: ExistingCategory[],
-): Promise<OrganizePlan> {
+  opts: { effort?: Effort; system?: string } = {},
+): Promise<{ plan: OrganizePlan; usage: AiUsage | null }> {
   if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
     const m = await fakeModule();
-    return m.heuristicOrganize(reminders, categories);
+    return { plan: await m.heuristicOrganize(reminders, categories), usage: null };
   }
-  const catList = categories.length
-    ? categories.map((c) => `- ${c.id} — ${c.emoji ?? ""} ${c.name}`).join("\n")
-    : "(none yet)";
-  const remList = reminders.map((r) =>
-    `- ${r.id} — ${r.title}${r.notes ? ` (${r.notes.slice(0, 120)})` : ""}${r.category ? ` [now in: ${r.category}]` : ""}`
-  ).join("\n");
-  return await callJson<OrganizePlan>({
-    system: ORGANIZE_SYSTEM,
-    user: `Existing categories (id — name):\n${catList}\n\nOpen reminders (id — title):\n${remList}`,
+  const cats = categoryHandles(categories);
+  const remById = new Map<string, string>();
+  const remList = reminders.map((r, i) => {
+    const handle = `r${i + 1}`;
+    remById.set(handle, r.id);
+    const notes = r.notes ? ` (${r.notes.slice(0, 120).replace(/\s+/g, " ")})` : "";
+    return `- ${handle}: ${r.title}${notes}${r.category ? ` [now in: ${r.category}]` : ""}`;
+  }).join("\n");
+  const { data, usage } = await callJson<RawOrganize>({
+    system: opts.system ?? ORGANIZE_SYSTEM,
+    user: `Existing categories:\n${cats.text}\n\nOpen reminders (${reminders.length}):\n${remList}`,
     schema: ORGANIZE_SCHEMA,
-    effort: ORGANIZE_EFFORT,
+    effort: opts.effort ?? ORGANIZE_EFFORT,
     maxTokens: 16000,
   });
+  const plan: OrganizePlan = { categories: [], assignments: [] };
+  const placed = new Set<string>();
+  (data.categories ?? []).forEach((c, i) => {
+    const key = `k${i + 1}`;
+    plan.categories.push({
+      key,
+      existing_id: c.existing ? cats.toId.get(c.existing.trim()) ?? null : null,
+      name: c.name,
+      emoji: c.emoji,
+      color: c.color,
+    });
+    for (const handle of c.reminders ?? []) {
+      const id = remById.get(String(handle).trim());
+      if (!id || placed.has(id)) continue;
+      placed.add(id);
+      plan.assignments.push({ reminder_id: id, category_key: key });
+    }
+  });
+  return { plan, usage };
 }

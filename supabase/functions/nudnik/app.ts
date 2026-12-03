@@ -11,10 +11,11 @@
 //   PUT  /settings
 //   POST /transcribe             audio -> text (needs OPENAI_API_KEY or GROQ_API_KEY)
 //   POST /tick                   cron: send due nags + morning summaries
+//   POST /ai-check               diagnostics: run the parser/organizer on sample input (cron secret)
 import { db, type Sql } from "./db.ts";
 import {
-  AiError, aiConfigured, COLORS, MODEL, NAG_CHOICES, organize, parseNote,
-  type OrganizePlan,
+  AiError, aiConfigured, COLORS, isEffort, MODEL, NAG_CHOICES, ORGANIZE_EFFORT, organize, PARSE_EFFORT,
+  parseNote, type OrganizePlan,
 } from "./ai.ts";
 import { isAllowedPushEndpoint, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
@@ -151,11 +152,10 @@ async function countAiCall(sql: Sql, user: User) {
   if (row.ai_calls > limit) throw new HttpError(429, "ai_daily_limit");
 }
 
-function nowInfo(tz: string) {
-  const now = new Date();
+function nowInfo(tz: string, now = new Date()) {
   const p = partsInTz(now, tz);
   const today = localDateStr(now, tz);
-  const upcoming = Array.from({ length: 7 }, (_, i) => {
+  const upcoming = Array.from({ length: 14 }, (_, i) => {
     const date = addDays(today, i + 1);
     return { date, weekday: (p.weekday + i + 1) % 7 };
   });
@@ -251,7 +251,7 @@ async function routeParse(sql: Sql, req: Request, user: User) {
   await countAiCall(sql, user);
   const categories = await userCategories(sql, user.id);
   const known = new Set(categories.map((c) => c.id));
-  const parsed = await parseNote(
+  const { reminders: parsed } = await parseNote(
     text,
     nowInfo(tz),
     categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
@@ -423,7 +423,7 @@ async function routeOrganize(sql: Sql, user: User) {
     where user_id = ${user.id} and done_at is null
     order by created_at desc limit 150`;
   if (reminders.length === 0) return json({ plan: { categories: [], assignments: [] } });
-  const plan = await organize(
+  const { plan } = await organize(
     reminders.map((r) => ({
       id: r.id,
       title: r.title,
@@ -725,6 +725,45 @@ async function sendSummaries(sql: Sql, now: Date) {
   return count;
 }
 
+async function requireCronSecret(sql: Sql, req: Request) {
+  const [row] = await sql`select value from nudnik.config where key = 'cron_secret'`;
+  const given = req.headers.get("x-cron-secret") ?? "";
+  if (!row || given.length < 32 || given !== row.value) throw new HttpError(401, "bad_secret");
+}
+
+// Runs the parser or the organizer on sample input, without an account, so the
+// prompts can be checked against the live model. Guarded by the cron secret.
+async function routeAiCheck(sql: Sql, req: Request) {
+  await requireCronSecret(sql, req);
+  if (!aiConfigured()) throw new HttpError(503, "ai_unavailable");
+  const b = await body(req);
+  const tz = isValidTz(b.tz) ? b.tz : "Asia/Jerusalem";
+  const effort = isEffort(b.effort) ? b.effort : undefined;
+  const system = str(b.system, 40000) ?? undefined; // try a prompt change before deploying it
+  const categories = (Array.isArray(b.categories) ? b.categories : []).slice(0, 50).map((c: any, i: number) => ({
+    id: str(c?.id, 64) ?? `cat-${i + 1}`,
+    name: str(c?.name, 40) ?? "",
+    emoji: str(c?.emoji, 16),
+  }));
+  const started = Date.now();
+  const meta = { model: MODEL, defaults: { parse: PARSE_EFFORT, organize: ORGANIZE_EFFORT } };
+  if (b.mode === "organize") {
+    const reminders = (Array.isArray(b.reminders) ? b.reminders : []).slice(0, 150).map((r: any, i: number) => ({
+      id: str(r?.id, 64) ?? `rem-${i + 1}`,
+      title: str(r?.title, 300) ?? "",
+      notes: str(r?.notes, 2000),
+      category: str(r?.category, 40),
+    }));
+    const out = await organize(reminders, categories, { effort, system });
+    return json({ ...meta, ms: Date.now() - started, ...out });
+  }
+  const text = str(b.text, 4000);
+  if (!text) throw new HttpError(400, "bad_request", "text is required");
+  const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
+  const out = await parseNote(text, now, categories, { effort, system });
+  return json({ ...meta, now: now.local, ms: Date.now() - started, ...out });
+}
+
 // ---------------------------------------------------------------- router
 
 export async function handle(req: Request): Promise<Response> {
@@ -746,11 +785,10 @@ export async function handle(req: Request): Promise<Response> {
     }
     if (path === "/health") return json({ ok: true });
     if (path === "/tick" && m === "POST") {
-      const [row] = await sql`select value from nudnik.config where key = 'cron_secret'`;
-      const given = req.headers.get("x-cron-secret") ?? "";
-      if (!row || given.length < 32 || given !== row.value) throw new HttpError(401, "bad_secret");
+      await requireCronSecret(sql, req);
       return json(await runTick(sql));
     }
+    if (path === "/ai-check" && m === "POST") return await routeAiCheck(sql, req);
     if (path === "/session" && m === "POST") return await routeSession(sql, req);
 
     const user = await authUser(sql, req);
