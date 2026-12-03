@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>5 · נודניק עם אופי</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Secular+One&family=Rubik:wght@400;500;600;700;800&family=Noto+Color+Emoji&display=swap">
+<style>
+  body { --board-accent: #111; --board-bg: #F3E9D2; }
+  .b { --cream: #FFF4DC; --ink: #141414; --y: #FFD23F; --pink: #FF8DBF; --blue: #7FA6FF; --green: #5FE0A6; --orange: #FF9A52; --purple: #BC9BFF; --red: #FF4B3E; --mint: #8EE8DA;
+    background: var(--cream); color: var(--ink); font-family: "Rubik", "Noto Color Emoji", sans-serif; }
+  .b .emo { font-family: "Noto Color Emoji"; }
+  .b .disp { font-family: "Secular One", sans-serif; font-weight: 400; }
+  .b .wrap { position: absolute; inset: 54px 0 0; padding: 0 18px; }
+  .b .bx { border: 2.5px solid var(--ink); box-shadow: 4px 4px 0 var(--ink); }
+  .b .top { display: flex; justify-content: space-between; align-items: center; padding-top: 10px; }
+  .b .logo { display: flex; align-items: center; gap: 8px; font: 400 30px/1 "Secular One"; }
+  .b .logo svg { inline-size: 34px; block-size: 38px; }
+  .b .sq { inline-size: 46px; block-size: 46px; border-radius: 14px; background: #fff; display: grid; place-items: center; font-size: 21px; }
+  .b .sq .i { stroke-width: 2.4; }
+  .b .hey { display: flex; align-items: flex-end; gap: 10px; margin-top: 16px; }
+  .b .hey svg.m { inline-size: 92px; block-size: 102px; flex: none; }
+  .b .bubble { position: relative; flex: 1; background: #fff; border-radius: 22px; padding: 12px 14px; font: 500 16px/1.4 "Rubik"; margin-bottom: 30px; }
+  .b .bubble::after { content: ""; position: absolute; inset-block-end: 14px; inset-inline-start: -13px; inline-size: 18px; block-size: 18px; background: #fff;
+    border-inline-start: 2.5px solid var(--ink); border-block-end: 2.5px solid var(--ink); transform: rotate(-45deg); }
+  .b .bubble b { font-weight: 700; }
+  .b .score { display: flex; align-items: center; gap: 10px; margin: 0 0 16px; padding: 10px 12px; border-radius: 16px; background: #fff; }
+  .b .score .lb { font: 400 17px "Secular One"; white-space: nowrap; }
+  .b .track { flex: 1; block-size: 18px; border: 2.5px solid var(--ink); border-radius: 99px; background: #fff; overflow: hidden; }
+  .b .track i { display: block; block-size: 100%; inline-size: 40%; border-inline-end: 2.5px solid var(--ink);
+    background: repeating-linear-gradient(-45deg, var(--green) 0 8px, #3CCB8B 8px 16px); }
+  .b .card { position: relative; display: flex; align-items: center; gap: 12px; padding: 13px 14px; border-radius: 20px; background: var(--c); margin-bottom: 14px; }
+  .b .cb { inline-size: 30px; block-size: 30px; border-radius: 10px; border: 2.5px solid var(--ink); background: #fff; flex: none; }
+  .b .card .t { font: 700 17.5px/1.25 "Rubik"; }
+  .b .card .meta { display: flex; gap: 6px; align-items: center; margin-top: 6px; font: 500 13.5px "Rubik"; }
+  .b .pill { display: inline-flex; align-items: center; gap: 4px; background: var(--ink); color: #fff; font: 600 13px/1 "Rubik"; padding: 5px 9px; border-radius: 99px; }
+  .b .pill .i { font-size: 12px; stroke-width: 2.6; }
+  .b .pill.w { background: #fff; color: var(--ink); box-shadow: inset 0 0 0 2px var(--ink); }
+  .b .burst { position: absolute; inset-inline-end: -10px; inset-block-start: -18px; inline-size: 86px; block-size: 86px; display: grid; place-items: center; text-align: center;
+    font: 400 13px/1.05 "Secular One"; color: #fff; rotate: 12deg; filter: drop-shadow(2.5px 2.5px 0 var(--ink)); }
+  .b .burst::before { content: ""; position: absolute; inset: 0; background: var(--ink); clip-path: var(--star); }
+  .b .burst::after { content: ""; position: absolute; inset: 3px; background: var(--red); clip-path: var(--star); }
+  .b .burst span { position: relative; z-index: 1; }
+  .b .burst big { display: block; font-size: 22px; }
+  .b .tagx { position: absolute; inset-inline-end: 12px; inset-block-start: -11px; rotate: -6deg; background: var(--y); font: 400 13px/1 "Secular One"; padding: 5px 9px 4px; border-radius: 8px; border: 2px solid var(--ink); }
+  .b .dock { position: absolute; inset-inline: 18px; inset-block-end: 32px; display: flex; gap: 12px; z-index: 5; }
+  .b .rec { flex: 1; block-size: 64px; border-radius: 22px; background: var(--y); display: flex; align-items: center; justify-content: center; gap: 10px; font: 400 21px/1 "Secular One"; }
+  .b .rec .i { font-size: 24px; stroke-width: 2.4; }
+  .b .dock .sq { inline-size: 64px; block-size: 64px; border-radius: 22px; font-size: 26px; }
+  .b .fade { position: absolute; inset-inline: 0; inset-block-end: 0; block-size: 130px; background: linear-gradient(to top, var(--cream) 45%, rgba(255,244,220,0)); z-index: 4; }
+
+  /* voice */
+  .b .listen { display: flex; flex-direction: column; align-items: center; margin-top: 8px; }
+  .b .listen .bubble { margin: 0 0 18px; text-align: center; flex: none; inline-size: 100%; }
+  .b .listen .bubble::after { inset-block-end: -12px; inset-inline-start: calc(50% - 9px); transform: rotate(45deg); }
+  .b .listen svg.m { inline-size: 130px; block-size: 144px; }
+  .b .said { margin-top: 16px; background: #fff; border-radius: 20px; padding: 14px 16px; font: 500 21px/1.45 "Rubik"; }
+  .b .said .soft { color: #A59E8C; }
+  .b .said .when { background: var(--y); border-radius: 6px; padding: 0 4px; box-shadow: inset 0 -2px 0 rgba(0,0,0,.15); }
+  .b .new { display: flex; flex-direction: column; gap: 14px; margin-top: 22px; }
+  .b .new .card { margin: 0; }
+  .b .vdock { position: absolute; inset-inline: 18px; inset-block-end: 32px; display: flex; gap: 12px; }
+  .b .stop { block-size: 64px; padding-inline: 22px; border-radius: 22px; background: var(--red); color: #fff; display: flex; align-items: center; gap: 10px; font: 400 20px/1 "Secular One"; }
+  .b .stop i { inline-size: 18px; block-size: 18px; background: #fff; border-radius: 4px; border: 2px solid var(--ink); }
+  .b .save { flex: 1; block-size: 64px; border-radius: 22px; background: var(--ink); color: #fff; display: grid; place-items: center; font: 400 20px/1 "Secular One"; box-shadow: 4px 4px 0 #FFD23F, 4px 4px 0 2.5px var(--ink); }
+  .b .timer { display: inline-flex; align-items: center; gap: 6px; font: 600 15px "Rubik"; }
+  .b .timer i { inline-size: 10px; block-size: 10px; border-radius: 50%; background: var(--red); border: 2px solid var(--ink); }
+
+  /* categories */
+  .b h1.disp { font-size: 34px; line-height: 1; margin: 16px 0 6px; }
+  .b .subl { font: 500 15px "Rubik"; color: #5E584B; margin: 0 0 16px; }
+  .b .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .b .tile { position: relative; border-radius: 22px; background: var(--c); padding: 14px; min-block-size: 132px; display: flex; flex-direction: column; }
+  .b .tile .ic { inline-size: 44px; block-size: 44px; border-radius: 14px; background: #fff; border: 2.5px solid var(--ink); display: grid; place-items: center; font-size: 22px; }
+  .b .tile .ic .i { stroke-width: 2.3; }
+  .b .tile .nm { font: 400 21px/1 "Secular One"; margin-top: auto; padding-top: 12px; }
+  .b .tile .ct { font: 500 14px "Rubik"; margin-top: 4px; }
+  .b .tile .num { position: absolute; inset-inline-end: 14px; inset-block-start: 10px; font: 400 40px/1 "Secular One"; }
+  .b .tile .tagx { inset-block-start: auto; inset-block-end: -15px; inset-inline-end: 10px; background: var(--red); color: #fff; }
+  .b .peek { position: absolute; inset-inline-start: 18px; inset-block-end: 112px; display: flex; align-items: flex-end; gap: 8px; z-index: 6; }
+  .b .peek svg { inline-size: 64px; block-size: 72px; }
+  .b .peek .bubble { margin: 0 0 26px; font-size: 14.5px; padding: 9px 12px; flex: none; }
+</style>
+</head>
+<body class="board">
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <g id="bell-body">
+      <circle cx="50" cy="13" r="7" fill="#FFD23F" stroke="#141414" stroke-width="4"/>
+      <circle cx="50" cy="92" r="8" fill="#FF8DBF" stroke="#141414" stroke-width="4"/>
+      <path d="M50 19C30 19 23 37 23 55v15l-9 14h72l-9-14V55c0-18-7-36-27-36z" fill="#FFD23F" stroke="#141414" stroke-width="4" stroke-linejoin="round"/>
+      <path d="M33 33c3-5 7-7 11-8" stroke="#fff" stroke-width="4" fill="none" stroke-linecap="round" opacity=".8"/>
+    </g>
+  </defs>
+</svg>
+<header class="board-head">
+  <div class="board-num">5</div>
+  <div>
+    <h1 class="board-title">נודניק עם אופי</h1>
+    <p class="board-sub">האפליקציה היא דמות: פעמון חצוף שמדבר איתך ומתעצבן כשמתעלמים ממנו. צבעים חזקים ומדבקות.</p>
+  </div>
+  <div class="swatches"><em>Secular One + Rubik<br>צבעים חזקים</em><span style="background:#FFF4DC"></span><span style="background:#FFD23F"></span><span style="background:#FF8DBF"></span><span style="background:#5FE0A6"></span><span style="background:#141414"></span></div>
+</header>
+<div class="phones">
+
+<!-- Home -->
+<div class="shot"><div class="phone b">
+  <div class="wrap">
+    <div class="top">
+      <div class="logo"><svg viewBox="0 0 100 104"><use href="#bell-body"/><circle cx="40" cy="55" r="5" fill="#141414"/><circle cx="60" cy="55" r="5" fill="#141414"/><path d="M42 69q8 6 16 0" stroke="#141414" stroke-width="4" fill="none" stroke-linecap="round"/></svg>נודניק</div>
+      <span class="sq bx"><svg class="i"><use href="#i-grid"/></svg></span>
+    </div>
+    <div class="hey">
+      <svg class="m" viewBox="0 0 100 110" style="overflow:visible">
+        <path d="M7 34q-6 14 0 28M-2 28q-9 20 0 40" stroke="#141414" stroke-width="4" fill="none" stroke-linecap="round"/>
+        <path d="M93 34q6 14 0 28M102 28q9 20 0 40" stroke="#141414" stroke-width="4" fill="none" stroke-linecap="round"/>
+        <g transform="rotate(-8 50 55)"><use href="#bell-body"/>
+        <circle cx="39" cy="55" r="5.5" fill="#141414"/><circle cx="61" cy="55" r="5.5" fill="#141414"/><circle cx="40.6" cy="53.4" r="1.8" fill="#fff"/><circle cx="62.6" cy="53.4" r="1.8" fill="#fff"/>
+        <path d="M31 43l13 5M69 43l-13 5" stroke="#141414" stroke-width="4.5" stroke-linecap="round"/>
+        <path d="M41 72q9-7 18 0" stroke="#141414" stroke-width="4" fill="none" stroke-linecap="round"/>
+        <ellipse cx="30" cy="65" rx="4.5" ry="2.8" fill="#FF8DBF"/><ellipse cx="70" cy="65" rx="4.5" ry="2.8" fill="#FF8DBF"/></g>
+      </svg>
+      <div class="bubble bx"><b>נו?!</b> אמא מחכה מ־12:00. זאת כבר הפעם השישית שאני מזכיר <span class="emo">😤</span></div>
+    </div>
+    <div class="score bx"><span class="lb">היום</span><span class="track"><i></i></span><span class="lb">2/5</span></div>
+    <div class="card bx" style="--c:var(--pink)"><span class="cb"></span><div><div class="t">להתקשר לאמא</div><div class="meta"><span class="pill"><svg class="i"><use href="#i-clock"/></svg>12:00</span>משפחה</div></div>
+      <span class="burst"><span>נדנדתי<big>6</big>פעמים</span></span></div>
+    <div class="card bx" style="--c:var(--green)"><span class="cb"></span><div><div class="t">לשלם ארנונה</div><div class="meta"><span class="pill"><svg class="i"><use href="#i-clock"/></svg>16:00</span>כספים</div></div>
+      <span class="tagx">חשוב!</span></div>
+    <div class="card bx" style="--c:var(--orange)"><span class="cb"></span><div><div class="t">לקנות חלב, לחם וגבינה</div><div class="meta"><span class="pill"><svg class="i"><use href="#i-clock"/></svg>18:30</span>קניות</div></div></div>
+    <div class="card bx" style="--c:var(--blue)"><span class="cb"></span><div><div class="t">לשלוח הצעת מחיר ללקוח</div><div class="meta"><span class="pill w">מחר 09:00</span>עבודה</div></div></div>
+  </div>
+  <div class="fade"></div>
+  <div class="dock"><span class="rec bx"><svg class="i"><use href="#i-mic"/></svg>להקליט תזכורת</span><span class="sq bx"><svg class="i"><use href="#i-plus"/></svg></span></div>
+</div><div class="caption">בית</div></div>
+
+<!-- Voice -->
+<div class="shot"><div class="phone b">
+  <div class="wrap">
+    <div class="top"><span class="sq bx"><svg class="i"><use href="#i-x"/></svg></span><span class="timer"><i></i>מקליט 0:07</span><span class="sq bx"><svg class="i"><use href="#i-kbd"/></svg></span></div>
+    <div class="listen">
+      <div class="bubble bx" style="margin-top:16px">אני מקשיב! <span class="emo">👂</span> אפשר להגיד הכל בבת אחת, אני כבר אפצל</div>
+      <svg class="m" viewBox="0 0 100 110" style="overflow:visible">
+        <path d="M4 40q-5 12 0 24M-6 33q-9 19 0 38" stroke="#141414" stroke-width="4" fill="none" stroke-linecap="round"/>
+        <path d="M96 40q5 12 0 24M106 33q9 19 0 38" stroke="#141414" stroke-width="4" fill="none" stroke-linecap="round"/>
+        <use href="#bell-body"/>
+        <path d="M32 44q6-6 12-1M56 43q6-5 12 1" stroke="#141414" stroke-width="4" fill="none" stroke-linecap="round"/>
+        <circle cx="39" cy="55" r="5.5" fill="#141414"/><circle cx="61" cy="55" r="5.5" fill="#141414"/><circle cx="40.6" cy="53.4" r="1.8" fill="#fff"/><circle cx="62.6" cy="53.4" r="1.8" fill="#fff"/>
+        <path d="M39 66q11 14 22 0z" fill="#141414" stroke="#141414" stroke-width="3" stroke-linejoin="round"/><path d="M45 71q5 4 10 0" fill="#FF6B8B"/>
+        <ellipse cx="30" cy="65" rx="4.5" ry="2.8" fill="#FF8DBF"/><ellipse cx="70" cy="65" rx="4.5" ry="2.8" fill="#FF8DBF"/>
+      </svg>
+    </div>
+    <div class="said bx"><span class="when">מחר בשמונה בערב</span> להתקשר לסבתא ולקנות פרחים <span class="soft">בדרך…</span></div>
+    <div class="new">
+      <div class="card bx" style="--c:var(--pink); rotate:-1.2deg"><span class="cb"></span><div><div class="t">להתקשר לסבתא</div><div class="meta"><span class="pill">מחר 20:00</span>משפחה</div></div><span class="tagx">חדש!</span></div>
+      <div class="card bx" style="--c:var(--orange); rotate:1deg"><span class="cb"></span><div><div class="t">לקנות פרחים</div><div class="meta"><span class="pill">מחר 19:30</span>קניות · בדרך לסבתא</div></div><span class="tagx">חדש!</span></div>
+    </div>
+  </div>
+  <div class="vdock"><span class="stop bx"><i></i>לעצור</span><span class="save">לשמור את שתיהן</span></div>
+</div><div class="caption">הוספה בקול</div></div>
+
+<!-- Categories -->
+<div class="shot"><div class="phone b">
+  <div class="wrap">
+    <div class="top"><div class="logo" style="font-size:22px"><svg viewBox="0 0 100 104" style="inline-size:28px;block-size:30px"><use href="#bell-body"/><circle cx="40" cy="55" r="5" fill="#141414"/><circle cx="60" cy="55" r="5" fill="#141414"/><path d="M42 69q8 6 16 0" stroke="#141414" stroke-width="4" fill="none" stroke-linecap="round"/></svg>נודניק</div><span class="sq bx"><svg class="i"><use href="#i-search"/></svg></span></div>
+    <h1 class="disp">קטגוריות</h1>
+    <p class="subl">Claude סידר לבד. אפשר לגרור תזכורת לקטגוריה אחרת.</p>
+    <div class="grid">
+      <div class="tile bx" style="--c:var(--pink)"><span class="ic"><svg class="i"><use href="#i-heart"/></svg></span><span class="num">2</span><span class="nm">משפחה</span><span class="ct">הבא: אמא</span><span class="tagx">נדנדתי 6 פעמים</span></div>
+      <div class="tile bx" style="--c:var(--green)"><span class="ic"><svg class="i"><use href="#i-card"/></svg></span><span class="num">3</span><span class="nm">כספים</span><span class="ct">הבא: ארנונה 16:00</span></div>
+      <div class="tile bx" style="--c:var(--orange)"><span class="ic"><svg class="i"><use href="#i-cart"/></svg></span><span class="num">4</span><span class="nm">קניות</span><span class="ct">הבא: חלב 18:30</span></div>
+      <div class="tile bx" style="--c:var(--blue)"><span class="ic"><svg class="i"><use href="#i-bag"/></svg></span><span class="num">5</span><span class="nm">עבודה</span><span class="ct">הבא: מחר 09:00</span></div>
+      <div class="tile bx" style="--c:var(--purple)"><span class="ic"><svg class="i"><use href="#i-box"/></svg></span><span class="num">2</span><span class="nm">סידורים</span><span class="ct">הבא: מחר 10:00</span></div>
+      <div class="tile bx" style="--c:var(--mint)"><span class="ic"><svg class="i"><use href="#i-car"/></svg></span><span class="num">1</span><span class="nm">רכב</span><span class="ct">טסט ביום ראשון</span></div>
+    </div>
+  </div>
+  <div class="fade"></div>
+  <div class="peek"><svg viewBox="0 0 100 110"><use href="#bell-body"/><circle cx="39" cy="55" r="5" fill="#141414"/><circle cx="61" cy="55" r="5" fill="#141414"/><path d="M30 49l18-1M52 48l18 1" stroke="#141414" stroke-width="7" stroke-linecap="round"/><path d="M41 69q9 7 18 0" stroke="#141414" stroke-width="4" fill="none" stroke-linecap="round"/></svg><div class="bubble bx">סידרתי לבד 7 קטגוריות <span class="emo">😎</span></div></div>
+  <div class="dock"><span class="rec bx"><svg class="i"><use href="#i-mic"/></svg>להקליט תזכורת</span><span class="sq bx"><svg class="i"><use href="#i-plus"/></svg></span></div>
+</div><div class="caption">קטגוריות</div></div>
+
+</div>
+<script>
+  // 14-point starburst for the nag sticker
+  const pts = []; const N = 14;
+  for (let k = 0; k < N * 2; k++) { const a = (Math.PI * k) / N - Math.PI / 2; const r = k % 2 ? 38 : 50;
+    pts.push(`${(50 + r * Math.cos(a)).toFixed(1)}% ${(50 + r * Math.sin(a)).toFixed(1)}%`); }
+  document.documentElement.style.setProperty("--star", `polygon(${pts.join(",")})`);
+</script>
+<script src="frame.js"></script>
+</body>
+</html>

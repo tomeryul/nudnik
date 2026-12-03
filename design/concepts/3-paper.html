@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>3 · פתקים</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Frank+Ruhl+Libre:wght@500;700;900&family=Assistant:wght@400;500;600;700&family=Gveret+Levin&display=swap">
+<style>
+  body { --board-accent: #D3412E; --board-bg: #E7DFD2; }
+  .p { --paper: #F4EDE0; --ink: #2B2620; --ink2: #7D7366; --blue: #2648A8; --red: #D3412E; --rule: #C9D6EE;
+    background-color: var(--paper); color: var(--ink); font-family: "Assistant", sans-serif;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .35 0 0 0 0 .28 0 0 0 0 .2 0 0 0 .07 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
+  .p .hand { font-family: "Gveret Levin", cursive; }
+  .p .wrap { position: absolute; inset: 54px 0 0; padding: 0 20px; }
+  .p .head { display: flex; align-items: flex-end; justify-content: space-between; padding-top: 14px; }
+  .p h1 { margin: 0; font: 900 42px/1 "Frank Ruhl Libre", serif; }
+  .p .head .hand { font-size: 26px; color: var(--blue); margin-inline-start: 10px; }
+  .p .pbtn { inline-size: 44px; block-size: 44px; border-radius: 50%; display: grid; place-items: center; font-size: 20px; color: var(--ink);
+    background: #FBF7EF; box-shadow: 0 1px 0 rgba(255,255,255,.8) inset, 0 1px 3px rgba(60,40,20,.18); }
+  .p .label { font: 700 13px "Assistant"; letter-spacing: .02em; color: var(--ink2); margin: 22px 2px 10px; display: flex; align-items: center; gap: 6px; }
+  .p .fridge { position: relative; block-size: 196px; }
+  .p .sticky { position: absolute; padding: 26px 16px 14px; box-shadow: 0 1px 1px rgba(0,0,0,.06), 0 10px 18px -8px rgba(60,40,20,.35); }
+  .p .sticky::before { content: ""; position: absolute; inset-block-start: -10px; left: 50%; translate: -50% 0; inline-size: 74px; block-size: 24px;
+    background: rgba(236,225,196,.78); box-shadow: 0 1px 2px rgba(0,0,0,.08); rotate: -3deg; }
+  .p .s1 { inset-inline-start: 0; inline-size: 214px; block-size: 182px; background: #FFE47A; rotate: -2.5deg; }
+  .p .s2 { inset-inline-end: 0; inset-block-start: 18px; inline-size: 140px; block-size: 150px; background: #FFC9D3; rotate: 3deg; }
+  .p .s1 .hand { font-size: 33px; line-height: 1.05; }
+  .p .s1 .time { font-size: 24px; color: var(--ink2); }
+  .p .s1 .nagged { font-size: 19px; line-height: 1.1; color: var(--red); margin-top: 8px; display: inline-block; white-space: nowrap; }
+  .p .stamp { position: absolute; inset-inline-end: 14px; inset-block-start: 98px; rotate: -10deg; font: 800 15px/1 "Assistant"; color: var(--red);
+    border: 2.5px solid var(--red); border-radius: 6px; padding: 5px 8px 4px; opacity: .85; letter-spacing: .04em; }
+  .p .s2 .hand { font-size: 27px; line-height: 1.05; }
+  .p .s2 .time { font-size: 22px; color: var(--ink2); }
+  .p .bang { color: var(--red); }
+  .p .book { position: relative; margin-top: 18px; background: #FFFDF7; border-radius: 4px 4px 18px 18px; padding: 10px 52px 14px 16px;
+    background-image: linear-gradient(transparent 39px, var(--rule) 39px, var(--rule) 40px); background-size: 100% 40px; background-position: 0 10px;
+    box-shadow: 0 1px 2px rgba(60,40,20,.12), 0 8px 18px -12px rgba(60,40,20,.3); }
+  .p .book::before { content: ""; position: absolute; inset-block: 0; inset-inline-start: 40px; border-inline-start: 1.5px solid #EBA59B; }
+  .p .ln { block-size: 40px; display: flex; align-items: center; gap: 10px; font: 500 17px "Assistant"; position: relative; }
+  .p .ln .box { inline-size: 18px; block-size: 18px; border: 1.8px solid var(--ink); border-radius: 50% 45% 50% 40%; flex: none; }
+  .p .ln .t { flex: 1; }
+  .p .ln .hand { font-size: 22px; color: var(--blue); }
+  .p .ln.done .t { color: var(--ink2); }
+  .p .ln.done .t s { text-decoration: none; background: linear-gradient(transparent 52%, var(--blue) 52%, var(--blue) 60%, transparent 60%); color: var(--ink2); }
+  .p .ln.done .box { border-color: var(--ink2); position: relative; }
+  .p .ln.done .box::after { content: "✓"; position: absolute; inset: -9px -4px 0 0; font: 400 26px/1 "Gveret Levin"; color: var(--blue); }
+  .p .ln.h { font: 400 25px "Gveret Levin"; color: var(--red); }
+  .p .bot { position: absolute; inset-inline: 18px; inset-block-end: 30px; display: flex; align-items: center; gap: 12px; z-index: 5; }
+  .p .write { flex: 1; block-size: 60px; border-radius: 99px; background: #FBF7EF; display: flex; align-items: center; gap: 10px; padding-inline: 20px;
+    font: 400 24px "Gveret Levin"; color: var(--ink2); box-shadow: 0 1px 0 #fff inset, 0 6px 16px rgba(60,40,20,.2); }
+  .p .write .i { font-size: 18px; color: var(--ink); }
+  .p .inkmic { inline-size: 64px; block-size: 64px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 26px; background: var(--blue);
+    box-shadow: inset 0 0 0 4px var(--blue), inset 0 0 0 5.5px rgba(255,255,255,.55), 0 8px 16px rgba(38,72,168,.35); }
+  .p .fade { position: absolute; inset-inline: 0; inset-block-end: 0; block-size: 130px; background: linear-gradient(to top, var(--paper) 40%, rgba(244,237,224,0)); z-index: 4; }
+
+  /* voice */
+  .p .pad { position: relative; margin-top: 18px; background: #FFF4A8; border-radius: 0 0 6px 6px; padding: 30px 52px 18px 16px; min-block-size: 230px;
+    background-image: linear-gradient(transparent 41px, #B9CBEA 41px, #B9CBEA 42px); background-size: 100% 42px; background-position: 0 22px;
+    box-shadow: 0 10px 20px -10px rgba(60,40,20,.35); }
+  .p .pad::before { content: ""; position: absolute; inset-block: 0; inset-inline-start: 38px; inline-size: 4px; border-inline: 1px solid #E79A8C; }
+  .p .pad .bind { position: absolute; inset-inline: 0; inset-block-start: -14px; block-size: 18px; background: #8A3B2C; border-radius: 4px 4px 0 0;
+    background-image: radial-gradient(circle at 50% 70%, #5a2318 3px, transparent 3.5px); background-size: 26px 18px; }
+  .p .pad .hand { font-size: 31px; line-height: 42px; color: var(--blue); }
+  .p .pad .soft { opacity: .4; }
+  .p .pad .cur { display: inline-block; inline-size: 2px; block-size: 30px; background: var(--blue); vertical-align: -6px; }
+  .p .cards { display: flex; gap: 12px; margin-top: 4px; }
+  .p .idx { flex: 1; background: #FFFEFA; padding: 12px 12px 12px; border-radius: 3px; position: relative;
+    background-image: linear-gradient(#E9A096, #E9A096), linear-gradient(transparent 29px, #D4E0F3 29px, #D4E0F3 30px);
+    background-size: 100% 2px, 100% 30px; background-repeat: no-repeat, repeat; background-position: 0 40px, 0 42px;
+    box-shadow: 0 1px 2px rgba(0,0,0,.08), 0 10px 18px -10px rgba(60,40,20,.4); }
+  .p .idx .hand.tt { font-size: 25px; line-height: 30px; display: block; block-size: 30px; }
+  .p .idx .when { font: 600 14px/30px "Assistant"; margin-top: 10px; display: flex; align-items: center; gap: 5px; }
+  .p .idx .when .i { font-size: 14px; color: var(--ink2); }
+  .p .cat { display: inline-block; font: 700 12.5px/1 "Assistant"; border: 2px solid var(--c); color: var(--c); padding: 4px 7px 3px; border-radius: 5px; rotate: -4deg; margin-top: 6px; letter-spacing: .02em; }
+  .p .rec { position: absolute; inset-inline: 0; inset-block-end: 34px; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .p .recrow { display: flex; align-items: center; gap: 26px; }
+  .p .redmic { inline-size: 84px; block-size: 84px; border-radius: 50%; background: var(--red); display: grid; place-items: center;
+    box-shadow: inset 0 0 0 5px var(--red), inset 0 0 0 7px rgba(255,255,255,.6), 0 0 0 10px rgba(211,65,46,.12), 0 10px 20px rgba(211,65,46,.35); }
+  .p .redmic span { inline-size: 26px; block-size: 26px; background: #fff; border-radius: 6px; }
+  .p .rec .hand { font-size: 23px; color: var(--ink2); }
+
+  /* drawers */
+  .p .drawers { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 14px; margin-top: 22px; }
+  .p .fold { position: relative; block-size: 132px; }
+  .p .fold .back { position: absolute; inset: 12px 0 0; border-radius: 6px 14px 14px 14px; background: var(--d); }
+  .p .fold .tab { position: absolute; inset-block-start: 0; inset-inline-start: 0; inline-size: 66px; block-size: 26px; border-radius: 10px 10px 0 0; background: var(--d); }
+  .p .fold .sheet1, .p .fold .sheet2 { position: absolute; inset-inline: 12px 14px; inset-block-start: 22px; block-size: 70px; background: #FFFEF9; border-radius: 2px;
+    box-shadow: 0 0 0 .5px rgba(0,0,0,.06); }
+  .p .fold .sheet1 { rotate: -3deg; background: #FFF6C4; }
+  .p .fold .sheet2 { rotate: 2deg; inset-block-start: 24px; padding: 3px 8px; font: 400 17px/1.1 "Gveret Levin"; color: var(--blue); overflow: hidden; }
+  .p .fold .front { position: absolute; inset: 48px 0 0; border-radius: 12px; background: var(--c); padding: 11px 13px; display: flex; flex-direction: column; justify-content: space-between;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 4px 10px -6px rgba(60,40,20,.4); }
+  .p .fold .name { font: 700 19px/1 "Frank Ruhl Libre", serif; }
+  .p .fold .cnt { display: flex; align-items: center; justify-content: space-between; font: 400 21px/1 "Gveret Levin"; color: rgba(43,38,32,.7); }
+  .p .fold .cnt .late { font: 700 12px/1 "Assistant"; color: #fff; background: var(--red); border-radius: 99px; padding: 4px 7px; }
+  .p .fold.add { border: 2px dashed #BFB3A1; border-radius: 14px; display: grid; place-items: center; text-align: center; font: 400 22px/1.15 "Gveret Levin"; color: var(--ink2); }
+</style>
+</head>
+<body class="board">
+<header class="board-head">
+  <div class="board-num">3</div>
+  <div>
+    <h1 class="board-title">פתקים</h1>
+    <p class="board-sub">כמו המקרר בבית: מה שדחוף נתלה כפתק צהוב, כל השאר במחברת. כתב יד, נייר ומגירות במקום רשימות.</p>
+  </div>
+  <div class="swatches"><em>Frank Ruhl · Gveret Levin<br>נייר ודיו</em><span style="background:#F4EDE0"></span><span style="background:#FFE47A"></span><span style="background:#2648A8"></span><span style="background:#D3412E"></span></div>
+</header>
+<div class="phones">
+
+<!-- Home -->
+<div class="shot"><div class="phone p">
+  <div class="wrap">
+    <div class="head"><div style="display:flex;align-items:baseline"><h1>היום</h1><span class="hand">חמישי, 3.12</span></div><span class="pbtn"><svg class="i"><use href="#i-folder"/></svg></span></div>
+    <div class="label"><svg class="i"><use href="#i-bell-ring"/></svg>על המקרר</div>
+    <div class="fridge">
+      <div class="sticky s1"><div class="hand">להתקשר<br>לאמא!</div><div class="hand time">12:00</div><span class="hand nagged">הזכרתי 6 פעמים</span><span class="stamp">באיחור</span></div>
+      <div class="sticky s2"><div class="hand">לשלם<br>ארנונה <span class="bang">!!</span></div><div class="hand time">היום 16:00</div></div>
+    </div>
+    <div class="book">
+      <div class="ln h">עוד היום</div>
+      <div class="ln"><span class="box"></span><span class="t">לקנות חלב, לחם וגבינה</span><span class="hand">18:30</span></div>
+      <div class="ln done"><span class="box"></span><span class="t"><s>להוציא את הכלב</s></span></div>
+      <div class="ln done"><span class="box"></span><span class="t"><s>מייל לרואה החשבון</s></span></div>
+      <div class="ln h">מחר</div>
+      <div class="ln"><span class="box"></span><span class="t">לשלוח הצעת מחיר ללקוח</span><span class="hand">9:00</span></div>
+      <div class="ln"><span class="box"></span><span class="t">לאסוף את החבילה מהדואר</span><span class="hand">10:00</span></div>
+    </div>
+  </div>
+  <div class="fade"></div>
+  <div class="bot"><div class="write"><svg class="i"><use href="#i-pen"/></svg>לכתוב פתק…</div><span class="inkmic"><svg class="i"><use href="#i-mic"/></svg></span></div>
+</div><div class="caption">בית</div></div>
+
+<!-- Voice -->
+<div class="shot"><div class="phone p">
+  <div class="wrap">
+    <div class="head"><h1 style="font-size:34px">פתק חדש</h1><span class="pbtn"><svg class="i"><use href="#i-x"/></svg></span></div>
+    <div class="pad"><div class="bind"></div><span class="hand">מחר בשמונה בערב להתקשר לסבתא ולקנות פרחים <span class="soft">בדרך</span></span><span class="cur"></span></div>
+    <div class="label" style="margin-top:22px"><svg class="i" style="color:var(--blue)"><use href="#i-spark"/></svg>Claude קרא ופיצל לשני פתקים</div>
+    <div class="cards">
+      <div class="idx" style="rotate:-1.5deg"><span class="hand tt">להתקשר לסבתא</span><div class="when"><svg class="i"><use href="#i-clock"/></svg>מחר, 20:00</div><span class="cat" style="--c:#C2416B">משפחה</span></div>
+      <div class="idx" style="rotate:1.8deg; margin-top:8px"><span class="hand tt">לקנות פרחים</span><div class="when"><svg class="i"><use href="#i-clock"/></svg>מחר, 19:30</div><span class="cat" style="--c:#3D7A35">קניות</span></div>
+    </div>
+  </div>
+  <div class="rec"><div class="recrow"><span class="pbtn"><svg class="i"><use href="#i-kbd"/></svg></span><span class="redmic"><span></span></span><span class="pbtn" style="background:var(--ink);color:#fff"><svg class="i"><use href="#i-check"/></svg></span></div>
+    <span class="hand">מקליט… 0:07</span></div>
+</div><div class="caption">הוספה בקול</div></div>
+
+<!-- Drawers -->
+<div class="shot"><div class="phone p">
+  <div class="wrap">
+    <div class="head"><div style="display:flex;align-items:baseline"><h1>מגירות</h1><span class="hand">Claude מסדר לבד</span></div><span class="pbtn"><svg class="i"><use href="#i-search"/></svg></span></div>
+    <div class="drawers">
+      <div class="fold" style="--c:#F6B7BD; --d:#E79AA2"><div class="tab"></div><div class="back"></div><div class="sheet1"></div><div class="sheet2">להתקשר לאמא</div>
+        <div class="front"><span class="name">משפחה</span><span class="cnt">2 פתקים<span class="late">באיחור</span></span></div></div>
+      <div class="fold" style="--c:#C9E3B5; --d:#AECF97"><div class="tab"></div><div class="back"></div><div class="sheet1"></div><div class="sheet2">לשלם ארנונה</div>
+        <div class="front"><span class="name">כספים</span><span class="cnt">3 פתקים</span></div></div>
+      <div class="fold" style="--c:#F7D58E; --d:#E8BE65"><div class="tab"></div><div class="back"></div><div class="sheet1"></div><div class="sheet2">חלב, לחם, גבינה</div>
+        <div class="front"><span class="name">קניות</span><span class="cnt">4 פתקים</span></div></div>
+      <div class="fold" style="--c:#BFD3F2; --d:#9DB8E3"><div class="tab"></div><div class="back"></div><div class="sheet1"></div><div class="sheet2">הצעת מחיר</div>
+        <div class="front"><span class="name">עבודה</span><span class="cnt">5 פתקים</span></div></div>
+      <div class="fold" style="--c:#D8CBEE; --d:#BFAEE0"><div class="tab"></div><div class="back"></div><div class="sheet1"></div><div class="sheet2">חבילה מהדואר</div>
+        <div class="front"><span class="name">סידורים</span><span class="cnt">2 פתקים</span></div></div>
+      <div class="fold" style="--c:#E6D3B3; --d:#D2B98F"><div class="tab"></div><div class="back"></div><div class="sheet1"></div><div class="sheet2">טסט, יום א׳</div>
+        <div class="front"><span class="name">רכב</span><span class="cnt">פתק אחד</span></div></div>
+      <div class="fold" style="--c:#BFE6DF; --d:#98D3C8"><div class="tab"></div><div class="back"></div><div class="sheet1"></div><div class="sheet2">רופא שיניים</div>
+        <div class="front"><span class="name">בריאות</span><span class="cnt">פתק אחד</span></div></div>
+      <div class="fold add">מגירה<br>חדשה +</div>
+    </div>
+  </div>
+  <div class="fade"></div>
+  <div class="bot"><div class="write"><svg class="i"><use href="#i-pen"/></svg>לכתוב פתק…</div><span class="inkmic"><svg class="i"><use href="#i-mic"/></svg></span></div>
+</div><div class="caption">מגירות (קטגוריות)</div></div>
+
+</div>
+<script src="frame.js"></script>
+</body>
+</html>

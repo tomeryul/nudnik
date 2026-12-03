@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>4 · לילה</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  body { --board-accent: #7C5CFF; --board-bg: #E4E2EE; }
+  .n { --bg: #07070C; --fg: #F5F5F7; --fg2: rgba(235,235,245,.62); --fg3: rgba(235,235,245,.34); --glass: rgba(255,255,255,.065); --edge: rgba(255,255,255,.09);
+    --vio: #8A6BFF; --teal: #2EE6C5; --red: #FF4D45; --amber: #FFB340; --pink: #FF5FA2;
+    background: var(--bg); color: var(--fg); font-family: "Heebo", sans-serif; --sb: #fff; --hi: #fff; }
+  .n::before { content: ""; position: absolute; inset: 0; z-index: -1;
+    background: radial-gradient(420px 320px at 85% 8%, rgba(124,92,255,.30), transparent 70%), radial-gradient(380px 300px at 0% 55%, rgba(46,230,197,.13), transparent 70%); }
+  .n .wrap { position: absolute; inset: 54px 0 0; padding: 0 18px; }
+  .n .head { display: flex; justify-content: space-between; align-items: flex-end; padding: 12px 2px 0; }
+  .n .head h1 { margin: 0; font: 800 30px/1.1 "Heebo"; }
+  .n .head p { margin: 3px 0 0; font: 400 15px "Heebo"; color: var(--fg2); }
+  .n .gbtn { inline-size: 42px; block-size: 42px; border-radius: 50%; display: grid; place-items: center; font-size: 19px; color: var(--fg);
+    background: rgba(255,255,255,.08); box-shadow: inset 0 0 0 .5px rgba(255,255,255,.16), inset 0 1px 0 rgba(255,255,255,.14); }
+  .n .glass { background: var(--glass); border-radius: 28px; box-shadow: inset 0 0 0 1px var(--edge), inset 0 1px 0 rgba(255,255,255,.06); }
+  .n .hero { margin-top: 18px; padding: 18px; display: flex; align-items: center; gap: 16px; }
+  .n .ring { position: relative; inline-size: 132px; block-size: 132px; flex: none; }
+  .n .ring svg { inline-size: 100%; block-size: 100%; rotate: -90deg; overflow: visible; }
+  .n .ring .lbl { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  .n .ring .big { font: 600 34px/1 "Heebo"; font-variant-numeric: tabular-nums; direction: ltr; letter-spacing: .01em; }
+  .n .ring .small { font: 400 12.5px "Heebo"; color: var(--fg2); margin-top: 4px; }
+  .n .hero .k { font: 600 13px "Heebo"; color: var(--teal); letter-spacing: .02em; }
+  .n .hero h2 { margin: 4px 0 4px; font: 700 23px/1.2 "Heebo"; }
+  .n .hero .m { font: 400 14px "Heebo"; color: var(--fg2); display: flex; align-items: center; gap: 6px; }
+  .n .dot { inline-size: 8px; block-size: 8px; border-radius: 50%; background: var(--c); box-shadow: 0 0 10px var(--c); flex: none; }
+  .n .late { margin-top: 12px; padding: 16px; border-radius: 28px; position: relative; overflow: hidden;
+    background: linear-gradient(135deg, rgba(255,77,69,.22), rgba(255,77,69,.07)); box-shadow: inset 0 0 0 1px rgba(255,77,69,.38), 0 0 40px -10px rgba(255,77,69,.55); }
+  .n .late .row1 { display: flex; align-items: center; gap: 10px; }
+  .n .pulse { inline-size: 10px; block-size: 10px; border-radius: 50%; background: var(--red); box-shadow: 0 0 0 5px rgba(255,77,69,.22), 0 0 14px var(--red); }
+  .n .late b { font: 700 18px "Heebo"; flex: 1; }
+  .n .late .tag { font: 600 13px "Heebo"; color: #FFB4AE; }
+  .n .late .m { margin: 6px 20px 12px 0; font: 400 14px "Heebo"; color: rgba(255,214,210,.8); }
+  .n .btns { display: flex; gap: 8px; }
+  .n .btns span { flex: 1; text-align: center; padding: 12px 0; border-radius: 99px; font: 600 15px/1 "Heebo"; background: rgba(255,255,255,.1); box-shadow: inset 0 0 0 .5px rgba(255,255,255,.15); }
+  .n .btns span.w { background: #fff; color: #111; box-shadow: none; }
+  .n .sec { font: 600 14px "Heebo"; color: var(--fg2); margin: 20px 6px 8px; }
+  .n .list { padding: 4px 16px; }
+  .n .li { display: flex; align-items: center; gap: 12px; block-size: 56px; position: relative; }
+  .n .li + .li::before { content: ""; position: absolute; inset-block-start: 0; inset-inline: 62px 0; border-top: .5px solid rgba(255,255,255,.08); }
+  .n .li .tm { inline-size: 46px; font: 500 15px/1.15 "Heebo"; color: var(--fg2); font-variant-numeric: tabular-nums; }
+  .n .li .tm small { display: block; font: 400 11.5px "Heebo"; color: var(--fg3); }
+  .n .li .bar { inline-size: 3px; block-size: 26px; border-radius: 2px; background: var(--c); box-shadow: 0 0 12px var(--c); }
+  .n .li .t { flex: 1; font: 500 16.5px "Heebo"; }
+  .n .li .c { font: 400 13px "Heebo"; color: var(--fg3); }
+  .n .dock { position: absolute; z-index: 20; inset-inline: 16px; inset-block-end: 28px; display: flex; gap: 12px; align-items: center; }
+  .n .tabs { flex: 1; display: flex; padding: 4px; border-radius: 99px; background: rgba(40,40,52,.55); backdrop-filter: blur(20px) saturate(1.6);
+    box-shadow: inset 0 0 0 .5px rgba(255,255,255,.18), inset 0 1px 0 rgba(255,255,255,.12), 0 10px 30px rgba(0,0,0,.5); }
+  .n .tab { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 7px 0 6px; border-radius: 99px; font: 500 10.5px/1 "Heebo"; color: rgba(235,235,245,.7); }
+  .n .tab .i { font-size: 23px; stroke-width: 1.8; }
+  .n .tab.on { color: #fff; background: rgba(255,255,255,.12); }
+  .n .orb { inline-size: 64px; block-size: 64px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 26px;
+    background: radial-gradient(circle at 35% 30%, #B9A6FF, #7C5CFF 45%, #1FB89E 100%); box-shadow: 0 0 0 1px rgba(255,255,255,.2) inset, 0 0 30px rgba(124,92,255,.65), 0 0 60px rgba(46,230,197,.25); }
+  .n .fade { position: absolute; inset-inline: 0; inset-block-end: 0; block-size: 140px; z-index: 5; background: linear-gradient(to top, #07070C 30%, rgba(7,7,12,0)); }
+
+  /* voice */
+  .n .vhead { display: flex; justify-content: space-between; align-items: center; padding-top: 10px; }
+  .n .vhead span.k { font: 600 15px "Heebo"; color: var(--fg2); display: flex; align-items: center; gap: 8px; }
+  .n .vhead span.k i { inline-size: 8px; block-size: 8px; border-radius: 50%; background: var(--red); box-shadow: 0 0 10px var(--red); }
+  .n .bigorb { position: relative; inline-size: 210px; block-size: 210px; margin: 26px auto 0; }
+  .n .bigorb::before { content: ""; position: absolute; inset: -40px; border-radius: 50%; background: radial-gradient(circle, rgba(124,92,255,.55), rgba(46,230,197,.18) 45%, transparent 70%); filter: blur(10px); }
+  .n .bigorb .core { position: absolute; inset: 0; border-radius: 50%;
+    background: radial-gradient(circle at 30% 28%, rgba(255,255,255,.85), rgba(255,255,255,0) 22%),
+                radial-gradient(circle at 70% 75%, #2EE6C5, rgba(46,230,197,0) 55%),
+                radial-gradient(circle at 25% 70%, #FF5FA2, rgba(255,95,162,0) 50%),
+                radial-gradient(circle at 50% 40%, #8A6BFF, #4B2FD6 75%);
+    box-shadow: inset 0 0 40px rgba(255,255,255,.25), 0 0 80px rgba(124,92,255,.6); }
+  .n .bigorb .rim { position: absolute; inset: -14px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(255,255,255,.12); }
+  .n .bigorb .rim.r2 { inset: -30px; box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); }
+  .n .said { text-align: center; font: 500 25px/1.4 "Heebo"; margin: 40px 6px 0; }
+  .n .said .soft { color: var(--fg3); }
+  .n .found { margin-top: 26px; display: flex; flex-direction: column; gap: 10px; }
+  .n .fc { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
+  .n .fc .t { flex: 1; font: 600 17px "Heebo"; }
+  .n .fc .w { font: 500 14px "Heebo"; color: var(--fg2); }
+  .n .fc .chk { inline-size: 26px; block-size: 26px; border-radius: 50%; display: grid; place-items: center; background: rgba(46,230,197,.16); color: var(--teal); font-size: 15px; }
+  .n .fc .chk .i { stroke-width: 2.8; }
+  .n .ai { display: flex; justify-content: center; align-items: center; gap: 6px; font: 500 13.5px "Heebo"; color: var(--fg2); margin-top: 22px; }
+  .n .ai .i { color: var(--vio); font-size: 15px; }
+  .n .vdock { position: absolute; inset-inline: 18px; inset-block-end: 34px; display: flex; gap: 12px; align-items: center; }
+  .n .vdock .done { flex: 1; block-size: 58px; border-radius: 99px; background: #fff; color: #0B0B10; display: grid; place-items: center; font: 700 17px "Heebo"; }
+  .n .vdock .gbtn { inline-size: 58px; block-size: 58px; font-size: 22px; }
+
+  /* categories */
+  .n .rings { margin-top: 18px; padding: 18px; display: flex; align-items: center; gap: 18px; }
+  .n .rings svg { inline-size: 132px; block-size: 132px; rotate: -90deg; flex: none; overflow: visible; }
+  .n .rings .stat { font: 700 34px/1 "Heebo"; }
+  .n .rings .stat small { font: 400 17px "Heebo"; color: var(--fg2); }
+  .n .rings p { margin: 6px 0 12px; font: 400 14px/1.4 "Heebo"; color: var(--fg2); }
+  .n .leg { display: flex; flex-direction: column; gap: 6px; font: 500 13.5px "Heebo"; }
+  .n .leg span { display: flex; align-items: center; gap: 7px; }
+  .n .cl { padding: 2px 16px; margin-top: 12px; }
+  .n .cr { display: flex; align-items: center; gap: 13px; block-size: 60px; position: relative; }
+  .n .cr + .cr::before { content: ""; position: absolute; inset-block-start: 0; inset-inline: 50px 0; border-top: .5px solid rgba(255,255,255,.08); }
+  .n .cr svg.mr { inline-size: 36px; block-size: 36px; rotate: -90deg; flex: none; overflow: visible; }
+  .n .cr .nm { flex: 1; }
+  .n .cr .nm b { display: block; font: 600 16.5px "Heebo"; }
+  .n .cr .nm small { font: 400 13px "Heebo"; color: var(--fg2); }
+  .n .cr .bad { font: 600 12px/1 "Heebo"; color: #FFB4AE; background: rgba(255,77,69,.18); padding: 5px 8px; border-radius: 99px; box-shadow: inset 0 0 0 .5px rgba(255,77,69,.5); }
+  .n .cr .chev { color: var(--fg3); font-size: 16px; stroke-width: 2.4; }
+</style>
+</head>
+<body class="board">
+<header class="board-head">
+  <div class="board-num">4</div>
+  <div>
+    <h1 class="board-title">לילה</h1>
+    <p class="board-sub">מצב כהה עם זוהר. במרכז: ספירה לאחור עד התזכורת הבאה. מה שבאיחור זוהר באדום עד שסוגרים אותו.</p>
+  </div>
+  <div class="swatches"><em>Heebo<br>סגול וטורקיז על שחור</em><span style="background:#07070C"></span><span style="background:#8A6BFF"></span><span style="background:#2EE6C5"></span><span style="background:#FF4D45"></span></div>
+</header>
+<div class="phones">
+
+<!-- Home -->
+<div class="shot"><div class="phone n">
+  <div class="wrap">
+    <div class="head"><div><h1>היום</h1><p>חמישי, 3 בדצמבר · 2 מתוך 5 בוצעו</p></div><span class="gbtn"><svg class="i"><use href="#i-search"/></svg></span></div>
+    <div class="glass hero">
+      <div class="ring">
+        <svg viewBox="0 0 120 120"><defs><linearGradient id="g1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2EE6C5"/><stop offset="1" stop-color="#8A6BFF"/></linearGradient></defs>
+          <circle cx="60" cy="60" r="52" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="10"/>
+          <circle cx="60" cy="60" r="52" fill="none" stroke="url(#g1)" stroke-width="10" stroke-linecap="round" stroke-dasharray="228 327" style="filter: drop-shadow(0 0 6px rgba(124,92,255,.8))"/></svg>
+        <div class="lbl"><span class="big">1:50</span><span class="small">שעות</span></div>
+      </div>
+      <div><div class="k">הבא בתור</div><h2>לשלם ארנונה</h2><div class="m"><span class="dot" style="--c:var(--teal)"></span>כספים · 16:00</div></div>
+    </div>
+    <div class="late">
+      <div class="row1"><span class="pulse"></span><b>להתקשר לאמא</b><span class="tag">באיחור</span></div>
+      <div class="m">היה אמור להיות ב־12:00 · הזכרתי 6 פעמים</div>
+      <div class="btns"><span class="w">בוצע</span><span>עוד 10 דק׳</span><span>מחר</span></div>
+    </div>
+    <div class="sec">אחר כך</div>
+    <div class="glass list">
+      <div class="li"><span class="tm">18:30</span><span class="bar" style="--c:var(--amber)"></span><span class="t">לקנות חלב, לחם וגבינה</span></div>
+      <div class="li"><span class="tm"><small>מחר</small>09:00</span><span class="bar" style="--c:var(--vio)"></span><span class="t">לשלוח הצעת מחיר ללקוח</span></div>
+      <div class="li"><span class="tm"><small>מחר</small>10:00</span><span class="bar" style="--c:var(--pink)"></span><span class="t">לאסוף את החבילה מהדואר</span></div>
+    </div>
+  </div>
+  <div class="fade"></div>
+  <div class="dock">
+    <div class="tabs">
+      <span class="tab on"><svg class="i"><use href="#i-sun"/></svg>היום</span>
+      <span class="tab"><svg class="i"><use href="#i-cal"/></svg>בקרוב</span>
+      <span class="tab"><svg class="i"><use href="#i-grid"/></svg>קטגוריות</span>
+    </div>
+    <span class="orb"><svg class="i"><use href="#i-mic"/></svg></span>
+  </div>
+</div><div class="caption">בית</div></div>
+
+<!-- Voice -->
+<div class="shot"><div class="phone n">
+  <div class="wrap">
+    <div class="vhead"><span class="gbtn"><svg class="i"><use href="#i-x"/></svg></span><span class="k"><i></i>מקשיב · 0:07</span><span class="gbtn"><svg class="i"><use href="#i-kbd"/></svg></span></div>
+    <div class="bigorb"><div class="rim r2"></div><div class="rim"></div><div class="core"></div></div>
+    <p class="said">מחר בשמונה בערב להתקשר לסבתא ולקנות פרחים <span class="soft">בדרך</span></p>
+    <div class="ai"><svg class="i"><use href="#i-spark"/></svg>Claude מצא 2 תזכורות</div>
+    <div class="found">
+      <div class="glass fc"><span class="chk"><svg class="i"><use href="#i-check"/></svg></span><span class="dot" style="--c:var(--pink)"></span><span class="t">להתקשר לסבתא</span><span class="w">מחר 20:00</span></div>
+      <div class="glass fc"><span class="chk"><svg class="i"><use href="#i-check"/></svg></span><span class="dot" style="--c:var(--amber)"></span><span class="t">לקנות פרחים</span><span class="w">מחר 19:30</span></div>
+    </div>
+  </div>
+  <div class="vdock"><span class="done">לשמור 2 תזכורות</span></div>
+</div><div class="caption">הוספה בקול</div></div>
+
+<!-- Categories -->
+<div class="shot"><div class="phone n">
+  <div class="wrap">
+    <div class="head"><div><h1>קטגוריות</h1><p>Claude ממיין לבד</p></div><span class="gbtn"><svg class="i"><use href="#i-plus"/></svg></span></div>
+    <div class="glass rings">
+      <svg viewBox="0 0 120 120">
+        <circle cx="60" cy="60" r="54" fill="none" stroke="rgba(255,95,162,.16)" stroke-width="10"/>
+        <circle cx="60" cy="60" r="54" fill="none" stroke="#FF5FA2" stroke-width="10" stroke-linecap="round" stroke-dasharray="254 340" style="filter: drop-shadow(0 0 5px #FF5FA2)"/>
+        <circle cx="60" cy="60" r="41" fill="none" stroke="rgba(46,230,197,.16)" stroke-width="10"/>
+        <circle cx="60" cy="60" r="41" fill="none" stroke="#2EE6C5" stroke-width="10" stroke-linecap="round" stroke-dasharray="155 258" style="filter: drop-shadow(0 0 5px #2EE6C5)"/>
+        <circle cx="60" cy="60" r="28" fill="none" stroke="rgba(138,107,255,.18)" stroke-width="10"/>
+        <circle cx="60" cy="60" r="28" fill="none" stroke="#8A6BFF" stroke-width="10" stroke-linecap="round" stroke-dasharray="70 176" style="filter: drop-shadow(0 0 5px #8A6BFF)"/>
+      </svg>
+      <div><div class="stat">12 <small>מתוך 17</small></div><p>נסגרו השבוע</p>
+        <div class="leg"><span><span class="dot" style="--c:var(--pink)"></span>משפחה</span><span><span class="dot" style="--c:var(--teal)"></span>כספים</span><span><span class="dot" style="--c:var(--vio)"></span>עבודה</span></div></div>
+    </div>
+    <div class="glass cl">
+      <div class="cr"><svg class="mr" viewBox="0 0 36 36"><circle cx="18" cy="18" r="14" fill="none" stroke="rgba(255,95,162,.2)" stroke-width="5"/><circle cx="18" cy="18" r="14" fill="none" stroke="#FF5FA2" stroke-width="5" stroke-linecap="round" stroke-dasharray="66 88"/></svg>
+        <div class="nm"><b>משפחה</b><small>2 פתוחות</small></div><span class="bad">באיחור</span><svg class="i chev"><use href="#i-chev-l"/></svg></div>
+      <div class="cr"><svg class="mr" viewBox="0 0 36 36"><circle cx="18" cy="18" r="14" fill="none" stroke="rgba(46,230,197,.2)" stroke-width="5"/><circle cx="18" cy="18" r="14" fill="none" stroke="#2EE6C5" stroke-width="5" stroke-linecap="round" stroke-dasharray="53 88"/></svg>
+        <div class="nm"><b>כספים</b><small>3 פתוחות · הבא ב־16:00</small></div><svg class="i chev"><use href="#i-chev-l"/></svg></div>
+      <div class="cr"><svg class="mr" viewBox="0 0 36 36"><circle cx="18" cy="18" r="14" fill="none" stroke="rgba(255,179,64,.2)" stroke-width="5"/><circle cx="18" cy="18" r="14" fill="none" stroke="#FFB340" stroke-width="5" stroke-linecap="round" stroke-dasharray="22 88"/></svg>
+        <div class="nm"><b>קניות</b><small>4 פתוחות</small></div><svg class="i chev"><use href="#i-chev-l"/></svg></div>
+      <div class="cr"><svg class="mr" viewBox="0 0 36 36"><circle cx="18" cy="18" r="14" fill="none" stroke="rgba(138,107,255,.22)" stroke-width="5"/><circle cx="18" cy="18" r="14" fill="none" stroke="#8A6BFF" stroke-width="5" stroke-linecap="round" stroke-dasharray="30 88"/></svg>
+        <div class="nm"><b>עבודה</b><small>5 פתוחות</small></div><svg class="i chev"><use href="#i-chev-l"/></svg></div>
+      <div class="cr"><svg class="mr" viewBox="0 0 36 36"><circle cx="18" cy="18" r="14" fill="none" stroke="rgba(100,180,255,.2)" stroke-width="5"/><circle cx="18" cy="18" r="14" fill="none" stroke="#64B4FF" stroke-width="5" stroke-linecap="round" stroke-dasharray="44 88"/></svg>
+        <div class="nm"><b>סידורים</b><small>2 פתוחות</small></div><svg class="i chev"><use href="#i-chev-l"/></svg></div>
+      <div class="cr"><svg class="mr" viewBox="0 0 36 36"><circle cx="18" cy="18" r="14" fill="none" stroke="rgba(255,255,255,.12)" stroke-width="5"/><circle cx="18" cy="18" r="14" fill="none" stroke="#C7C7D1" stroke-width="5" stroke-linecap="round" stroke-dasharray="0.1 88"/></svg>
+        <div class="nm"><b>רכב</b><small>טסט ביום ראשון</small></div><svg class="i chev"><use href="#i-chev-l"/></svg></div>
+    </div>
+  </div>
+  <div class="fade"></div>
+  <div class="dock">
+    <div class="tabs">
+      <span class="tab"><svg class="i"><use href="#i-sun"/></svg>היום</span>
+      <span class="tab"><svg class="i"><use href="#i-cal"/></svg>בקרוב</span>
+      <span class="tab on"><svg class="i"><use href="#i-grid"/></svg>קטגוריות</span>
+    </div>
+    <span class="orb"><svg class="i"><use href="#i-mic"/></svg></span>
+  </div>
+</div><div class="caption">קטגוריות</div></div>
+
+</div>
+<script src="frame.js"></script>
+</body>
+</html>

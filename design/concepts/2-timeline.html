@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>2 · ציר יום</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700;800&family=Noto+Color+Emoji&display=swap">
+<style>
+  body { --board-accent: #FF5A3C; --board-bg: #F1E9DF; }
+  .d { --bg: #FBF6EF; --ink: #221C18; --ink2: #8A7F76; --ink3: #C9BFB5; --line: #EADFD3; --coral: #FF5A3C;
+    --pink: #FFE0E3; --yellow: #FFEDB8; --green: #D9F2DC; --blue: #DCE8FF; --lav: #EAE1FF; --peach: #FFE3CC; --mint: #D3F3EE;
+    background: var(--bg); color: var(--ink); font-family: "Rubik", "Noto Color Emoji", sans-serif; }
+  .d .emo { font-family: "Noto Color Emoji", sans-serif; line-height: 1; }
+  .d .wrap { position: absolute; inset: 54px 0 0; padding: 0 20px; }
+  .d .head { display: flex; align-items: flex-start; justify-content: space-between; padding-top: 12px; }
+  .d .head h1 { margin: 0; font: 700 30px/1.1 "Rubik"; }
+  .d .head p { margin: 4px 0 0; font: 400 16px "Rubik"; color: var(--ink2); }
+  .d .rbtn { inline-size: 44px; block-size: 44px; border-radius: 50%; display: grid; place-items: center; background: #fff; font-size: 20px;
+    box-shadow: 0 1px 2px rgba(60,40,20,.08), 0 0 0 1px rgba(60,40,20,.05); color: var(--ink); }
+  .d .week { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin: 18px -4px 6px; }
+  .d .day { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 9px 0 8px; border-radius: 18px; font: 500 13px "Rubik"; color: var(--ink2); }
+  .d .day b { font: 600 18px "Rubik"; color: var(--ink); }
+  .d .day i { inline-size: 5px; block-size: 5px; border-radius: 50%; background: var(--ink3); }
+  .d .day i.x { background: transparent; }
+  .d .day.on { background: var(--ink); color: rgba(255,255,255,.7); }
+  .d .day.on b { color: #fff; }
+  .d .day.on i { background: var(--coral); }
+  .d .tl { position: relative; margin-top: 14px; }
+  .d .tl::before { content: ""; position: absolute; inset-block: 8px 0; inset-inline-start: 58px; border-inline-start: 2px dotted var(--ink3); }
+  .d .it { position: relative; display: grid; grid-template-columns: 46px 1fr; gap: 26px; margin-bottom: 12px; }
+  .d .hr { font: 500 14px/1 "Rubik"; color: var(--ink2); padding-top: 18px; text-align: start; font-variant-numeric: tabular-nums; }
+  .d .node { position: absolute; inset-inline-start: 52px; inset-block-start: 15px; inline-size: 14px; block-size: 14px; border-radius: 50%;
+    background: var(--bg); border: 2.5px solid var(--ink3); }
+  .d .it.done .node { background: var(--ink3); border-color: var(--ink3); }
+  .d .it.late .node { border-color: var(--coral); background: var(--coral); box-shadow: 0 0 0 5px rgba(255,90,60,.18); }
+  .d .card { border-radius: 22px; padding: 12px 14px; background: var(--c); display: flex; gap: 12px; align-items: center; }
+  .d .card .ico { inline-size: 42px; block-size: 42px; border-radius: 14px; display: grid; place-items: center; font-size: 22px; background: rgba(255,255,255,.65); flex: none; }
+  .d .card .tt { font: 600 17px/1.25 "Rubik"; }
+  .d .card .mm { font: 400 14px/1.3 "Rubik"; color: rgba(34,28,24,.6); margin-top: 2px; }
+  .d .it.done .card { background: transparent; padding-block: 8px; }
+  .d .it.done .tt { color: var(--ink2); text-decoration: line-through; text-decoration-color: var(--ink3); font-weight: 400; }
+  .d .it.done .ico { background: #fff; opacity: .7; inline-size: 34px; block-size: 34px; font-size: 17px; border-radius: 11px; }
+  .d .it.done .hr { padding-top: 14px; }
+  .d .it.done .node { inset-block-start: 12px; }
+  .d .late .card { flex-direction: column; align-items: stretch; gap: 10px; }
+  .d .late .top { display: flex; gap: 12px; align-items: center; }
+  .d .badge { display: inline-flex; align-items: center; gap: 5px; font: 600 12.5px/1 "Rubik"; color: #fff; background: var(--coral); border-radius: 99px; padding: 5px 9px; }
+  .d .badge .i { font-size: 12px; stroke-width: 2.6; }
+  .d .acts { display: flex; gap: 8px; }
+  .d .acts span { flex: 1; text-align: center; font: 600 14px/1 "Rubik"; padding: 11px 0; border-radius: 14px; background: rgba(255,255,255,.7); }
+  .d .acts span.pri { background: var(--ink); color: #fff; }
+  .d .now { position: relative; display: flex; align-items: center; margin: 6px 0 14px; block-size: 24px; }
+  .d .now span { font: 600 12.5px/1 "Rubik"; color: #fff; background: var(--coral); border-radius: 99px; padding: 6px 7px; position: relative; z-index: 1; }
+  .d .now::after { content: ""; flex: 1; block-size: 2px; background: var(--coral); margin-inline-start: -2px; }
+  .d .now i { position: absolute; inset-inline-start: 54px; inline-size: 10px; block-size: 10px; border-radius: 50%; background: var(--coral); z-index: 2; }
+  .d .more { display: flex; align-items: center; justify-content: center; gap: 6px; font: 500 15px "Rubik"; color: var(--ink2); margin-top: 6px; }
+  .d .dock { position: absolute; inset-inline: 16px; inset-block-end: 30px; display: flex; gap: 10px; align-items: center; z-index: 10; }
+  .d .ask { flex: 1; block-size: 60px; border-radius: 99px; background: #fff; display: flex; align-items: center; gap: 10px; padding-inline: 22px 8px;
+    font: 400 17px "Rubik"; color: var(--ink2); box-shadow: 0 10px 30px rgba(80,50,20,.14), 0 0 0 1px rgba(60,40,20,.05); }
+  .d .ask .go { margin-inline-start: auto; inline-size: 46px; block-size: 46px; border-radius: 50%; background: var(--coral); color: #fff; display: grid; place-items: center; font-size: 22px; }
+  .d .fade { position: absolute; inset-inline: 0; inset-block-end: 0; block-size: 140px; background: linear-gradient(to top, var(--bg) 35%, rgba(251,246,239,0)); z-index: 5; }
+
+  /* voice */
+  .d .vtop { display: flex; align-items: center; justify-content: space-between; padding-top: 10px; }
+  .d .listen { display: inline-flex; align-items: center; gap: 8px; font: 600 15px "Rubik"; color: var(--coral); background: #FFE7E1; padding: 9px 14px; border-radius: 99px; }
+  .d .listen i { inline-size: 8px; block-size: 8px; border-radius: 50%; background: var(--coral); box-shadow: 0 0 0 4px rgba(255,90,60,.2); }
+  .d .said { font: 500 29px/1.45 "Rubik"; margin: 28px 2px 0; }
+  .d .said .when { background: linear-gradient(transparent 58%, #FFC9BC 58%); }
+  .d .said .task { background: linear-gradient(transparent 58%, var(--hl) 58%); }
+  .d .said .soft { color: var(--ink3); }
+  .d .legend { display: flex; gap: 14px; margin: 12px 2px 0; font: 400 13px "Rubik"; color: var(--ink2); }
+  .d .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .d .legend i { inline-size: 14px; block-size: 8px; border-radius: 3px; background: var(--c); }
+  .d .got { margin: 26px 2px 10px; display: flex; align-items: center; gap: 8px; font: 600 15px "Rubik"; color: var(--ink); }
+  .d .got .i { color: var(--coral); font-size: 17px; }
+  .d .mini { background: #fff; border-radius: 26px; padding: 6px 14px; box-shadow: 0 1px 2px rgba(60,40,20,.06); }
+  .d .mrow { display: flex; align-items: center; gap: 12px; padding: 10px 0; }
+  .d .mrow + .mrow { border-top: 1px solid var(--line); }
+  .d .mrow .tm { font: 600 15px "Rubik"; inline-size: 50px; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .d .mrow .ico { inline-size: 40px; block-size: 40px; border-radius: 13px; display: grid; place-items: center; font-size: 20px; background: var(--c); }
+  .d .mrow .tt { font: 600 16px "Rubik"; }
+  .d .mrow .mm { font: 400 13px "Rubik"; color: var(--ink2); margin-top: 2px; }
+  .d .bars { position: absolute; inset-inline: 0; inset-block-end: 150px; display: flex; justify-content: center; align-items: center; gap: 5px; block-size: 70px; }
+  .d .bars i { inline-size: 6px; border-radius: 3px; }
+  .d .vdock { position: absolute; inset-inline: 0; inset-block-end: 42px; display: flex; justify-content: center; align-items: center; gap: 34px; }
+  .d .vdock .side { inline-size: 54px; block-size: 54px; border-radius: 50%; background: #fff; display: grid; place-items: center; font-size: 22px; color: var(--ink); box-shadow: 0 1px 2px rgba(60,40,20,.08), 0 0 0 1px rgba(60,40,20,.05); }
+  .d .vdock .side.ok { background: var(--ink); color: #fff; }
+  .d .stopb { inline-size: 82px; block-size: 82px; border-radius: 50%; background: var(--coral); display: grid; place-items: center; box-shadow: 0 0 0 8px rgba(255,90,60,.16), 0 12px 26px rgba(255,90,60,.35); }
+  .d .stopb span { inline-size: 26px; block-size: 26px; border-radius: 7px; background: #fff; }
+  .d .vlab { position: absolute; inset-inline: 0; inset-block-end: 18px; text-align: center; font: 400 13px "Rubik"; color: var(--ink2); }
+
+  /* categories */
+  .d .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 20px; align-items: start; }
+  .d .col { display: flex; flex-direction: column; gap: 12px; }
+  .d .tile { border-radius: 26px; padding: 16px 16px 15px; background: var(--c); }
+  .d .tile .emo { font-size: 30px; display: block; margin-bottom: 14px; }
+  .d .tile h3 { margin: 0; font: 700 19px "Rubik"; }
+  .d .tile .n { font: 400 14px "Rubik"; color: rgba(34,28,24,.6); margin-top: 2px; }
+  .d .tile .next { margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(34,28,24,.1); font: 500 14px/1.35 "Rubik"; }
+  .d .tile .next small { display: block; font: 400 12.5px "Rubik"; color: rgba(34,28,24,.55); }
+  .d .tile .next + .next { border-top: 0; padding-top: 0; margin-top: 8px; }
+  .d .tile .alarm { display: inline-flex; align-items: center; gap: 4px; color: var(--coral); font-weight: 600; }
+  .d .tile.new { background: transparent; border: 2px dashed var(--ink3); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--ink2); font: 500 14px/1.35 "Rubik"; text-align: center; min-block-size: 120px; }
+  .d .tile.new .i { font-size: 22px; color: var(--coral); }
+</style>
+</head>
+<body class="board">
+<header class="board-head">
+  <div class="board-num">2</div>
+  <div>
+    <h1 class="board-title">ציר יום</h1>
+    <p class="board-sub">היום כציר זמן עם קו "עכשיו". רואים מה פספסת ומה מחכה. צבעי פסטל לכל קטגוריה, אלמוג לכל מה שדחוף.</p>
+  </div>
+  <div class="swatches"><em>Rubik<br>אלמוג ופסטל</em><span style="background:#FBF6EF"></span><span style="background:#FF5A3C"></span><span style="background:#FFEDB8"></span><span style="background:#D9F2DC"></span><span style="background:#FFE0E3"></span></div>
+</header>
+<div class="phones">
+
+<!-- Home -->
+<div class="shot"><div class="phone d">
+  <div class="wrap">
+    <div class="head">
+      <div><h1>יום חמישי</h1><p>3 בדצמבר · נשארו 3</p></div>
+      <span class="rbtn"><svg class="i"><use href="#i-grid"/></svg></span>
+    </div>
+    <div class="week">
+      <div class="day">א׳<b>29</b><i></i></div>
+      <div class="day">ב׳<b>30</b><i class="x"></i></div>
+      <div class="day">ג׳<b>1</b><i></i></div>
+      <div class="day">ד׳<b>2</b><i></i></div>
+      <div class="day on">ה׳<b>3</b><i></i></div>
+      <div class="day">ו׳<b>4</b><i></i></div>
+      <div class="day">ש׳<b>5</b><i class="x"></i></div>
+    </div>
+    <div class="tl">
+      <div class="it done"><div class="hr">08:00</div><span class="node"></span>
+        <div class="card"><span class="ico emo">🐕</span><div class="tt">להוציא את הכלב</div></div></div>
+      <div class="it done"><div class="hr">10:30</div><span class="node"></span>
+        <div class="card"><span class="ico emo">📧</span><div class="tt">מייל לרואה החשבון</div></div></div>
+      <div class="it late"><div class="hr" style="color:var(--coral);font-weight:600">12:00</div><span class="node"></span>
+        <div class="card" style="--c:var(--pink)">
+          <div class="top"><span class="ico emo">📞</span><div><div class="tt">להתקשר לאמא</div>
+            <div class="mm" style="margin-top:5px"><span class="badge"><svg class="i"><use href="#i-bell-ring"/></svg>באיחור · הזכרתי 6 פעמים</span></div></div></div>
+          <div class="acts"><span class="pri">בוצע</span><span>עוד 10 דק׳</span></div>
+        </div></div>
+      <div class="now"><span>14:10</span><i></i></div>
+      <div class="it"><div class="hr">16:00</div><span class="node"></span>
+        <div class="card" style="--c:var(--yellow)"><span class="ico emo">💳</span><div><div class="tt">לשלם ארנונה</div><div class="mm">כספים · בעוד שעתיים</div></div></div></div>
+      <div class="it"><div class="hr">18:30</div><span class="node"></span>
+        <div class="card" style="--c:var(--green)"><span class="ico emo">🛒</span><div><div class="tt">לקנות חלב, לחם וגבינה</div><div class="mm">קניות</div></div></div></div>
+    </div>
+    <div class="more">מחר: 2 תזכורות, הראשונה ב־09:00<svg class="i"><use href="#i-chev-l"/></svg></div>
+  </div>
+  <div class="fade"></div>
+  <div class="dock"><div class="ask">מה צריך לזכור?<span class="go"><svg class="i"><use href="#i-mic"/></svg></span></div></div>
+</div><div class="caption">בית</div></div>
+
+<!-- Voice -->
+<div class="shot"><div class="phone d">
+  <div class="wrap">
+    <div class="vtop"><span class="rbtn"><svg class="i"><use href="#i-x"/></svg></span><span class="listen"><i></i>מקשיב · 0:07</span><span style="inline-size:44px"></span></div>
+    <p class="said"><span class="when">מחר בשמונה בערב</span> <span class="task" style="--hl:#FFD3D9">להתקשר לסבתא</span> ו<span class="task" style="--hl:#BFE9C5">לקנות פרחים</span> <span class="soft">בדרך</span></p>
+    <div class="got"><svg class="i"><use href="#i-spark"/></svg>Claude הבין: 2 תזכורות למחר</div>
+    <div class="mini">
+      <div class="mrow"><span class="tm">19:30</span><span class="ico emo" style="--c:var(--green)">💐</span><div><div class="tt">לקנות פרחים</div><div class="mm">קניות · בדרך לסבתא</div></div></div>
+      <div class="mrow"><span class="tm">20:00</span><span class="ico emo" style="--c:var(--pink)">📞</span><div><div class="tt">להתקשר לסבתא</div><div class="mm">משפחה · נודניק כל 10 דק׳</div></div></div>
+    </div>
+  </div>
+  <div class="bars" id="bars"></div>
+  <div class="vdock"><span class="side"><svg class="i"><use href="#i-kbd"/></svg></span><span class="stopb"><span></span></span><span class="side ok"><svg class="i"><use href="#i-check"/></svg></span></div>
+</div><div class="caption">הוספה בקול</div></div>
+
+<!-- Categories -->
+<div class="shot"><div class="phone d">
+  <div class="wrap">
+    <div class="head">
+      <div><h1>קטגוריות</h1><p>Claude ממיין לבד, אפשר לשנות</p></div>
+      <span class="rbtn"><svg class="i"><use href="#i-cal"/></svg></span>
+    </div>
+    <div class="cols">
+      <div class="col">
+        <div class="tile" style="--c:var(--pink)"><span class="emo">👨‍👩‍👧</span><h3>משפחה</h3><div class="n">2 פתוחות</div>
+          <div class="next"><span class="alarm"><svg class="i"><use href="#i-bell-ring"/></svg>להתקשר לאמא</span><small>באיחור מ־12:00</small></div>
+          <div class="next">להתקשר לסבתא<small>מחר · 20:00</small></div></div>
+        <div class="tile" style="--c:var(--green)"><span class="emo">🛒</span><h3>קניות</h3><div class="n">4 פתוחות</div>
+          <div class="next">חלב, לחם וגבינה<small>היום · 18:30</small></div></div>
+        <div class="tile" style="--c:var(--peach)"><span class="emo">🚗</span><h3>רכב</h3><div class="n">טסט ביום ראשון</div></div>
+      </div>
+      <div class="col">
+        <div class="tile" style="--c:var(--yellow)"><span class="emo">💳</span><h3>כספים</h3><div class="n">3 פתוחות</div>
+          <div class="next">לשלם ארנונה<small>היום · 16:00</small></div></div>
+        <div class="tile" style="--c:var(--blue)"><span class="emo">💼</span><h3>עבודה</h3><div class="n">5 פתוחות</div>
+          <div class="next">הצעת מחיר ללקוח<small>מחר · 09:00</small></div>
+          <div class="next">לעדכן את המצגת<small>יום ראשון</small></div></div>
+        <div class="tile" style="--c:var(--lav)"><span class="emo">📦</span><h3>סידורים</h3><div class="n">2 פתוחות</div></div>
+        <div class="tile" style="--c:var(--mint)"><span class="emo">🦷</span><h3>בריאות</h3><div class="n">בלי תאריך</div></div>
+      </div>
+    </div>
+  </div>
+  <div class="fade"></div>
+  <div class="dock"><div class="ask">מה צריך לזכור?<span class="go"><svg class="i"><use href="#i-mic"/></svg></span></div></div>
+</div><div class="caption">קטגוריות</div></div>
+
+</div>
+<script>
+  const pal = ["#FFB4A6","#FFD27A","#9EDDA8","#A9C6FF","#C9B6FF","#FFC2CC"]; const b = document.getElementById("bars"); let s = 3;
+  for (let k = 0; k < 34; k++) { s = (s * 9301 + 49297) % 233280; const r = s / 233280;
+    const env = Math.sin((k / 33) * Math.PI); const h = 8 + Math.round(env * 58 * (0.35 + r * .65));
+    const e = document.createElement("i"); e.style.height = h + "px"; e.style.background = pal[k % pal.length]; b.append(e); }
+</script>
+<script src="frame.js"></script>
+</body>
+</html>

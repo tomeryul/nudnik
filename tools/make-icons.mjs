@@ -19,25 +19,30 @@ const bell = (fill = "#fff") => `
     <path d="M86.6 24.4c5.7 6.1 8.4 14.5 7.4 22.9"/>
   </g>`;
 
-const bg = `
+const defs = `
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#8A7DFF"/>
-      <stop offset="1" stop-color="#4E40E6"/>
+    <linearGradient id="y" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFEB91"/>
+      <stop offset="1" stop-color="#FFDB5C"/>
     </linearGradient>
-    <radialGradient id="h" cx=".5" cy="0" r=".9">
-      <stop offset="0" stop-color="#fff" stop-opacity=".28"/>
-      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
-    </radialGradient>
+    <filter id="s" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="2.4" stdDeviation="2.4" flood-color="#3C2814" flood-opacity=".32"/>
+    </filter>
   </defs>`;
 
-// scale: how big the bell sits inside the tile (maskable needs the 80% safe zone).
+// A yellow sticky note taped to a cream desk, with a blue-ink bell on it.
+// scale: how big the note sits inside the tile (maskable needs the 80% safe zone).
 const tile = ({ rounded, scale }) => `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-  ${bg}
-  <rect width="100" height="100" rx="${rounded ? 22.5 : 0}" fill="url(#g)"/>
-  <rect width="100" height="100" rx="${rounded ? 22.5 : 0}" fill="url(#h)"/>
-  <g transform="translate(50 51) scale(${scale}) translate(-50 -50)">${bell()}</g>
+  ${defs}
+  <rect width="100" height="100" rx="${rounded ? 22.5 : 0}" fill="#F4EDE0"/>
+  <g transform="translate(50 52) scale(${scale}) translate(-50 -50)">
+    <g transform="rotate(-5 50 50)">
+      <rect x="9" y="11" width="82" height="80" rx="2.5" fill="url(#y)" filter="url(#s)"/>
+      <rect x="37" y="4.5" width="26" height="11" fill="#E4D6B2" opacity=".92" transform="rotate(4 50 10)"/>
+    </g>
+    <g transform="translate(50 53) scale(.74) translate(-50 -50)">${bell("#2648A8")}</g>
+  </g>
 </svg>`;
 
 const badge = `
@@ -46,12 +51,12 @@ const badge = `
 </svg>`;
 
 const jobs = [
-  { file: "icon-192.png", size: 192, svg: tile({ rounded: true, scale: 0.78 }) },
-  { file: "icon-512.png", size: 512, svg: tile({ rounded: true, scale: 0.78 }) },
-  { file: "icon-maskable-512.png", size: 512, svg: tile({ rounded: false, scale: 0.6 }) },
-  { file: "apple-touch-icon.png", size: 180, svg: tile({ rounded: false, scale: 0.74 }) },
+  { file: "icon-192.png", size: 192, svg: tile({ rounded: true, scale: 0.86 }) },
+  { file: "icon-512.png", size: 512, svg: tile({ rounded: true, scale: 0.86 }) },
+  { file: "icon-maskable-512.png", size: 512, svg: tile({ rounded: false, scale: 0.7 }) },
+  { file: "apple-touch-icon.png", size: 180, svg: tile({ rounded: false, scale: 0.84 }) },
   { file: "badge-96.png", size: 96, svg: badge },
-  { file: "favicon-32.png", size: 32, svg: tile({ rounded: true, scale: 0.86 }) },
+  { file: "favicon-32.png", size: 32, svg: tile({ rounded: true, scale: 0.98 }) },
 ];
 
 const browser = await chromium.launch();

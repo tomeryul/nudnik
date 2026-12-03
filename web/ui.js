@@ -59,6 +59,9 @@ const ICONS = {
   tray: S(`<path d="M3.5 13.5l2.6-7.4c.3-.9 1.1-1.5 2-1.5h7.8c.9 0 1.7.6 2 1.5l2.6 7.4v4.2c0 1.2-.9 2.1-2.1 2.1H5.6c-1.2 0-2.1-.9-2.1-2.1z" stroke-width="2"/><path d="M3.5 13.5h4.6l1.4 2.4h5l1.4-2.4h4.6" stroke-width="2"/>`),
   alert: S(`<path d="M12 4.5v9.5" stroke-width="3.2"/><circle cx="12" cy="19.2" r="1.9" fill="currentColor" stroke="none"/>`),
   waveform: S(`<path d="M4 10v4M8 6.5v11M12 4v16M16 7.5v9M20 10.5v3" stroke-width="2.2"/>`),
+  folder: S(`<path d="M3.5 7.2c0-1.2.9-2.1 2.1-2.1h3.6c.6 0 1.1.3 1.5.7l1.3 1.5h6.4c1.2 0 2.1.9 2.1 2.1v8.4c0 1.2-.9 2.1-2.1 2.1H5.6c-1.2 0-2.1-.9-2.1-2.1z" stroke-width="2"/><path d="M3.5 10.2h17" stroke-width="2"/>`),
+  // a hand-drawn tick, used for "done" on paper
+  scribble: S(`<path d="M3.8 13.2c1.6.9 3 2.6 4.3 5.3C10.6 11.6 14.8 6.4 20.6 3.6" stroke-width="2.4"/>`),
 };
 export function icon(name) {
   const t = document.createElement("template");

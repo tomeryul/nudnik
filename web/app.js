@@ -35,6 +35,17 @@ const scrollPos = {};
 // ============================================================ helpers
 const catById = (id) => S.categories.find((c) => c.id === id) || null;
 const catColor = (c) => (c ? `var(--c-${c.color || "gray"})` : "var(--accent)");
+const shortDay = new Intl.DateTimeFormat("he-IL", { weekday: "short" });
+const longDay = new Intl.DateTimeFormat("he-IL", { weekday: "long" });
+const TILTS = ["-2.2deg", "1.9deg", "-1.3deg", "2.4deg"];
+/** Pastel paper for a category (sticky notes, the detail note). */
+const TONES = {
+  red: "pink", pink: "pink", orange: "yellow", yellow: "yellow", brown: "yellow", gray: "yellow",
+  green: "green", mint: "green", teal: "blue", cyan: "blue", blue: "blue", indigo: "lavender", purple: "lavender",
+};
+const toneOf = (c) => TONES[c?.color] || "yellow";
+/** "חמישי, 3.12" */
+const handDate = (d) => `${longDay.format(d).replace(/^יום\s+/, "")}, ${d.getDate()}.${d.getMonth() + 1}`;
 const isOverdue = (r, now = new Date()) => Boolean(r.due_at && !r.done_at && new Date(r.due_at) <= now);
 const openReminders = () => S.reminders.filter((r) => !r.done_at);
 const byDue = (a, b) =>
@@ -107,6 +118,9 @@ function observeTitle(view) {
   }, { rootMargin: "-44px 0px 0px 0px" });
   view._io.observe(title);
 }
+function backBtn(label, run) {
+  return h("button", { class: "icon-btn nav-back", onclick: run }, icon("back"), h("span", {}, label));
+}
 function listRow(...children) { return h("div", { class: "row" }, ...children); }
 
 // ============================================================ navigation
@@ -119,11 +133,7 @@ function currentViewKey() {
 function showView() {
   const key = currentViewKey();
   for (const [k, sel] of Object.entries(VIEWS)) $(sel).classList.toggle("active", k === key);
-  $("#dock").hidden = key === "join";
-  for (const t of document.querySelectorAll(".tab")) {
-    if (t.dataset.tab === S.tab) t.setAttribute("aria-current", "page");
-    else t.removeAttribute("aria-current");
-  }
+  $("#dock").hidden = key === "join" || key === "settings";
   render();
   scrollTo(0, scrollPos[key] ?? 0);
 }
@@ -148,31 +158,42 @@ function render() {
   else if (key === "join") renderJoin();
 }
 
-// ============================================================ reminder rows
-function reminderRow(r, now, { showCategory = true } = {}) {
+// ============================================================ reminder rows (notebook lines)
+/** Handwritten time in the notebook margin: "18:30", or "יום א׳ / 08:30" further out. */
+function whenTag(r, now, mode) {
+  if (!mode || !r.due_at || r.done_at) return null;
+  const d = new Date(r.due_at);
+  const t = formatTime(d);
+  const late = isOverdue(r, now) ? " late" : "";
+  if (mode === "time") return h("span", { class: `rrow-when hand${late}` }, t);
+  const diff = dayDiff(d, now);
+  const day = diff === 0 ? "היום" : diff === 1 ? "מחר" : diff === -1 ? "אתמול"
+    : diff > 1 && diff < 7 ? shortDay.format(d) : `${d.getDate()}.${d.getMonth() + 1}`;
+  return h("span", { class: `rrow-when hand${late}` }, h("small", {}, day), t);
+}
+
+function reminderRow(r, now, { showCategory = true, when = null } = {}) {
   const cat = catById(r.category_id);
   const overdue = isOverdue(r, now);
   const meta = [];
-  if (r.done_at) meta.push(h("span", { class: "meta" }, `הושלם ${formatDue(r.done_at, now)}`));
-  else if (r.due_at) {
-    meta.push(h("span", { class: `meta ${overdue ? "overdue" : ""}` }, icon("clock"),
-      overdue ? `${formatDue(r.due_at, now)} · לפני ${formatAgo(r.due_at, now)}` : formatDue(r.due_at, now)));
-  }
+  if (r.done_at && dayDiff(new Date(r.done_at), now) !== 0) meta.push(h("span", { class: "meta" }, `הושלם ${formatDue(r.done_at, now)}`));
+  else if (overdue) meta.push(h("span", { class: "meta overdue" }, `באיחור של ${formatAgo(r.due_at, now)}`));
+  else if (r.due_at && !r.done_at && !when) meta.push(h("span", { class: "meta" }, icon("clock"), formatDue(r.due_at, now)));
   if (!r.done_at && r.nag_count > 0) {
-    meta.push(h("span", { class: "pill nag", "aria-label": `${r.nag_count} נדנודים` }, icon("bell"), String(r.nag_count)));
+    meta.push(h("span", { class: "pill nag", "aria-label": `נדנדתי ${r.nag_count} פעמים` }, icon("bell"), String(r.nag_count)));
   }
-  if (showCategory && cat) meta.push(catPill(cat));
+  if (showCategory && cat) meta.push(catTag(cat));
   const check = h("button", {
-    class: `check ${r.done_at ? "on" : ""} ${r.priority === "high" && !r.done_at ? "high" : ""}`,
-    style: { "--c": catColor(cat) },
+    class: `check ${r.done_at ? "on" : ""}`,
     "aria-label": r.done_at ? `לסמן כלא בוצע: ${r.title}` : `לסמן כבוצע: ${r.title}`,
-  }, icon("check"));
+  }, icon("scribble"));
   const content = h("div", { class: "rrow-content" },
     check,
     h("div", { class: "rrow-main" },
-      h("div", { class: "rrow-title" }, r.title),
+      h("div", { class: "rrow-title" }, h("span", { class: "rrow-text" }, r.title),
+        r.priority === "high" && !r.done_at ? h("span", { class: "prio", "aria-label": "עדיפות גבוהה" }, " !!") : null),
       meta.length ? h("div", { class: "rrow-meta" }, meta) : null),
-    r.priority === "high" && !r.done_at ? h("span", { class: "prio", "aria-label": "עדיפות גבוהה" }, "!!") : null);
+    whenTag(r, now, when));
   const row = h("div", { class: `rrow ${r.done_at ? "done" : ""}`, dataset: { id: r.id } },
     h("div", { class: "rrow-swipe lead", "aria-hidden": "true" }, icon("check"), r.done_at ? "לא בוצע" : "בוצע"),
     h("div", { class: "rrow-swipe trail", "aria-hidden": "true" }, "מחיקה", icon("trash")),
@@ -186,9 +207,8 @@ function reminderRow(r, now, { showCategory = true } = {}) {
   return row;
 }
 
-function catPill(cat) {
-  return h("span", { class: "pill cat", style: { "--c": catColor(cat) } },
-    cat.emoji ? h("span", { class: "pill-emoji", "aria-hidden": "true" }, cat.emoji) : null, cat.name);
+function catTag(cat) {
+  return h("span", { class: "cat-tag", style: { "--c": catColor(cat) } }, cat.emoji ? `${cat.emoji} ${cat.name}` : cat.name);
 }
 
 function attachSwipe(row, content, { onLead, onTrail }) {
@@ -316,55 +336,74 @@ function snoozeMenu(anchor, id, after) {
   ]);
 }
 
-// ============================================================ home
+// ============================================================ home: the fridge and the notebook
 function groupReminders(now) {
-  const groups = { overdue: [], today: [], tomorrow: [], later: [], undated: [] };
+  const isToday = (iso) => Boolean(iso) && dayDiff(new Date(iso), now) === 0;
+  const g = { fridge: [], today: [], tomorrow: [], later: [], undated: [], doneToday: [] };
   for (const r of openReminders()) {
-    if (!r.due_at) groups.undated.push(r);
-    else if (new Date(r.due_at) <= now) groups.overdue.push(r);
+    // Overdue and urgent-today notes go on the fridge, where they can't be missed.
+    if (isOverdue(r, now) || (r.priority === "high" && isToday(r.due_at))) g.fridge.push(r);
+    else if (!r.due_at) g.undated.push(r);
     else {
       const d = dayDiff(new Date(r.due_at), now);
-      (d === 0 ? groups.today : d === 1 ? groups.tomorrow : groups.later).push(r);
+      (d === 0 ? g.today : d === 1 ? g.tomorrow : g.later).push(r);
     }
   }
-  for (const k of Object.keys(groups)) groups[k].sort(byDue);
-  return [
-    { key: "overdue", title: "באיחור", items: groups.overdue },
-    { key: "today", title: "היום", items: groups.today },
-    { key: "tomorrow", title: "מחר", items: groups.tomorrow },
-    { key: "later", title: "בהמשך", items: groups.later },
-    { key: "undated", title: "ללא מועד", items: groups.undated },
-  ];
+  for (const k of ["today", "tomorrow", "later", "undated"]) g[k].sort(byDue);
+  g.fridge.sort((a, b) => Number(isOverdue(b, now)) - Number(isOverdue(a, now)) || byDue(a, b));
+  g.doneToday = S.reminders.filter((r) => r.done_at && isToday(r.done_at))
+    .sort((a, b) => new Date(a.done_at) - new Date(b.done_at));
+  return g;
 }
 
-const SECTION_STYLE = {
-  overdue: ["alert", "var(--c-red)"],
-  today: ["sun", "var(--c-blue)"],
-  tomorrow: ["calendar", "var(--c-orange)"],
-  later: ["calendar", "var(--c-purple)"],
-  undated: ["tray", "var(--c-gray)"],
-  done: ["check", "var(--c-green)"],
-  open: ["list", "var(--accent-fill)"],
-};
+function stickyNote(r, now, i) {
+  const overdue = isOverdue(r, now);
+  const cat = catById(r.category_id);
+  const due = r.due_at ? new Date(r.due_at) : null;
+  const when = due ? (dayDiff(due, now) === 0 ? formatTime(due) : formatDue(r.due_at, now)) : "";
+  const open = h("button", { class: "sticky-open", onclick: () => openDetail(r.id) },
+    h("span", { class: "sticky-title hand" }, r.title),
+    h("span", { class: "sticky-when" },
+      when ? h("span", { class: "hand" }, when) : null,
+      h("span", { class: "stamp" }, overdue ? "באיחור" : "חשוב")),
+    r.nag_count ? h("span", { class: "sticky-nag hand" },
+      r.nag_count === 1 ? "הזכרתי פעם אחת" : `הזכרתי ${r.nag_count} פעמים`) : null);
+  const note = h("article", {
+    class: `sticky tone-${overdue ? "yellow" : "pink"}`, style: { "--tilt": TILTS[i % TILTS.length] }, dataset: { id: r.id },
+  }, open);
+  const done = h("button", { class: "sticky-done", "aria-label": `לסמן כבוצע: ${r.title}` }, icon("scribble"), "בוצע");
+  done.addEventListener("click", () => {
+    note.classList.add("peel");
+    setTimeout(() => setDone(r.id, true), 380);
+  });
+  note.append(h("div", { class: "sticky-foot" },
+    cat ? h("span", { class: "sticky-cat" }, cat.emoji ? `${cat.emoji} ${cat.name}` : cat.name) : h("span"),
+    done));
+  return note;
+}
 
-function reminderSection(title, items, now, { key = "", showCategory = true } = {}) {
-  const [sym, color] = SECTION_STYLE[key] || [];
-  return h("section", { class: "section" },
-    h("h2", { class: `section-header ${key === "overdue" ? "overdue" : ""}` },
-      sym ? h("span", { class: "sec-icon", style: { background: color }, "aria-hidden": "true" }, icon(sym)) : null,
-      h("span", { class: "sec-title" }, title), h("span", { class: "count" }, String(items.length))),
-    h("div", { class: "rlist" }, items.map((r) => reminderRow(r, now, { showCategory }))));
+/** One ruled page; each section gets a handwritten heading. `extra` goes at the bottom of the page. */
+function notebook(sections, now, extra = []) {
+  const parts = [];
+  for (const s of sections) {
+    if (!s.items.length) continue;
+    const open = s.items.filter((r) => !r.done_at).length;
+    parts.push(h("h2", { class: "nb-head" }, h("span", { class: "hand" }, s.title),
+      open ? h("span", { class: "nb-count" }, String(open)) : null));
+    for (const r of s.items) parts.push(reminderRow(r, now, { when: s.when, showCategory: s.showCategory !== false }));
+  }
+  parts.push(...extra.filter(Boolean));
+  return parts.length ? h("section", { class: "notebook" }, parts) : null;
 }
 
 function doneToggle(done, now, { showCategory = true } = {}) {
   if (!done.length) return [];
   const sorted = [...done].sort((a, b) => new Date(b.done_at) - new Date(a.done_at));
-  return [
-    h("div", { class: "show-done" },
-      h("button", { class: "btn btn-plain btn-small", onclick: () => { S.showDone = !S.showDone; render(); } },
-        S.showDone ? "הסתרת המשימות שהושלמו" : `הצגת ${done.length} שהושלמו`)),
-    S.showDone ? reminderSection("הושלמו", sorted, now, { showCategory, key: "done" }) : null,
-  ];
+  const link = h("button", { class: "nb-link", onclick: () => { S.showDone = !S.showDone; render(); } },
+    S.showDone ? "הסתרת מה שהושלם" : done.length === 1 ? "הצגת פתק אחד שהושלם" : `הצגת ${done.length} שהושלמו`);
+  if (!S.showDone) return [link];
+  return [h("h2", { class: "nb-head" }, h("span", { class: "hand" }, "הושלמו")),
+    ...sorted.map((r) => reminderRow(r, now, { showCategory })), link];
 }
 
 function banner(iconName, color, title, text, action) {
@@ -394,132 +433,103 @@ function banners() {
   }
   if (S.config && S.config.ai === false) {
     out.push(banner("sparkles", "var(--c-indigo)", "Claude עוד לא מחובר",
-      "התזכורות יישמרו כמו שהן עד שיוגדר מפתח ה־API בשרת."));
+      "הפתקים יישמרו כמו שהם עד שיוגדר מפתח ה־API בשרת."));
   }
   return out;
 }
 
-function progressRing(pct, label) {
-  const r = 25, c = 2 * Math.PI * r;
-  const svg = `<svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="${r}" class="ring-track"/>` +
-    `<circle cx="32" cy="32" r="${r}" class="ring-value" stroke-dasharray="${c}" stroke-dashoffset="${c * (1 - pct)}"/></svg>`;
-  return h("div", { class: "ring", html: svg }, h("span", { class: "ring-label" }, label));
-}
-
-/** The "today" summary at the top of the home screen. Tapping it opens the most pressing reminder. */
-function todayHero(now) {
-  const open = openReminders();
-  const isToday = (iso) => iso && dayDiff(new Date(iso), now) === 0;
-  const doneToday = S.reminders.filter((r) => r.done_at && isToday(r.done_at)).length;
-  if (!open.length && !doneToday) return null;
-  const overdue = open.filter((r) => isOverdue(r, now)).sort(byDue);
-  const today = open.filter((r) => !isOverdue(r, now) && isToday(r.due_at)).sort(byDue);
-  const left = overdue.length + today.length;
-  const total = left + doneToday;
-  const next = overdue[0] || today[0] || open.filter((r) => r.due_at).sort(byDue)[0] || null;
-  const headline = left === 0
-    ? (doneToday ? "הכל סגור להיום" : "אין משימות להיום")
-    : left === 1 ? "נשארה משימה אחת להיום" : `נשארו ${left} משימות להיום`;
-  const lines = [];
-  if (overdue.length) lines.push(h("span", { class: "hero-line strong" }, icon("bellRing"),
-    overdue.length === 1 ? "אחת באיחור, הנודניק כבר מציק" : `${overdue.length} באיחור, הנודניק כבר מציק`));
-  if (next && !isOverdue(next, now)) lines.push(h("span", { class: "hero-line" }, icon("clock"),
-    h("span", { class: "hero-ellipsis" }, `${formatDue(next.due_at, now)} · ${next.title}`)));
-  else if (!overdue.length && !next) lines.push(h("span", { class: "hero-line" }, icon("tray"),
-    `${open.length} בלי מועד, מחכות כשיתפנה זמן`));
-  const label = total ? `${doneToday}/${total}` : "✓";
-  const inner = [
-    progressRing(total ? doneToday / total : 1, label),
-    h("div", { class: "today-text" }, h("strong", {}, headline), ...lines),
-  ];
-  const target = overdue[0] || today[0] || next;
-  return target
-    ? h("button", { class: "today-hero", onclick: () => openDetail(target.id), "aria-label": `${headline}. פתיחת ${target.title}` }, ...inner)
-    : h("div", { class: "today-hero" }, ...inner);
+function emptyNote(doneToday) {
+  return h("div", { class: "empty-note" },
+    h("div", { class: "sticky tone-yellow", style: { "--tilt": "-2deg" } },
+      h("p", { class: "sticky-title hand" }, doneToday ? "הכל סגור להיום!" : "המקרר ריק"),
+      h("p", { class: "empty-text" }, "מה צריך לזכור? אפשר לכתוב או להקליט, ו־Claude יפצל, יבין מתי וימיין למגירות.")),
+    h("button", { class: "btn btn-prominent", onclick: () => openCompose({ focus: true }) }, icon("pencil"), "לכתוב פתק"));
 }
 
 function renderHome() {
   const v = $(VIEWS.home);
   const now = new Date();
   const navbar = navBar({
-    title: "תזכורות",
-    trail: [iconBtn("ellipsis", "אפשרויות", (e) => openMenu(e.currentTarget, [
-      { label: S.showDone ? "הסתרת שהושלמו" : "הצגת שהושלמו", icon: "eye", run: () => { S.showDone = !S.showDone; render(); } },
-      { label: "סידור הקטגוריות עם Claude", icon: "sparkles", run: startOrganize },
-    ]))],
+    title: "היום",
+    lead: iconBtn("gear", "הגדרות", () => switchTab("settings")),
+    trail: [h("button", { class: "pill-btn", onclick: () => switchTab("cats") }, icon("folder"), "מגירות")],
   });
   const title = h("div", { class: "title-block" },
-    h("h1", { class: "large-title t-large-title", id: "home-title" }, "תזכורות"),
-    h("p", { class: "subtitle" }, formatToday()));
+    h("h1", { class: "large-title", id: "home-title" }, "היום"),
+    h("span", { class: "title-hand hand" }, handDate(now)));
   const body = [...banners()];
   if (!S.loaded) {
-    body.push(h("section", { class: "section" }, h("div", { class: "rlist" },
-      [0, 1, 2].map(() => h("div", { class: "row" }, h("div", { class: "skeleton", style: { inlineSize: "26px", blockSize: "26px", borderRadius: "50%" } }),
-        h("div", { style: { flex: "1" } }, h("div", { class: "skeleton", style: { inlineSize: "60%" } }), h("div", { class: "skeleton", style: { inlineSize: "35%", marginBlockStart: "8px", blockSize: "11px" } })))))));
+    body.push(h("section", { class: "notebook" },
+      h("h2", { class: "nb-head" }, h("span", { class: "skeleton", style: { inlineSize: "90px" } })),
+      [0, 1, 2].map(() => h("div", { class: "rrow" }, h("div", { class: "rrow-content" }, h("span", { class: "check" }),
+        h("div", { class: "rrow-main" }, h("div", { class: "skeleton", style: { inlineSize: "62%" } })))))));
   } else {
-    const groups = groupReminders(now);
-    body.push(todayHero(now));
-    if (!groups.some((g) => g.items.length)) {
-      body.push(h("div", { class: "empty" },
-        h("img", { class: "empty-app", src: "icons/icon-192.png", alt: "" }),
-        h("h2", {}, "אין תזכורות פתוחות"),
-        h("p", {}, "מה צריך לזכור? אפשר לכתוב או להקליט, ו־Claude יסדר את השאר."),
-        h("button", { class: "btn btn-prominent", onclick: () => openCompose() }, icon("plus"), "תזכורת חדשה")));
+    const g = groupReminders(now);
+    if (g.fridge.length) {
+      body.push(h("h2", { class: "fridge-label" }, icon("bellRing"), "על המקרר"),
+        h("div", { class: "fridge" }, g.fridge.map((r, i) => stickyNote(r, now, i))));
     }
-    for (const g of groups) if (g.items.length) body.push(reminderSection(g.title, g.items, now, { key: g.key }));
-    body.push(...doneToggle(S.reminders.filter((r) => r.done_at), now));
+    if (!openReminders().length) body.push(emptyNote(g.doneToday.length));
+    const olderDone = S.reminders.filter((r) => r.done_at && dayDiff(new Date(r.done_at), now) !== 0);
+    body.push(notebook([
+      { title: g.fridge.length ? "עוד היום" : "היום", items: [...g.today, ...g.doneToday], when: "time" },
+      { title: "מחר", items: g.tomorrow, when: "time" },
+      { title: "בהמשך", items: g.later, when: "day" },
+      { title: "מתי שיתאפשר", items: g.undated },
+    ], now, doneToggle(olderDone, now)));
   }
   v.replaceChildren(navbar, title, ...body.filter(Boolean));
   observeTitle(v);
 }
 
-// ============================================================ categories
+// ============================================================ drawers (categories)
+function folder({ id, c, n, overdue, next }) {
+  const name = c ? c.name : "בלי מגירה";
+  const tone = c?.color || "gray";
+  const count = n === 0 ? "ריקה" : n === 1 ? "פתק אחד" : `${n} פתקים`;
+  return h("button", {
+    class: `folder ${n ? "" : "empty"}`, style: { "--f": `var(--f-${tone})`, "--fb": `var(--fb-${tone})` },
+    "aria-label": `${name}: ${count}${overdue ? `, ${overdue} באיחור` : ""}`,
+    onclick: () => navigate(() => { S.catId = id; }),
+  },
+    h("span", { class: "folder-tab" }),
+    h("span", { class: "folder-back" }),
+    n ? h("span", { class: "folder-paper p1" }) : null,
+    n ? h("span", { class: "folder-paper p2 hand" }, next?.title || "") : null,
+    h("span", { class: "folder-front" },
+      h("span", { class: "folder-name" }, c ? (c.emoji ? `${c.emoji} ${name}` : name) : `📥 ${name}`),
+      h("span", { class: "folder-count" }, h("span", { class: "hand" }, count),
+        overdue ? h("span", { class: "late" }, "באיחור") : null)));
+}
+
 function renderCats() {
   const v = $(VIEWS.cats);
   const now = new Date();
-  const counts = new Map();
-  const late = new Map();
-  for (const r of openReminders()) {
-    const k = r.category_id || "none";
-    counts.set(k, (counts.get(k) || 0) + 1);
-    if (isOverdue(r, now)) late.set(k, (late.get(k) || 0) + 1);
-  }
-  const card = (id, c) => {
-    const n = counts.get(id) || 0;
-    const overdue = late.get(id) || 0;
-    const nextUp = openReminders().filter((r) => (id === "none" ? !r.category_id : r.category_id === id)).sort(byDue)[0];
-    return h("button", { class: "cat-card", style: { "--c": c ? catColor(c) : "var(--c-gray)" }, onclick: () => navigate(() => { S.catId = id; }) },
-      h("div", { class: "cat-card-top" },
-        h("span", { class: "cat-badge", "aria-hidden": "true" }, c ? c.emoji || "📌" : "📥"),
-        h("span", { class: "cat-count" }, String(n))),
-      h("span", { class: "cat-name" }, c ? c.name : "ללא קטגוריה"),
-      overdue
-        ? h("span", { class: "cat-sub overdue" }, `${overdue} באיחור`)
-        : h("span", { class: "cat-sub" }, nextUp ? nextUp.title : "אין פתוחות"));
+  const stats = (pred) => {
+    const open = openReminders().filter(pred).sort(byDue);
+    return { n: open.length, overdue: open.filter((r) => isOverdue(r, now)).length, next: open[0] };
   };
-  const cards = S.categories.map((c) => card(c.id, c));
-  if (counts.get("none")) cards.push(card("none", null));
-  const body = [
+  const tiles = S.categories.map((c) => folder({ id: c.id, c, ...stats((r) => r.category_id === c.id) }));
+  const none = stats((r) => !r.category_id);
+  if (none.n) tiles.push(folder({ id: "none", c: null, ...none }));
+  tiles.push(h("button", { class: "folder add", onclick: () => openCategoryEditor(null) },
+    icon("plus"), h("span", { class: "hand" }, "מגירה חדשה")));
+  v.replaceChildren(...[
+    navBar({ title: "מגירות", lead: backBtn("היום", () => switchTab("home")),
+      trail: [iconBtn("plus", "מגירה חדשה", () => openCategoryEditor(null))] }),
+    h("div", { class: "title-block" },
+      h("h1", { class: "large-title", id: "cats-title" }, "מגירות"),
+      h("span", { class: "title-hand hand" }, "Claude מסדר לבד")),
+    S.categories.length || none.n ? null
+      : h("p", { class: "lead-note" }, "כשמוסיפים פתקים, Claude פותח מגירות לבד לפי מה שקשור."),
+    h("div", { class: "drawers" }, tiles),
     h("div", { class: "ai-card" },
       h("span", { class: "ai-glyph" }, icon("sparkles")),
       h("div", { class: "banner-text" },
         h("strong", {}, "סידור חכם"),
-        h("span", {}, "Claude ממיין כל תזכורת חדשה. אפשר גם לבקש ממנו לקבץ הכל מחדש.")),
+        h("span", {}, "Claude ממיין כל פתק חדש. אפשר גם לבקש ממנו לסדר את כל המגירות מחדש.")),
       h("button", { class: "btn btn-tinted btn-small", onclick: startOrganize }, "לסדר")),
-  ];
-  if (cards.length) body.push(h("div", { class: "cat-grid" }, cards));
-  else {
-    body.push(h("div", { class: "empty" },
-      h("div", { class: "empty-symbol" }, icon("grid")),
-      h("h2", {}, "עוד אין קטגוריות"),
-      h("p", {}, "כשמוסיפים תזכורות, Claude יוצר קטגוריות לבד לפי מה שקשור.")));
-  }
-  v.replaceChildren(
-    navBar({ title: "קטגוריות", trail: [iconBtn("plus", "קטגוריה חדשה", () => openCategoryEditor(null))] }),
-    h("div", { class: "title-block" },
-      h("h1", { class: "large-title t-large-title", id: "cats-title" }, "קטגוריות"),
-      h("p", { class: "subtitle" }, `${openReminders().length} תזכורות פתוחות`)),
-    ...body);
+  ].filter(Boolean));
   observeTitle(v);
 }
 
@@ -529,32 +539,30 @@ function renderCategory() {
   const c = id === "none" ? null : catById(id);
   if (id !== "none" && !c) { S.catId = null; showView(); return; }
   const now = new Date();
-  const name = c ? c.name : "ללא קטגוריה";
+  const name = c ? c.name : "בלי מגירה";
   const inCat = (r) => (id === "none" ? !r.category_id : r.category_id === id);
   const open = openReminders().filter(inCat).sort(byDue);
   const done = S.reminders.filter((r) => r.done_at && inCat(r));
-  const back = h("button", { class: "icon-btn nav-back", onclick: () => navigate(() => { S.catId = null; }) },
-    icon("back"), h("span", {}, "קטגוריות"));
+  const back = backBtn("מגירות", () => navigate(() => { S.catId = null; }));
   const trail = c ? [iconBtn("ellipsis", "אפשרויות", (e) => openMenu(e.currentTarget, [
-    { label: "עריכת הקטגוריה", icon: "pencil", run: () => openCategoryEditor(c) },
-    { label: "מחיקת הקטגוריה", icon: "trash", destructive: true, run: () => deleteCategory(c) },
+    { label: "עריכת המגירה", icon: "pencil", run: () => openCategoryEditor(c) },
+    { label: "מחיקת המגירה", icon: "trash", destructive: true, run: () => deleteCategory(c) },
   ]))] : [];
   const body = [];
-  if (open.length) body.push(reminderSection("פתוחות", open, now, { showCategory: false, key: "open" }));
-  else {
+  if (!open.length) {
     body.push(h("div", { class: "empty" },
-      h("div", { class: "empty-symbol" }, icon("check")),
-      h("h2", {}, "הכל סגור כאן"),
-      h("p", {}, "אין תזכורות פתוחות בקטגוריה הזאת.")));
+      h("h2", { class: "hand" }, "המגירה ריקה"),
+      h("p", {}, "אין כאן פתקים פתוחים.")));
   }
-  body.push(...doneToggle(done, now, { showCategory: false }));
+  body.push(notebook(
+    [{ title: "בתוך המגירה", items: open, when: "day", showCategory: false }],
+    now, doneToggle(done, now, { showCategory: false })));
   v.replaceChildren(
     navBar({ title: `${c?.emoji ? c.emoji + " " : ""}${name}`, lead: back, trail }),
-    h("div", { class: "title-block", style: { display: "flex", alignItems: "center", gap: "12px" } },
-      h("span", { class: "cat-badge", style: { "--c": c ? catColor(c) : "var(--c-gray)", inlineSize: "48px", blockSize: "48px", fontSize: "25px" } }, c ? c.emoji || "📌" : "📥"),
-      h("div", {}, h("h1", { class: "large-title t-large-title" }, name),
-        h("p", { class: "subtitle" }, open.length ? `${open.length} פתוחות` : "אין פתוחות"))),
-    ...body);
+    h("div", { class: "title-block" },
+      h("h1", { class: "large-title" }, c?.emoji ? h("span", { class: "title-emoji" }, c.emoji) : null, name),
+      h("span", { class: "title-hand hand" }, open.length === 0 ? "" : open.length === 1 ? "פתק אחד פתוח" : `${open.length} פתקים פתוחים`)),
+    ...body.filter(Boolean));
   observeTitle(v);
 }
 
@@ -565,7 +573,7 @@ async function deleteCategory(c) {
     for (const r of S.reminders) if (r.category_id === c.id) r.category_id = null;
     saveCache();
     navigate(() => { S.catId = null; });
-    toast(`הקטגוריה ״${c.name}״ נמחקה. התזכורות שלה נשארו.`);
+    toast(`המגירה ״${c.name}״ נמחקה. הפתקים שלה נשארו.`);
   } catch (e) { toast(errorText(e)); }
 }
 
@@ -658,10 +666,10 @@ function renderSettings() {
       h("div", { class: "list" },
         h("div", { class: "row" }, settingIcon("sparkles", "linear-gradient(135deg,#8B7CFF,#5A45E6)"),
           h("span", { class: "row-title" }, "מודל"), h("span", { class: "row-value" }, prettyModel(S.config?.model))),
-        h("button", { class: "row action", onclick: startOrganize }, "לסדר את כל הקטגוריות מחדש")),
+        h("button", { class: "row action", onclick: startOrganize }, "לסדר את כל המגירות מחדש")),
       h("p", { class: "list-footer" }, S.config?.ai === false
         ? "Claude עוד לא מחובר: צריך להוסיף את מפתח ה־API בהגדרות השרת."
-        : "Claude מפצל כל פתק לתזכורות, מבין מתי, וממיין לקטגוריות לפי מה שקשור.")),
+        : "Claude מפצל כל פתק לתזכורות, מבין מתי, וממיין למגירות לפי מה שקשור.")),
   ];
   if (!isDemo) {
     sections.push(h("section", { class: "section" },
@@ -677,8 +685,8 @@ function renderSettings() {
     `נודניק 1.0${isDemo ? " · מצב הדגמה" : ""}`));
 
   v.replaceChildren(
-    navBar({ title: "הגדרות" }),
-    h("div", { class: "title-block" }, h("h1", { class: "large-title t-large-title", id: "settings-title" }, "הגדרות")),
+    navBar({ title: "הגדרות", lead: backBtn("היום", () => switchTab("home")) }),
+    h("div", { class: "title-block" }, h("h1", { class: "large-title", id: "settings-title" }, "הגדרות")),
     ...sections);
   observeTitle(v);
 }
@@ -708,11 +716,17 @@ let C = null;
 function freshCompose() {
   return { phase: "input", text: "", items: [], source: "text", aiNote: null, voice: null, base: "" };
 }
-function openCompose() {
+function openCompose({ focus = false } = {}) {
   if (!C || C.phase === "saving") C = freshCompose();
   if (C.phase === "listening") C.phase = "input";
   renderCompose();
   openSheet($("#sheet-compose"));
+  if (focus && C.phase === "input") $("#compose-text")?.focus({ preventScroll: true });
+}
+/** The dock's mic: open the pad and start listening in the same tap (iOS needs the gesture). */
+function openComposeVoice() {
+  openCompose();
+  if (C.phase === "input" && voiceAvailable({ serverStt: S.config?.stt })) toggleMic();
 }
 function closeCompose() {
   if (C?.voice && C.phase === "listening") C.voice.cancel();
@@ -733,6 +747,7 @@ function renderCompose() {
   const d = $("#sheet-compose");
   const reviewing = C.phase === "review" || C.phase === "saving";
   const busy = ["thinking", "transcribing", "saving"].includes(C.phase);
+  const n = C.items.length;
   const done = h("button", {
     class: "circle-btn primary", id: "compose-done", "aria-label": reviewing ? "שמירה" : "סידור עם Claude",
     onclick: submitCompose,
@@ -741,47 +756,47 @@ function renderCompose() {
     h("div", { class: "sheet-grabber" }),
     h("div", { class: "sheet-bar" },
       h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeCompose }, icon("xmark")),
-      h("h2", { id: "compose-title" }, reviewing ? (C.items.length > 1 ? `${C.items.length} תזכורות` : "תזכורת חדשה") : "תזכורת חדשה"),
+      h("h2", { id: "compose-title" }, reviewing && n > 1 ? `${n} פתקים` : "פתק חדש"),
       done));
   const body = h("div", { class: "sheet-body" });
   if (!reviewing) {
     const ta = h("textarea", {
-      class: "compose-text", id: "compose-text", placeholder: "מה צריך לזכור?", rows: 4,
+      class: "compose-text hand", id: "compose-text", placeholder: "מה צריך לזכור?", rows: 4,
       "aria-label": "מה צריך לזכור", value: C.text, readOnly: C.phase === "thinking" || C.phase === "transcribing",
     });
     ta.addEventListener("input", () => { C.text = ta.value; syncComposeDone(); });
     ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitCompose(); });
     const canVoice = voiceAvailable({ serverStt: S.config?.stt });
+    const listening = C.phase === "listening";
     const mic = h("button", {
-      class: `mic ${C.phase === "listening" ? "recording" : ""}`, id: "compose-mic",
-      "aria-label": C.phase === "listening" ? "סיום הקלטה" : "הקלטה",
+      class: `mic ${listening ? "recording" : ""}`, id: "compose-mic",
+      "aria-label": listening ? "סיום הקלטה" : "הקלטה",
       disabled: busy, onclick: toggleMic,
-    }, icon(C.phase === "listening" ? "stop" : "mic"));
+    }, icon(listening ? "stop" : "mic"));
     const status = {
-      input: ["הקלטה", canVoice ? "הקשה אחת כדי לדבר, עוד אחת לסיום" : "אפשר גם להכתיב עם המיקרופון שבמקלדת"],
+      input: ["להקליט", canVoice ? "הקשה אחת כדי לדבר, עוד אחת לסיום" : "אפשר גם להכתיב עם המיקרופון שבמקלדת"],
       listening: ["מקשיב…", "הקשה על הריבוע לסיום"],
       transcribing: ["מתמלל…", "רגע אחד"],
-      thinking: ["Claude מסדר…", "מפצל לתזכורות, מבין מתי ובוחר קטגוריה"],
+      thinking: ["Claude קורא…", "מפצל לפתקים, מבין מתי ובוחר מגירה"],
     }[C.phase];
-    body.append(h("div", { class: "compose-card" }, ta,
-      h("div", { class: "compose-tools" }, mic,
-        h("div", { class: "mic-status", id: "mic-status" }, h("strong", {}, status[0]), h("span", {}, status[1])))));
-    if (C.phase === "thinking") {
-      body.append(h("div", { class: "thinking" }, h("span", { class: "sparkle" }, icon("sparkles")), "Claude קורא ומסדר…"));
-    } else if (C.phase === "input" && !C.text.trim()) {
+    body.append(
+      h("div", { class: "pad" }, h("div", { class: "pad-bind", "aria-hidden": "true" }), ta),
+      h("div", { class: "rec" }, mic,
+        h("div", { class: "mic-status", id: "mic-status" }, h("strong", { class: "hand" }, status[0]), h("span", {}, status[1]))));
+    if (C.phase === "input" && !C.text.trim()) {
       body.append(
-        h("p", { class: "hint" }, "אפשר כמה דברים ביחד, עם זמן או בלי. Claude יפצל, יקבע מתי וימיין לקטגוריות."),
+        h("p", { class: "hint" }, "אפשר כמה דברים ביחד, עם זמן או בלי. Claude יפצל לפתקים, יבין מתי וימיין למגירות."),
         h("div", { class: "examples" }, EXAMPLES.map((ex) =>
           h("button", { class: "chip", onclick: () => { C.text = ex; renderCompose(); $("#compose-text")?.focus(); } }, ex))));
     }
   } else {
     body.append(
-      h("div", { class: "compose-card", style: { display: "flex", gap: "12px", alignItems: "flex-start" } },
-        h("p", { style: { margin: 0, flex: 1, color: "var(--label-2)" } }, `״${C.text.trim()}״`),
+      h("div", { class: "scrap" },
+        h("p", { class: "hand" }, C.text.trim()),
         h("button", { class: "btn btn-plain btn-small", onclick: () => { C.phase = "input"; C.items = []; renderCompose(); } }, "עריכה")),
+      h("p", { class: "label" }, icon("sparkles"), n > 1 ? `Claude פיצל ל־${n} פתקים` : "Claude סידר את הפתק"),
       h("div", { class: "proposals" }, C.items.map((it, i) => proposalRow(it, i))),
-      h("p", { class: "ai-note" }, icon("sparkles"),
-        C.aiNote || "סודר על ידי Claude · אפשר לשנות לפני השמירה"));
+      h("p", { class: "ai-note" }, C.aiNote || "אפשר לשנות הכל לפני השמירה"));
   }
   d.replaceChildren(head, body);
   syncComposeDone();
@@ -797,7 +812,7 @@ function syncComposeDone() {
 
 function proposalRow(it, i) {
   const now = new Date();
-  const title = h("input", { class: "proposal-title", value: it.title, "aria-label": "כותרת", maxLength: 300 });
+  const title = h("input", { class: "proposal-title hand", value: it.title, "aria-label": "כותרת", maxLength: 300 });
   title.addEventListener("input", () => { it.title = title.value; syncComposeDone(); });
 
   const timeInput = h("input", { type: "datetime-local", class: "overlay-input", "aria-label": "מועד",
@@ -811,16 +826,16 @@ function proposalRow(it, i) {
     icon("clock"), h("span", {}, it.due_at ? formatDue(it.due_at, now) : "הוספת זמן"), timeInput);
 
   const catOptions = [
-    ...(it.new_category ? [["new", `✨ ${it.new_category.emoji || ""} ${it.new_category.name} (חדשה)`]] : []),
+    ...(it.new_category ? [["new", `✨ ${it.new_category.emoji || ""} ${it.new_category.name} (מגירה חדשה)`]] : []),
     ...S.categories.map((c) => [c.id, `${c.emoji || ""} ${c.name}`]),
-    ["", "ללא קטגוריה"],
+    ["", "בלי מגירה"],
   ];
-  const catSel = h("select", { class: "overlay-input", "aria-label": "קטגוריה" },
+  const catSel = h("select", { class: "overlay-input", "aria-label": "מגירה" },
     catOptions.map(([v, l]) => h("option", { value: v, selected: v === it.catChoice }, l)));
   catSel.addEventListener("change", () => { it.catChoice = catSel.value; renderCompose(); });
   const chosen = it.catChoice === "new" ? { ...it.new_category } : catById(it.catChoice);
   const catChip = h("label", { class: "chip cat-chip", style: { "--c": chosen ? `var(--c-${chosen.color || "gray"})` : "var(--c-gray)" } },
-    h("span", {}, chosen ? `${chosen.emoji ? chosen.emoji + " " : ""}${chosen.name}` : "ללא קטגוריה"), catSel);
+    h("span", {}, chosen ? `${chosen.emoji ? chosen.emoji + " " : ""}${chosen.name}` : "בלי מגירה"), catSel);
 
   const nag = it.nag_every_min ?? S.settings.nag_every_min;
   const nagSel = h("select", { class: "overlay-input", "aria-label": "תדירות הצקה" },
@@ -828,7 +843,7 @@ function proposalRow(it, i) {
   nagSel.addEventListener("change", () => { it.nag_every_min = Number(nagSel.value); renderCompose(); });
   const nagChip = h("label", { class: "chip" }, icon("bell"), h("span", {}, nag === 0 ? "פעם אחת" : nagLabel(nag)), nagSel);
 
-  return h("div", { class: "proposal", style: { "--c": chosen ? `var(--c-${chosen.color || "gray"})` : "var(--c-gray)" } },
+  return h("div", { class: "proposal", style: { "--c": chosen ? `var(--c-${chosen.color || "gray"})` : "var(--c-gray)", "--tilt": i % 2 ? ".7deg" : "-.6deg" } },
     h("div", { class: "proposal-main" }, title,
       h("div", { class: "proposal-chips" }, timeChip, catChip, it.due_at ? nagChip : null,
         it.priority === "high" ? h("span", { class: "chip warn" }, "‼︎ דחוף") : null)),
@@ -1007,13 +1022,13 @@ function renderDetail() {
     h("div", { class: "sheet-grabber" }),
     h("div", { class: "sheet-bar" },
       h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: () => { closeSheet(d); D = null; } }, icon("xmark")),
-      h("h2", {}, "תזכורת"),
+      h("h2", {}, "פתק"),
       h("button", { class: "circle-btn primary", "aria-label": "שמירה", onclick: saveDetail }, icon("check"))));
 
   let hero;
   if (r.done_at) {
-    hero = h("div", { class: "hero" },
-      h("div", { class: "hero-status ok" }, icon("check"), `הושלם ${formatDue(r.done_at, now)}`),
+    hero = h("div", { class: "hero tone-green" },
+      h("div", { class: "hero-status hand ok" }, `הושלם ${formatDue(r.done_at, now)}`),
       h("div", { class: "hero-actions", style: { gridTemplateColumns: "1fr" } },
         h("button", { class: "btn btn-gray", onclick: () => { closeSheet(d); setDone(r.id, false); } }, "להחזיר לרשימה")));
   } else {
@@ -1025,17 +1040,17 @@ function renderDetail() {
     const snoozeBtn = h("button", { class: "btn btn-tinted" }, icon("clock"), "אחר כך");
     snoozeBtn.addEventListener("click", () => snoozeMenu(snoozeBtn, r.id, () => { closeSheet(d); D = null; }));
     const rc = catById(r.category_id);
-    hero = h("div", { class: "hero", style: { "--c": rc ? catColor(rc) : "var(--accent)" } },
-      rc ? h("div", { class: "hero-cat" }, catPill(rc)) : null,
-      h("div", { class: `hero-status ${overdue ? "" : "ok"}` }, icon("clock"),
-        overdue ? `באיחור של ${formatAgo(r.due_at, now)}` : r.due_at ? formatDue(r.due_at, now) : "ללא מועד"),
-      nagInfo ? h("div", { class: "hero-nag" }, nagInfo) : null,
+    hero = h("div", { class: `hero tone-${overdue ? "yellow" : toneOf(rc)}` },
+      rc ? h("div", { class: "hero-cat" }, catTag(rc)) : null,
+      h("div", { class: `hero-status hand ${overdue ? "" : "ok"}` },
+        overdue ? `באיחור של ${formatAgo(r.due_at, now)}` : r.due_at ? formatDue(r.due_at, now) : "בלי מועד"),
+      nagInfo ? h("div", { class: "hero-nag hand" }, nagInfo) : null,
       h("div", { class: "hero-actions" },
         h("button", { class: "btn btn-success", onclick: () => { closeSheet(d); D = null; setDone(r.id, true); } }, icon("check"), "בוצע"),
         snoozeBtn));
   }
 
-  const title = h("input", { class: "title-input", value: D.title, "aria-label": "כותרת", maxLength: 300 });
+  const title = h("input", { class: "title-input hand", value: D.title, "aria-label": "כותרת", maxLength: 300 });
   title.addEventListener("input", () => { D.title = title.value; });
   const notes = h("textarea", { class: "notes-input", value: D.notes, placeholder: "הערות", "aria-label": "הערות", rows: 2 });
   notes.addEventListener("input", () => { D.notes = notes.value; });
@@ -1048,7 +1063,7 @@ function renderDetail() {
     if (dueInput.value) { D.due_at = new Date(dueInput.value).toISOString(); renderDetail(); }
   });
 
-  const cats = [["", "ללא קטגוריה"], ...S.categories.map((c) => [c.id, `${c.emoji || ""} ${c.name}`.trim()])];
+  const cats = [["", "בלי מגירה"], ...S.categories.map((c) => [c.id, `${c.emoji || ""} ${c.name}`.trim()])];
   const created = r.created_at ? `נוצר ${formatDue(r.created_at, now)}` : "";
   const body = h("div", { class: "sheet-body" },
     hero,
@@ -1065,14 +1080,14 @@ function renderDetail() {
           (v) => { D.nag_every_min = Number(v); renderDetail(); }, settingIcon("repeat", "var(--c-orange)")))),
     h("section", { class: "section" },
       h("div", { class: "list" },
-        selectRow("קטגוריה", D.category_id, cats, (v) => { D.category_id = v; renderDetail(); },
+        selectRow("מגירה", D.category_id, cats, (v) => { D.category_id = v; renderDetail(); },
           settingIcon("grid", catColor(catById(D.category_id)))),
         selectRow("עדיפות", D.priority, [["low", "נמוכה"], ["normal", "רגילה"], ["high", "גבוהה ‼︎"]],
           (v) => { D.priority = v; renderDetail(); }, settingIcon("bell", "var(--c-pink)")))),
     h("section", { class: "section" },
       h("div", { class: "list" },
         h("button", { class: "row action destructive", onclick: () => { const id = D.id; closeSheet(d); D = null; deleteReminder(id); } },
-          "מחיקת התזכורת"))),
+          "מחיקת הפתק"))),
     h("p", { class: "meta-foot" }, [created, r.source === "voice" ? "מהקלטה" : null].filter(Boolean).join(" · ")));
   d.replaceChildren(head, body);
 }
@@ -1109,7 +1124,7 @@ async function applyOrganize() {
     O = null;
     closeSheet($("#sheet-organize"));
     render();
-    toast("הקטגוריות סודרו מחדש ✨");
+    toast("המגירות סודרו מחדש ✨");
   } catch (e) {
     O.phase = "review";
     renderOrganize();
@@ -1141,7 +1156,7 @@ function renderOrganize() {
   } else {
     const remById = new Map(S.reminders.map((r) => [r.id, r]));
     body.append(h("p", { class: "hint", style: { marginBlockStart: "4px" } },
-      "ככה Claude מציע לקבץ את התזכורות. ✓ כדי להחיל, ✕ כדי להשאיר כמו שהיה."));
+      "ככה Claude מציע לסדר את המגירות. ✓ כדי להחיל, ✕ כדי להשאיר כמו שהיה."));
     for (const c of O.plan.categories) {
       const items = O.plan.assignments.filter((a) => a.category_key === c.key).map((a) => remById.get(a.reminder_id)).filter(Boolean);
       if (!items.length) continue;
@@ -1168,7 +1183,7 @@ function openCategoryEditor(c) {
 function renderCategoryEditor() {
   const d = $("#sheet-category");
   const save = h("button", { class: "circle-btn primary", "aria-label": "שמירה", disabled: !E.name.trim(), onclick: saveCategory }, icon("check"));
-  const name = h("input", { class: "title-input", value: E.name, placeholder: "שם הקטגוריה", "aria-label": "שם", maxLength: 40 });
+  const name = h("input", { class: "title-input", value: E.name, placeholder: "שם המגירה", "aria-label": "שם", maxLength: 40 });
   name.addEventListener("input", () => { E.name = name.value; save.disabled = !E.name.trim(); });
   const emoji = h("input", { class: "emoji-input", value: E.emoji, "aria-label": "סמל", maxLength: 8 });
   emoji.addEventListener("input", () => { E.emoji = emoji.value.trim(); d.querySelector(".cat-preview .cat-badge").textContent = E.emoji || "📌"; });
@@ -1177,7 +1192,7 @@ function renderCategoryEditor() {
       h("div", { class: "sheet-grabber" }),
       h("div", { class: "sheet-bar" },
         h("button", { class: "circle-btn", "aria-label": "ביטול", onclick: () => closeSheet(d) }, icon("xmark")),
-        h("h2", { id: "category-title" }, E.id ? "עריכת קטגוריה" : "קטגוריה חדשה"),
+        h("h2", { id: "category-title" }, E.id ? "עריכת מגירה" : "מגירה חדשה"),
         save)),
     h("div", { class: "sheet-body" },
       h("div", { class: "cat-preview" }, h("span", { class: "cat-badge", style: { "--c": `var(--c-${E.color})` } }, E.emoji || "📌")),
@@ -1337,8 +1352,8 @@ function hydrateIcons(root = document) {
 
 async function boot() {
   hydrateIcons();
-  for (const t of document.querySelectorAll(".tab")) t.addEventListener("click", () => switchTab(t.dataset.tab));
-  $("#add-btn").addEventListener("click", () => openCompose());
+  $("#write-btn").addEventListener("click", () => openCompose({ focus: true }));
+  $("#mic-btn").addEventListener("click", openComposeVoice);
   makeSheet($("#sheet-compose"), { onRequestClose: closeCompose });
   makeSheet($("#sheet-detail"), { onRequestClose: () => { closeSheet($("#sheet-detail")); D = null; } });
   makeSheet($("#sheet-organize"), { onRequestClose: () => { O = null; closeSheet($("#sheet-organize")); } });
