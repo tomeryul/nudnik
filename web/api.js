@@ -70,6 +70,12 @@ class HttpApi {
   saveSettings(settings, tz) { return this.req("/settings", { method: "PUT", body: { settings, tz } }); }
   shareCode() { return this.req("/share-code", { method: "POST", body: {} }); }
   revokeShareCode() { return this.req("/share-code", { method: "DELETE" }); }
+  telegramStatus() { return this.req("/telegram/status"); }
+  telegramBot(token, appUrl) { return this.req("/telegram/bot", { method: "POST", body: { token, app_url: appUrl } }); }
+  removeTelegramBot() { return this.req("/telegram/bot", { method: "DELETE" }); }
+  telegramLink(appUrl) { return this.req("/telegram/link", { method: "POST", body: { app_url: appUrl } }); }
+  telegramUnlink() { return this.req("/telegram/link", { method: "DELETE" }); }
+  telegramTest() { return this.req("/telegram/test", { method: "POST", body: {} }); }
   transcribe(blob, lang = "he") {
     return this.req(`/transcribe?lang=${lang}`, { method: "POST", raw: blob, contentType: blob.type || "audio/mp4" });
   }

@@ -13,6 +13,7 @@ const DEFAULT_SETTINGS = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
+  escalate: { enabled: true, after: 2, only_high: false },
 };
 const COLORS = ["red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray"];
 
@@ -30,6 +31,7 @@ const S = {
   joined: true,
   installGate: false,
   share: null, // the iPhone Shortcut's connection: { since, last_used_at } or null
+  telegram: null, // escalation bot: { bot, can_setup, linked: { name, since } | null }
 };
 const scrollPos = {};
 
@@ -81,7 +83,7 @@ function errorText(e) {
 function saveCache() {
   if (isDemo) return;
   try {
-    localStorage.setItem(CACHE, JSON.stringify({ categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share }));
+    localStorage.setItem(CACHE, JSON.stringify({ categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share, telegram: S.telegram }));
   } catch { /* storage full or blocked */ }
 }
 function loadCache() {
@@ -606,6 +608,7 @@ function changeSettings(patch) {
     ...S.settings, ...patch,
     quiet: { ...S.settings.quiet, ...(patch.quiet || {}) },
     summary: { ...S.settings.summary, ...(patch.summary || {}) },
+    escalate: { ...DEFAULT_SETTINGS.escalate, ...S.settings.escalate, ...(patch.escalate || {}) },
   };
   render();
   clearTimeout(settingsTimer);
@@ -672,6 +675,7 @@ function renderSettings() {
         ? "Claude עוד לא מחובר: צריך להוסיף את מפתח ה־API בהגדרות השרת."
         : "Claude מפצל כל פתק לתזכורות, מבין מתי, וממיין למגירות לפי מה שקשור.")),
   ];
+  if (!isDemo) sections.push(escalationSection(s));
   if (!isDemo) {
     sections.push(h("section", { class: "section" },
       h("h3", { class: "list-header" }, "קיצור דרך באייפון"),
@@ -1124,7 +1128,7 @@ function renderDetail() {
       h("div", { class: "list" },
         h("button", { class: "row action destructive", onclick: () => { const id = D.id; closeSheet(d); D = null; deleteReminder(id); } },
           "מחיקת הפתק"))),
-    h("p", { class: "meta-foot" }, [created, { voice: "מהקלטה", share: "מקיצור הדרך באייפון" }[r.source]].filter(Boolean).join(" · ")));
+    h("p", { class: "meta-foot" }, [created, { voice: "מהקלטה", share: "מקיצור הדרך באייפון", telegram: "מטלגרם" }[r.source]].filter(Boolean).join(" · ")));
   d.replaceChildren(head, body);
 }
 
@@ -1457,6 +1461,213 @@ function renderShareSheet() {
       codeSection, shareSteps, siriSteps));
 }
 
+// ============================================================ escalation to Telegram
+// iPhone web push shows no buttons and can't ring through Silent or Focus. A
+// reminder that keeps being ignored also comes from the owner's Telegram bot,
+// whose message has ✓ בוצע and snooze buttons. The setup is two steps here:
+// paste the token from @BotFather, then press Start in the bot (a one-time link).
+const ESCALATE_AFTER = [
+  [0, "מיד"], [1, "אחרי התראה אחת"], [2, "אחרי 2 התראות"], [3, "אחרי 3 התראות"], [5, "אחרי 5 התראות"],
+];
+const TG_BLUE = "#2AABEE";
+
+function escalationSection(s) {
+  const e = { ...DEFAULT_SETTINGS.escalate, ...(s.escalate || {}) };
+  const t = S.telegram;
+  const linked = Boolean(t?.linked);
+  const status = linked ? "מחובר" : t?.bot ? "צריך ללחוץ Start" : "לא מחובר";
+  const rows = [
+    h("button", { class: "row", onclick: openTelegramSheet }, settingIcon("send", TG_BLUE),
+      h("span", { class: "row-title" }, "טלגרם"), h("span", { class: "row-value" }, status),
+      h("span", { class: "row-chevron" }, icon("chevron"))),
+  ];
+  if (linked) {
+    rows.push(switchRow("לשלוח גם לטלגרם", e.enabled, (on) => changeSettings({ escalate: { enabled: on } }), settingIcon("alert", "var(--c-red)")));
+    if (e.enabled) {
+      rows.push(
+        selectRow("מתי", e.after, ESCALATE_AFTER, (v) => changeSettings({ escalate: { after: Number(v) } })),
+        selectRow("אילו פתקים", e.only_high ? "high" : "all", [["all", "כולם"], ["high", "רק דחופים ‼︎"]],
+          (v) => changeSettings({ escalate: { only_high: v === "high" } })));
+    }
+  }
+  const footer = !linked
+    ? "באייפון אין כפתורים בהתראה, והיא לא מצלצלת במצב שקט. מחברים בוט טלגרם, ופתק שמתעלמים ממנו יגיע גם משם, עם ✓ בוצע ודחייה."
+    : !e.enabled
+    ? "ההצקות נשארות רק בהתראות של האפליקציה."
+    : e.after === 0
+    ? "כל התראה מגיעה גם מהבוט בטלגרם, עם ✓ בוצע ודחייה."
+    : `פתק שלא סימנו בוצע ולא דחו ${e.after === 1 ? "אחרי התראה אחת" : `אחרי ${e.after} התראות`} מגיע גם מהבוט בטלגרם, עם ✓ בוצע ודחייה, וכך גם כל הצקה אחריו.`;
+  return h("section", { class: "section" },
+    h("h3", { class: "list-header" }, "כשמתעלמים"),
+    h("div", { class: "list" }, ...rows),
+    h("p", { class: "list-footer" }, footer));
+}
+
+let TG = null; // { token, busy, linkUrl, poll }
+const appBase = () => new URL("./", location.href).href;
+
+function openTelegramSheet() {
+  TG = { token: "", busy: false, linkUrl: null, poll: 0 };
+  renderTelegramSheet();
+  openSheet($("#sheet-telegram"));
+  if (S.telegram?.bot && !S.telegram?.linked) newTelegramLink();
+}
+function closeTelegramSheet() {
+  if (TG) clearInterval(TG.poll);
+  TG = null;
+  closeSheet($("#sheet-telegram"));
+  render();
+}
+
+function setTelegram(t) {
+  S.telegram = t;
+  saveCache();
+  if (TG) renderTelegramSheet();
+}
+
+/** A fresh one-time link to the bot, then watch for the Start press. */
+async function newTelegramLink() {
+  try {
+    const res = await api.telegramLink(appBase());
+    if (!TG) return;
+    TG.linkUrl = res.link_url;
+    setTelegram(res.telegram);
+    watchTelegramLink();
+  } catch (e) { toast(errorText(e)); }
+}
+function watchTelegramLink() {
+  clearInterval(TG.poll);
+  const until = Date.now() + 10 * 60_000;
+  TG.poll = setInterval(() => {
+    if (!TG || Date.now() > until) return clearInterval(TG?.poll);
+    if (document.visibilityState === "visible") checkTelegramLinked();
+  }, 3000);
+}
+async function checkTelegramLinked() {
+  try {
+    const { telegram } = await api.telegramStatus();
+    const was = Boolean(S.telegram?.linked);
+    setTelegram(telegram);
+    if (!was && telegram.linked) {
+      clearInterval(TG?.poll);
+      toast("טלגרם מחובר ✓");
+    }
+  } catch { /* try again on the next tick */ }
+}
+
+async function connectTelegramBot() {
+  const token = TG.token.trim();
+  if (!token) return;
+  TG.busy = true;
+  renderTelegramSheet();
+  try {
+    const res = await api.telegramBot(token, appBase());
+    TG.token = "";
+    TG.linkUrl = res.link_url;
+    setTelegram(res.telegram);
+    watchTelegramLink();
+  } catch (e) { toast(e.message && e.status !== 0 && e.code?.startsWith("telegram_") ? e.message : errorText(e)); }
+  if (TG) { TG.busy = false; renderTelegramSheet(); }
+}
+
+async function telegramAction(run, done) {
+  TG.busy = true;
+  renderTelegramSheet();
+  try {
+    const res = await run();
+    if (res?.telegram) setTelegram(res.telegram);
+    if (done) toast(typeof done === "function" ? done(res) : done);
+  } catch (e) { toast(errorText(e)); }
+  if (TG) { TG.busy = false; renderTelegramSheet(); }
+}
+const testTelegram = () => telegramAction(() => api.telegramTest(),
+  (res) => res.sent ? "נשלחה הודעת ניסיון לטלגרם" : "ההודעה לא נשלחה. אולי הבוט נחסם בטלגרם?");
+function askTelegramUnlink(e) {
+  openMenu(e.currentTarget, [{ label: "לנתק את הצ׳אט", destructive: true,
+    run: () => telegramAction(() => api.telegramUnlink(), "הצ׳אט נותק. תזכורות כבר לא יגיעו לטלגרם.") }]);
+}
+function askTelegramRemoveBot(e) {
+  openMenu(e.currentTarget, [{ label: "להסיר את הבוט מנודניק", destructive: true,
+    run: () => telegramAction(() => api.removeTelegramBot(), "הבוט הוסר. אפשר לחבר בוט אחר.") }]);
+}
+
+function renderTelegramSheet() {
+  const d = $("#sheet-telegram");
+  if (!TG) return;
+  const t = S.telegram || {};
+  const b = (x) => h("b", {}, x);
+  const mono = (x) => h("bdi", {}, h("code", { class: "mono", dir: "ltr" }, x));
+  const handle = (x) => h("bdi", { dir: "ltr" }, x);
+  const step = (n, ...content) => h("li", { class: "install-step share-step" },
+    h("span", { class: "install-num" }, String(n)), h("div", { class: "share-step-text" }, ...content));
+  const sections = [];
+
+  if (!t.bot) {
+    const input = h("input", {
+      class: "field", placeholder: "123456789:AA…", "aria-label": "הטוקן מ־BotFather", value: TG.token,
+      autocomplete: "off", autocapitalize: "off", spellcheck: false, inputmode: "url",
+    });
+    input.addEventListener("input", () => {
+      TG.token = input.value;
+      $("#tg-connect").disabled = TG.busy || !TG.token.trim();
+    });
+    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") connectTelegramBot(); });
+    sections.push(
+      h("section", { class: "section" },
+        h("h3", { class: "list-header" }, "בוט משלך"),
+        h("ol", { class: "install-steps" },
+          step(1, "בטלגרם פותחים את ", h("a", { href: "https://t.me/BotFather", target: "_blank", rel: "noopener" }, handle("@BotFather")),
+            " ושולחים לו ", mono("/newbot"), "."),
+          step(2, "בוחרים שם, למשל ", b("הנודניק שלי"), ", ושם משתמש באנגלית שנגמר ב־", mono("bot"), "."),
+          step(3, "BotFather עונה עם טוקן, שורה כמו ", mono("123456789:AAH…"), ". מעתיקים אותה ומדביקים כאן:"))),
+      h("section", { class: "section tg-token" },
+        input,
+        h("button", { class: "btn btn-prominent btn-large btn-block", id: "tg-connect", disabled: TG.busy || !TG.token.trim(),
+          onclick: connectTelegramBot }, TG.busy ? h("span", { class: "spinner" }) : "חיבור הבוט"),
+        h("p", { class: "list-footer" }, "הטוקן נשמר רק בשרת של נודניק ולא מוצג שוב. מי שמחזיק בו שולט בבוט, אז לא משתפים אותו.")));
+  } else if (!t.linked) {
+    sections.push(h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "חיבור הצ׳אט"),
+      h("p", { class: "share-intro tg-ready" }, "הבוט ", handle(`@${t.bot}`), " מוכן. פותחים אותו בטלגרם ולוחצים ", b("התחל"), " ", h("bdi", { class: "en" }, "(Start)"), "."),
+      TG.linkUrl
+        ? h("a", { class: "btn btn-prominent btn-large btn-block", href: TG.linkUrl, target: "_blank", rel: "noopener" },
+          icon("send"), "פתיחה בטלגרם")
+        : h("button", { class: "btn btn-prominent btn-large btn-block", disabled: true }, h("span", { class: "spinner" })),
+      h("p", { class: "list-footer" }, "הקישור תקף לחצי שעה. אחרי ״התחל״ חוזרים לכאן, וזה מתעדכן לבד.")));
+  } else {
+    const since = t.linked.since ? ` · מ־${dayMonth.format(new Date(t.linked.since))}` : "";
+    sections.push(h("section", { class: "section" },
+      h("div", { class: "list" },
+        h("div", { class: "row" }, settingIcon("check", "var(--c-green)"),
+          h("span", { class: "row-title" }, "מחובר"),
+          h("span", { class: "row-value" }, `${t.linked.name || "הצ׳אט שלך"}${since}`)),
+        h("button", { class: "row action", disabled: TG.busy, onclick: testTelegram }, "שליחת הודעת ניסיון"),
+        h("button", { class: "row action destructive", disabled: TG.busy, onclick: askTelegramUnlink }, "ניתוק הצ׳אט")),
+      h("p", { class: "list-footer" },
+        "אפשר גם לכתוב לבוט פתק, או להעביר אליו הודעה מכל צ׳אט, והוא נשמר בנודניק. ", h("bdi", { dir: "ltr" }, "/list"), " מראה מה פתוח עכשיו.")));
+  }
+  if (t.bot && t.can_setup) {
+    sections.push(h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "הבוט"),
+      h("div", { class: "list" },
+        h("div", { class: "row" }, settingIcon("send", TG_BLUE), h("span", { class: "row-title", dir: "ltr" }, `@${t.bot}`)),
+        h("button", { class: "row action destructive", disabled: TG.busy, onclick: askTelegramRemoveBot }, "הסרת הבוט")),
+      h("p", { class: "list-footer" }, "כדי להחליף בוט מסירים את הזה ומחברים חדש.")));
+  }
+
+  d.replaceChildren(
+    h("div", { class: "sheet-head" },
+      h("div", { class: "sheet-grabber" }),
+      h("div", { class: "sheet-bar" },
+        h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeTelegramSheet }, icon("xmark")),
+        h("h2", { id: "telegram-title" }, "טלגרם"),
+        h("span", {}))),
+    h("div", { class: "sheet-body" },
+      h("p", { class: "share-intro" },
+        "באייפון, התראה של אפליקציה כזו לא מציגה כפתורים ולא מצלצלת במצב שקט. פתק שמתעלמים ממנו יגיע גם מהבוט שלך בטלגרם, ושם ✓ בוצע ודחייה עובדים ישר מההודעה."),
+      ...sections));
+}
+
 // ============================================================ deep links from notifications
 function handleDeepLink(href = location.href) {
   const u = new URL(href, location.href);
@@ -1477,6 +1688,7 @@ async function refresh() {
     S.reminders = st.reminders;
     S.settings = st.settings || DEFAULT_SETTINGS;
     S.share = st.share ?? null;
+    S.telegram = st.telegram ?? null;
     S.loaded = true;
     saveCache();
     if (!document.querySelector("dialog.sheet[open]")) render();
@@ -1526,6 +1738,7 @@ async function boot() {
   makeSheet($("#sheet-category"));
   makeSheet($("#sheet-join"));
   makeSheet($("#sheet-share"), { onRequestClose: () => { closeSheet($("#sheet-share")); SH = null; } });
+  makeSheet($("#sheet-telegram"), { onRequestClose: closeTelegramSheet });
 
   loadCache();
   showView();
@@ -1552,7 +1765,10 @@ async function boot() {
     else if (!document.querySelector("dialog.sheet[open]") && !document.querySelector(".rrow-content.dragging")) render();
   }, 30_000);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") refresh();
+    if (document.visibilityState === "visible") {
+      refresh();
+      if (TG) checkTelegramLinked(); // back from Telegram after pressing Start
+    }
   });
 }
 

@@ -812,3 +812,9 @@ a.row:active, button.row:active { background: var(--fill); }
 .share-inline-copy { display: inline-block; margin-inline-start: 8px; vertical-align: middle; }
 .row-chevron { display: grid; place-items: center; color: var(--ink-3); font-size: 15px; flex: none; }
 .en { white-space: nowrap; }
+
+/* ------------------------------------------------------------ Telegram setup sheet */
+a.btn { text-decoration: none; }
+.tg-token { display: grid; gap: 12px; }
+.tg-token .list-footer { margin-block-start: -4px; }
+.tg-ready { margin-inline: 6px; }

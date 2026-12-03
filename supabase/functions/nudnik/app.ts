@@ -14,6 +14,11 @@
 //   POST /ai-check               diagnostics: run the parser/organizer on sample input (cron secret)
 //   POST /share                  iPhone Shortcut (share sheet / Siri): read, sort and save at once
 //   POST/DELETE /share-code      make or switch off the Shortcut's connection code
+//   POST/DELETE /telegram/bot    connect (token from @BotFather) or remove the escalation bot
+//   POST/DELETE /telegram/link   one-time t.me link to link a chat, or unlink it
+//   GET  /telegram/status        bot and link state (the app polls it while linking)
+//   POST /telegram/test          a sample message with buttons
+//   POST /telegram/webhook       Telegram: button taps, /start <code>, notes sent to the bot
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, type Sql } from "./db.ts";
 import {
@@ -21,6 +26,10 @@ import {
   ORGANIZE_EFFORT, organize, PARSE_EFFORT, type ParsedReminder, parseNote, type OrganizePlan, type SharedImage,
 } from "./ai.ts";
 import { isAllowedPushEndpoint, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
+import {
+  closeLive, escalate, type EscalationRow, handleWebhook, makeLinkCode, removeBot, sendTest, setupBot,
+  type SetupProblem, telegramInfo, unlink,
+} from "./telegram.ts";
 import {
   addDays, endOfLocalDay, hmToMinutes, isHm, isLocalDateTime, isValidTz, localDateStr,
   localDateTimeStr, localMinutes, partsInTz, quietWindowEnd, zonedToUtc,
@@ -102,12 +111,18 @@ interface Settings {
   nag_every_min: number;
   quiet: { enabled: boolean; from: string; to: string };
   summary: { enabled: boolean; at: string };
+  // Ignored reminders also go to Telegram: after `after` notifications without a tap,
+  // every further one (all reminders, or only the urgent ‼︎ ones).
+  escalate: { enabled: boolean; after: number; only_high: boolean };
 }
+
+export const ESCALATE_AFTER = [0, 1, 2, 3, 5] as const;
 
 const DEFAULT_SETTINGS: Settings = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
+  escalate: { enabled: true, after: 2, only_high: false },
 };
 
 function mergeSettings(raw: unknown): Settings {
@@ -122,6 +137,11 @@ function mergeSettings(raw: unknown): Settings {
     summary: {
       enabled: typeof s.summary?.enabled === "boolean" ? s.summary.enabled : DEFAULT_SETTINGS.summary.enabled,
       at: isHm(s.summary?.at) ? s.summary.at : DEFAULT_SETTINGS.summary.at,
+    },
+    escalate: {
+      enabled: typeof s.escalate?.enabled === "boolean" ? s.escalate.enabled : DEFAULT_SETTINGS.escalate.enabled,
+      after: ESCALATE_AFTER.includes(s.escalate?.after) ? s.escalate.after : DEFAULT_SETTINGS.escalate.after,
+      only_high: typeof s.escalate?.only_high === "boolean" ? s.escalate.only_high : DEFAULT_SETTINGS.escalate.only_high,
     },
   };
 }
@@ -170,7 +190,7 @@ async function body(req: Request): Promise<Record<string, any>> {
 
 const REMINDER_COLS = (sql: Sql) =>
   sql`id, category_id, title, notes, due_at, priority, nag_every_min, nag_count,
-      last_nagged_at, next_nag_at, done_at, source, created_at, updated_at`;
+      last_nagged_at, next_nag_at, done_at, source, created_at, updated_at, escalated_at`;
 
 const CATEGORY_COLS = (sql: Sql) => sql`id, name, emoji, color, sort, created_at`;
 
@@ -277,7 +297,7 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share] = await Promise.all([
+  const [categories, reminders, share, telegram] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql)} from nudnik.reminders
@@ -285,6 +305,7 @@ async function routeState(sql: Sql, user: User) {
         and (done_at is null or done_at > now() - interval '14 days')
       order by due_at asc nulls last, created_at asc`,
     shareInfo(sql, user.id),
+    telegramInfo(sql, user.id),
   ]);
   return json({
     categories,
@@ -292,6 +313,7 @@ async function routeState(sql: Sql, user: User) {
     settings: user.settings,
     tz: user.tz,
     share,
+    telegram,
     server_time: new Date().toISOString(),
   });
 }
@@ -399,7 +421,7 @@ async function insertReminders(sql: Sql, user: User, items: Record<string, any>[
         nag_lines: nagLines,
         next_nag_at: doneAt ? null : due,
         done_at: doneAt,
-        source: ["voice", "share"].includes(it.source) ? it.source : "text",
+        source: ["voice", "share", "telegram"].includes(it.source) ? it.source : "text",
         raw_text: str(it.raw_text, 4000),
       };
       // An undo after delete re-creates the same row with its old id.
@@ -439,10 +461,12 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
     set.next_nag_at = due;
     set.nag_count = 0;
     set.last_nagged_at = null;
+    set.ignored_nags = 0;
   }
   if (b.done === true && !cur.done_at) {
     set.done_at = now;
     set.next_nag_at = null;
+    set.ignored_nags = 0;
   } else if (b.done === false && cur.done_at) {
     set.done_at = null;
     const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
@@ -454,6 +478,7 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
       : new Date(now.getTime() + Math.min(Math.max(Number(b.snooze_min) || 10, 1), 7 * 1440) * 60_000);
     if (until) {
       set.next_nag_at = until;
+      set.ignored_nags = 0; // a snooze is an answer: escalation counts again from zero
       if (!cur.due_at && set.due_at === undefined) set.due_at = until;
     }
   }
@@ -461,15 +486,23 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
     update nudnik.reminders set ${sql(set as any)}
     where id = ${id} and user_id = ${user.id}
     returning ${REMINDER_COLS(sql)}`;
+  // Its Telegram message (if it escalated) loses the buttons and says what happened.
+  if (cur.tg_message_id && (set.done_at || set.ignored_nags === 0)) {
+    const state = set.done_at ? { done: true as const } : r.next_nag_at ? { until: r.next_nag_at as Date, tz: user.tz } : { deleted: true as const };
+    await closeLive(sql, cur, state).catch((e) => console.error("telegram close", e));
+  }
   return json({ reminder: r, categories: b.new_category ? await userCategories(sql, user.id) : undefined });
 }
 
 async function routeDeleteReminder(sql: Sql, user: User, id: string) {
   const [r] = await sql`
     delete from nudnik.reminders where id = ${id} and user_id = ${user.id}
-    returning id, category_id, title, notes, due_at, priority, nag_every_min, nag_lines, done_at, source`;
+    returning id, category_id, title, notes, due_at, priority, nag_every_min, nag_lines, done_at, source,
+              tg_chat_id, tg_message_id`;
   if (!r) throw new HttpError(404, "not_found");
-  return json({ deleted: r });
+  if (r.tg_message_id) await closeLive(sql, r, { deleted: true }).catch((e) => console.error("telegram close", e));
+  const { tg_chat_id: _c, tg_message_id: _m, ...deleted } = r;
+  return json({ deleted });
 }
 
 async function routeCategory(sql: Sql, req: Request, user: User, id: string | null) {
@@ -641,6 +674,7 @@ async function routeSettings(sql: Sql, req: Request, user: User) {
     ...incoming,
     quiet: { ...user.settings.quiet, ...(incoming.quiet ?? {}) },
     summary: { ...user.settings.summary, ...(incoming.summary ?? {}) },
+    escalate: { ...user.settings.escalate, ...(incoming.escalate ?? {}) },
   });
   const tz = isValidTz(b.tz) ? b.tz : user.tz;
   await sql`
@@ -986,6 +1020,7 @@ async function readAndSave(
   user: User,
   share: SharedInput,
   note: { text: string; chat: boolean; cut: boolean },
+  source: "share" | "telegram" = "share",
 ): Promise<{ status: number; text: string }> {
   const text = note.text;
   const now = nowInfo(user.tz);
@@ -1012,7 +1047,7 @@ async function readAndSave(
   }
   if (!items.length) return { status: 200, text: "לא מצאתי מה לשמור. אפשר לנסות שוב, עם כמה מילים על מה להזכיר." };
   const rawText = share.image ? ["[צילום מסך]", text].filter(Boolean).join("\n") : text;
-  await insertReminders(sql, user, items.map((it) => ({ ...it, source: "share", raw_text: rawText })));
+  await insertReminders(sql, user, items.map((it) => ({ ...it, source, raw_text: rawText })));
   if (raw) {
     return {
       status: 200,
@@ -1045,6 +1080,86 @@ async function routeShareCode(sql: Sql, req: Request, user: User) {
   return json({ code, share: await shareInfo(sql, user.id) }, 201);
 }
 
+// ---------------------------------------------------------------- telegram (escalation)
+//
+// The logic is in telegram.ts; these routes add the account and the HTTP shape.
+
+const TG_PROBLEMS: Record<SetupProblem, [number, string]> = {
+  bad_token: [400, "הטוקן לא נכון. מעתיקים אותו שוב מההודעה של BotFather (מספר, נקודתיים ואותיות)."],
+  not_bot: [400, "הטוקן הזה לא של בוט."],
+  webhook_failed: [502, "טלגרם לא הסכים לחבר את הבוט לשרת. כדאי לנסות שוב עוד מעט."],
+  bot_owned: [403, "הבוט כבר מחובר ממכשיר של חשבון אחר."],
+};
+
+/** This function's public address, for Telegram's webhook. */
+async function functionUrl(sql: Sql): Promise<string> {
+  const explicit = Deno.env.get("NUDNIK_PUBLIC_URL");
+  if (explicit) return explicit.replace(/\/+$/, "");
+  const supabase = Deno.env.get("SUPABASE_URL");
+  if (supabase?.startsWith("https://")) return `${supabase.replace(/\/+$/, "")}/functions/v1/nudnik`;
+  const [row] = await sql`select value from nudnik.config where key = 'tick_url'`;
+  if (row?.value) return String(row.value).replace(/\/tick$/, "");
+  throw new HttpError(500, "no_public_url", "set NUDNIK_PUBLIC_URL");
+}
+
+/** The app's own address (where "פתיחה בנודניק" leads), as the app reports it. */
+function appUrl(v: unknown): string | null {
+  const s = str(v, 300);
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    return u.protocol === "https:" || u.hostname === "127.0.0.1" || u.hostname === "localhost" ? `${u.origin}${u.pathname}` : null;
+  } catch {
+    return null;
+  }
+}
+
+async function routeTelegram(sql: Sql, req: Request, user: User, what: string) {
+  const m = req.method;
+  if (what === "bot" && m === "POST") {
+    const b = await body(req);
+    const token = String(b.token ?? "").trim();
+    const res = await setupBot(sql, user.id, token, `${await functionUrl(sql)}/telegram/webhook`);
+    if (!res.ok) {
+      const [status, message] = TG_PROBLEMS[res.problem];
+      if (res.detail) console.error("telegram setup", res.problem, res.detail);
+      throw new HttpError(status, `telegram_${res.problem}`, message);
+    }
+    const link = await makeLinkCode(sql, user.id, appUrl(b.app_url));
+    return json({ telegram: await telegramInfo(sql, user.id), link_url: link?.url ?? null }, 201);
+  }
+  if (what === "bot" && m === "DELETE") {
+    if (!(await removeBot(sql, user.id))) throw new HttpError(403, "telegram_bot_owned", TG_PROBLEMS.bot_owned[1]);
+    return json({ telegram: await telegramInfo(sql, user.id) });
+  }
+  if (what === "link" && m === "POST") {
+    const b = await body(req);
+    const link = await makeLinkCode(sql, user.id, appUrl(b.app_url));
+    if (!link) throw new HttpError(409, "telegram_no_bot", "קודם מחברים בוט.");
+    return json({ link_url: link.url, telegram: await telegramInfo(sql, user.id) });
+  }
+  if (what === "link" && m === "DELETE") {
+    await unlink(sql, user.id);
+    return json({ telegram: await telegramInfo(sql, user.id) });
+  }
+  if (what === "status" && m === "GET") return json({ telegram: await telegramInfo(sql, user.id) });
+  if (what === "test" && m === "POST") {
+    return json({ sent: await sendTest(sql, user.id) });
+  }
+  throw new HttpError(404, "not_found");
+}
+
+/** A note sent to the bot: read and saved like a shared one; the answer is the bot's reply. */
+async function telegramNote(sql: Sql, userId: string, text: string, image: { media_type: string; data: string } | null) {
+  const [u] = await sql`
+    update nudnik.users set last_seen_at = now() where id = ${userId}
+    returning id, tz, settings, ai_day::text, ai_calls`;
+  if (!u) return "החשבון לא נמצא.";
+  const user: User = { ...(u as any), settings: mergeSettings(u.settings) };
+  const share: SharedInput = { token: "", text, image: image as SharedImage | null, problem: null };
+  return (await readAndSave(sql, user, share, noteForModel(text), "telegram")).text;
+}
+
 // ---------------------------------------------------------------- tick
 
 const GENERIC_NAGS = [
@@ -1064,15 +1179,23 @@ function nagBody(r: { nag_count: number; nag_lines: string[]; notes: string | nu
   return idx < lines.length ? lines[idx] : [...lines, ...GENERIC_NAGS][idx % (lines.length + GENERIC_NAGS.length)];
 }
 
+/** Whether this nag also goes to Telegram: the chat is linked and enough went by without a tap. */
+export function shouldEscalate(r: { link_chat: unknown; priority: string; ignored_nags: number }, s: Settings): boolean {
+  return Boolean(r.link_chat) && s.escalate.enabled && (!s.escalate.only_high || r.priority === "high") &&
+    r.ignored_nags >= s.escalate.after;
+}
+
 export async function runTick(sql: Sql) {
   const now = new Date();
   const due: any[] = await sql.begin(async (tx: any) => {
     const rows = await tx`
       select r.id, r.user_id, r.title, r.notes, r.nag_lines, r.nag_count, r.nag_every_min,
-             c.emoji, u.tz, u.settings
+             r.priority, r.due_at, r.ignored_nags, r.tg_chat_id, r.tg_message_id,
+             c.emoji, u.tz, u.settings, t.chat_id as link_chat, t.app_url
       from nudnik.reminders r
       join nudnik.users u on u.id = r.user_id
       left join nudnik.categories c on c.id = r.category_id
+      left join nudnik.telegram_links t on t.user_id = r.user_id
       where r.done_at is null and r.next_nag_at is not null and r.next_nag_at <= now()
       order by r.next_nag_at
       limit 300
@@ -1092,7 +1215,7 @@ export async function runTick(sql: Sql) {
         : null;
       await tx`
         update nudnik.reminders
-        set nag_count = nag_count + 1, last_nagged_at = now(), next_nag_at = ${next}
+        set nag_count = nag_count + 1, ignored_nags = ignored_nags + 1, last_nagged_at = now(), next_nag_at = ${next}
         where id = ${r.id}`;
       out.push(r);
     }
@@ -1124,8 +1247,20 @@ export async function runTick(sql: Sql) {
     sent += res.sent;
   }
 
+  // Ignored for a while: the same nag also comes from the Telegram bot, with buttons.
+  const toTelegram = due.filter((r) => shouldEscalate(r, mergeSettings(r.settings))).map((r) => ({
+    id: r.id, user_id: r.user_id, title: r.title, emoji: r.emoji, priority: r.priority, due_at: r.due_at,
+    ignored: r.ignored_nags, tz: r.tz, chat_id: r.link_chat, app_url: r.app_url,
+    tg_chat_id: r.tg_chat_id, tg_message_id: r.tg_message_id, nag: nagBody(r),
+  }));
+  const telegram = await escalate(sql, toTelegram, (r) => (r as EscalationRow & { nag: string }).nag, now)
+    .catch((e) => {
+      console.error("telegram escalate", e);
+      return { sent: 0, failed: toTelegram.length };
+    });
+
   const summaries = await sendSummaries(sql, now);
-  return { nags: due.length, pushes: sent, summaries };
+  return { nags: due.length, pushes: sent, telegram: telegram.sent, summaries };
 }
 
 async function sendSummaries(sql: Sql, now: Date) {
@@ -1254,6 +1389,9 @@ export async function handle(req: Request): Promise<Response> {
     }
     if (path === "/ai-check" && m === "POST") return await routeAiCheck(sql, req);
     if (path === "/share" && m === "POST") return await routeShare(sql, req);
+    if (path === "/telegram/webhook" && m === "POST") {
+      return await handleWebhook(sql, req, { saveNote: (userId, text, image) => telegramNote(sql, userId, text, image) });
+    }
     if (path === "/session" && m === "POST") return await routeSession(sql, req);
 
     const user = await authUser(sql, req);
@@ -1277,6 +1415,7 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/push/test" && m === "POST") return await routePushTest(sql, user);
     if (path === "/settings" && m === "PUT") return await routeSettings(sql, req, user);
     if (path === "/share-code" && (m === "POST" || m === "DELETE")) return await routeShareCode(sql, req, user);
+    if (parts[0] === "telegram" && parts.length === 2) return await routeTelegram(sql, req, user, parts[1]);
     if (path === "/transcribe" && m === "POST") return await routeTranscribe(req);
     throw new HttpError(404, "not_found");
   } catch (e) {
