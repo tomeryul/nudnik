@@ -812,3 +812,62 @@ a.row:active, button.row:active { background: var(--fill); }
 .share-inline-copy { display: inline-block; margin-inline-start: 8px; vertical-align: middle; }
 .row-chevron { display: grid; place-items: center; color: var(--ink-3); font-size: 15px; flex: none; }
 .en { white-space: nowrap; }
+
+/* ------------------------------------------------------------ repeating, places, updates to existing notes */
+.chip.ghost { color: var(--ink-3); border-style: dashed; padding-inline: 9px; }
+.chip.ghost svg { font-size: 15px; }
+.chip.ghost-text { color: var(--ink-2); border-color: transparent; padding-inline: 2px; }
+.meta.place { color: var(--pen); font-weight: 700; }
+
+.actions-list { display: flex; flex-direction: column; gap: 12px; margin: 0 18px 22px; }
+.action-card {
+  display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px;
+  background: var(--paper); border-radius: 12px; box-shadow: var(--card-shadow);
+}
+.action-card .row-icon { margin-block-start: 2px; }
+.action-main { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 2px; }
+.action-verb { font-size: 0.78rem; font-weight: 800; color: var(--ink-2); }
+.action-card.delete .action-verb { color: var(--red); }
+.action-title { font-size: 1.45rem; line-height: 1.2; color: var(--ink); overflow-wrap: anywhere; }
+.action-card.delete .action-title { text-decoration: line-through; text-decoration-color: var(--red); text-decoration-thickness: 2px; }
+.action-main .proposal-chips { margin-block-start: 8px; }
+
+/* ------------------------------------------------------------ morning plan / evening wrap-up */
+.triage-list { display: flex; flex-direction: column; gap: 12px; margin: 0 16px; }
+.triage-row {
+  padding: 12px 14px 14px; background: var(--paper); border-radius: 12px; box-shadow: var(--card-shadow);
+  transition: opacity 260ms ease, transform 260ms var(--ease-out);
+}
+.triage-row.leaving { opacity: 0; transform: translateX(-24px); }
+.triage-title {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; inline-size: 100%;
+  border: 0; padding: 0; background: none; color: var(--ink); text-align: start;
+}
+.triage-title .hand { font-size: 1.5rem; line-height: 1.2; overflow-wrap: anywhere; }
+.triage-when { font-size: 0.8rem; color: var(--ink-2); }
+.triage-when.late { color: var(--red); font-weight: 700; }
+.triage-row .proposal-chips { margin-block-start: 10px; gap: 6px; }
+.chip.done { color: var(--green-fill); }
+.chip.danger { color: var(--red); }
+.chip.icon-only { padding-inline: 9px; margin-inline-start: auto; border-color: transparent; }
+.triage-done { margin: 8px auto 18px; inline-size: min(260px, 80%); min-block-size: 0; padding: 26px 18px; text-align: center; }
+
+/* ------------------------------------------------------------ places setup */
+.place-urls .row { gap: 12px; }
+.place-url .row-title { display: flex; flex-direction: column; gap: 2px; }
+.place-url-text { color: var(--ink-3); font-size: 0.74rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: start; }
+
+/* ------------------------------------------------------------ the personal code: keychain backup and join */
+.key-glyph { inline-size: 56px; block-size: 56px; font-size: 28px; margin-inline: auto; }
+.key-form { display: flex; flex-direction: column; gap: 14px; }
+.key-field { display: flex; flex-direction: column; gap: 6px; }
+.key-label { font-size: 0.8rem; font-weight: 700; color: var(--ink-2); padding-inline: 4px; }
+.join-form { inline-size: 100%; }
+.field-wrap { position: relative; }
+.field-wrap .field { padding-inline: 46px; }
+.field-eye {
+  position: absolute; inset-block: 0; inset-inline-end: 4px; inline-size: 42px; border: 0; background: none;
+  color: var(--ink-3); display: grid; place-items: center; font-size: 18px;
+}
+.field-eye[aria-pressed="true"] { color: var(--pen); }
+.triage-all { margin-block-start: 16px; }
