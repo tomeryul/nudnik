@@ -49,6 +49,7 @@ const ICONS = {
   gear: S(`<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M20.02 9.52L22.39 9.89L22.39 14.11L20.02 14.48L19.43 15.92L20.84 17.86L17.86 20.84L15.92 19.43L14.48 20.02L14.11 22.39L9.89 22.39L9.52 20.02L8.08 19.43L6.14 20.84L3.16 17.86L4.57 15.92L3.98 14.48L1.61 14.11L1.61 9.89L3.98 9.52L4.57 8.08L3.16 6.14L6.14 3.16L8.08 4.57L9.52 3.98L9.89 1.61L14.11 1.61L14.48 3.98L15.92 4.57L17.86 3.16L20.84 6.14L19.43 8.08ZM15.4 12a3.4 3.4 0 1 0-6.8 0a3.4 3.4 0 1 0 6.8 0z"/>`),
   pencil: S(`<path d="M15.5 4.5l4 4L9 19H5v-4z" stroke-width="2"/><path d="M13.5 6.5l4 4" stroke-width="2"/>`),
   eye: S(`<path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" stroke-width="2"/><circle cx="12" cy="12" r="2.8" fill="currentColor" stroke="none"/>`),
+  chevron: S(`<path d="M14.5 5.5L8 12l6.5 6.5" stroke-width="2.4"/>`),
   copy: S(`<rect x="8.5" y="8.5" width="11" height="11" rx="2.5" stroke-width="2"/><path d="M15.5 8.5V6.6c0-1.2-.9-2.1-2.1-2.1H6.6c-1.2 0-2.1.9-2.1 2.1v6.8c0 1.2.9 2.1 2.1 2.1h1.9" stroke-width="2"/>`),
   link: S(`<path d="M10.2 13.8a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.2 1.2M13.8 10.2a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2" stroke-width="2"/>`),
   moon: S(`<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="currentColor" stroke="none"/>`),
@@ -167,15 +168,26 @@ export function openMenu(anchor, items) {
         onclick: () => { closeMenu(); it.run(); },
       }, h("span", {}, it.label), it.icon ? icon(it.icon) : null)
     ));
-  document.body.append(scrim, menu);
+  // An open sheet is a modal dialog in the top layer: a menu outside it would sit
+  // underneath, unseen. So a menu opened from a sheet lives inside that sheet, and
+  // since the sheet is transformed, its fixed position is measured from the sheet.
+  const host = anchor.closest("dialog[open]") || document.body;
+  const box = host === document.body
+    ? { top: 0, left: 0, bottom: innerHeight }
+    : host.getBoundingClientRect();
+  host.append(scrim, menu);
   const r = anchor.getBoundingClientRect();
   const rtl = document.dir === "rtl";
-  menu.style.top = `${r.bottom + 6}px`;
   const w = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  let top = r.bottom + 6;
+  const above = top + mh > box.bottom - 12 && r.top - 6 - mh > box.top + 12;
+  if (above) top = r.top - 6 - mh;
   let x = rtl ? r.right - w : r.left;
   x = Math.max(12, Math.min(x, innerWidth - w - 12));
-  menu.style.left = `${x}px`;
-  menu.style.transformOrigin = `${r.left + r.width / 2 - x}px top`;
+  menu.style.top = `${top - box.top}px`;
+  menu.style.left = `${x - box.left}px`;
+  menu.style.transformOrigin = `${r.left + r.width / 2 - x}px ${above ? "bottom" : "top"}`;
   menu.querySelector("button")?.focus({ preventScroll: true });
 }
 export function closeMenu() {

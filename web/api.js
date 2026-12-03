@@ -67,10 +67,14 @@ class HttpApi {
   unsubscribe(endpoint) { return this.req("/push/unsubscribe", { method: "POST", body: { endpoint } }); }
   testPush() { return this.req("/push/test", { method: "POST", body: {} }); }
   saveSettings(settings, tz) { return this.req("/settings", { method: "PUT", body: { settings, tz } }); }
+  shareCode() { return this.req("/share-code", { method: "POST", body: {} }); }
+  revokeShareCode() { return this.req("/share-code", { method: "DELETE" }); }
   transcribe(blob, lang = "he") {
     return this.req(`/transcribe?lang=${lang}`, { method: "POST", raw: blob, contentType: blob.type || "audio/mp4" });
   }
 }
 
 export const isDemo = !CFG.apiBase;
+/** Where the iPhone Shortcut posts what was shared (see the share route on the server). */
+export const shareUrl = () => new URL(`${CFG.apiBase}/share`, location.href).href;
 export const api = isDemo ? new MockApi() : new HttpApi(CFG.apiBase);

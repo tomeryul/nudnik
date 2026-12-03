@@ -46,6 +46,18 @@ tools/make-icons.mjs      יצירת האייקונים
 אין הרשמה. המכשיר הראשון שפותח את האפליקציה יוצר את החשבון ומקבל "קוד אישי" (הגדרות ← המכשירים שלי).
 מכשירים נוספים מתחברים עם הקוד הזה. מכשיר זר לא יכול לפתוח חשבון חדש (`signup_mode = first` בטבלת `nudnik.config`).
 
+## שמירה מקיצורי הדרך של אפל (תפריט "שתף" וסירי)
+
+אפליקציית מסך בית לא מופיעה בתפריט "שתף" של האייפון, אז קיצור דרך (Shortcuts) שולח את מה ששותף ל-`POST /share`.
+הקיצור לא מחזיק את הקוד האישי: הוא חותם ב"קוד חיבור" נפרד (`nds-…`) שנוצר בהגדרות ← קיצור דרך באייפון.
+השרת שומר רק את ה-SHA-256 שלו (`nudnik.share_tokens`), אז הקוד מוצג פעם אחת; קוד חדש מחליף את הקודם, ו"ניתוק" מוחק אותו.
+
+- הבקשה: `multipart/form-data` עם `token` (טקסט) ו-`file` (קלט קיצור הדרך), או JSON `{token, text, image?, media_type?}`.
+  נקרא טקסט, טקסט עשיר מהודעות ופתקים (RTF/RTFD) ותמונות PNG/JPEG/WebP/GIF עד 3.7MB. HEIC מהמצלמה עוד לא נתמך.
+- Claude מפענח (עם הוראות נוספות לתוכן משותף: הודעה ממישהו אחר, תור, חשבון, צילום מסך) והתזכורות נשמרות מיד עם `source = 'share'`.
+- התשובה היא טקסט עברי פשוט שהקיצור מציג כהתראה ("✓ נשמר בנודניק: … · מחר ב-08:00"). אם Claude לא זמין, הטקסט נשמר כמו שהוא בלי שעה.
+- סירי: קיצור נפרד בשם "נודניק" שמכתיב טקסט ומפעיל את "שמירה בנודניק". ההוראות המלאות מופיעות באפליקציה.
+
 ## פריסה
 
 - **שרת**: להחיל את `supabase/migrations/*.sql` ולפרוס את `supabase/functions/nudnik` עם `verify_jwt = false`
@@ -56,7 +68,7 @@ tools/make-icons.mjs      יצירת האייקונים
 ## פיתוח מקומי
 
 ```sh
-createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema.sql
+createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema.sql -f supabase/migrations/0003_nudnik_share.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 deno test -A tests/     # בדיקות
 ```
@@ -65,4 +77,5 @@ deno test -A tests/     # בדיקות
 
 `POST /ai-check` (עם הכותרת `x-cron-secret`, אותו סוד של ה-cron) מריץ את הפענוח על פתק לדוגמה בלי חשבון:
 `{"text": "...", "now_local": "2026-12-03T15:31", "effort": "low", "categories": [...]}`, או `{"mode": "organize", ...}`.
-אפשר לשלוח גם `system` כדי לנסות נוסח חדש של ההוראות לפני שפורסים אותו.
+אפשר לשלוח גם `system` כדי לנסות נוסח חדש של ההוראות לפני שפורסים אותו,
+ו-`"shared": true` (ואופציונלית `"image": {"media_type": "image/png", "data": "<base64>"}`) כדי לבדוק תוכן שמגיע מקיצור הדרך.

@@ -1,5 +1,5 @@
 // נודניק — main app: state, views, sheets.
-import { api, ApiError, deviceTz, getKey, isDemo, newKey, setKey } from "./api.js";
+import { api, ApiError, deviceTz, getKey, isDemo, newKey, setKey, shareUrl } from "./api.js";
 import {
   closeSheet, copyText, dayDiff, formatAgo, formatDue, formatTime, formatToday, h, icon, isIOS,
   isStandalone, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, presetTime, toast, toLocalInput,
@@ -29,6 +29,7 @@ const S = {
   push: "unknown",
   joined: true,
   installGate: false,
+  share: null, // the iPhone Shortcut's connection: { since, last_used_at } or null
 };
 const scrollPos = {};
 
@@ -80,7 +81,7 @@ function errorText(e) {
 function saveCache() {
   if (isDemo) return;
   try {
-    localStorage.setItem(CACHE, JSON.stringify({ categories: S.categories, reminders: S.reminders, settings: S.settings }));
+    localStorage.setItem(CACHE, JSON.stringify({ categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share }));
   } catch { /* storage full or blocked */ }
 }
 function loadCache() {
@@ -673,6 +674,14 @@ function renderSettings() {
   ];
   if (!isDemo) {
     sections.push(h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "קיצור דרך באייפון"),
+      h("div", { class: "list" },
+        h("button", { class: "row", onclick: openShareSheet }, settingIcon("share", "var(--c-teal)"),
+          h("span", { class: "row-title" }, "שמירה מ״שתף״ ומסירי"),
+          h("span", { class: "row-value" }, S.share ? "מחובר" : "לא מחובר"),
+          h("span", { class: "row-chevron" }, icon("chevron")))),
+      h("p", { class: "list-footer" }, "שומרים הודעה, מייל או צילום מסך מכל אפליקציה, או אומרים לסירי, בלי לפתוח את נודניק.")));
+    sections.push(h("section", { class: "section" },
       h("h3", { class: "list-header" }, "המכשירים שלי"),
       h("div", { class: "list" },
         h("div", { class: "row" }, settingIcon("link", "var(--c-gray)"), h("span", { class: "row-title nowrap" }, "הקוד האישי"),
@@ -1088,7 +1097,7 @@ function renderDetail() {
       h("div", { class: "list" },
         h("button", { class: "row action destructive", onclick: () => { const id = D.id; closeSheet(d); D = null; deleteReminder(id); } },
           "מחיקת הפתק"))),
-    h("p", { class: "meta-foot" }, [created, r.source === "voice" ? "מהקלטה" : null].filter(Boolean).join(" · ")));
+    h("p", { class: "meta-foot" }, [created, { voice: "מהקלטה", share: "מקיצור הדרך באייפון" }[r.source]].filter(Boolean).join(" · ")));
   d.replaceChildren(head, body);
 }
 
@@ -1292,6 +1301,134 @@ function openJoinSheet() {
   openSheet(d);
 }
 
+// ============================================================ iPhone Shortcuts (share sheet + Siri)
+// The share sheet can't offer a Home Screen web app, so an iOS Shortcut posts
+// what was shared to the server, signed with a connection code made here. The
+// code is shown once, right after it is made (the server keeps only its hash).
+let SH = null; // { code, busy }
+const dayMonth = new Intl.DateTimeFormat("he-IL", { day: "numeric", month: "numeric" });
+
+function openShareSheet() {
+  SH = { code: null, busy: false };
+  renderShareSheet();
+  openSheet($("#sheet-share"));
+}
+
+// Replacing or removing the code stops the Shortcut already set up, so both ask first.
+function askNewShareCode(e) {
+  openMenu(e.currentTarget, [{ label: "קוד חדש (את הישן מחליפים בקיצור)", destructive: true, run: makeShareCode }]);
+}
+function askRevokeShareCode(e) {
+  openMenu(e.currentTarget, [{ label: "לנתק את קיצור הדרך", destructive: true, run: revokeShareCode }]);
+}
+
+async function makeShareCode() {
+  SH.busy = true;
+  renderShareSheet();
+  try {
+    const res = await api.shareCode();
+    SH.code = res.code;
+    S.share = res.share;
+    saveCache();
+  } catch (e) { toast(errorText(e)); }
+  SH.busy = false;
+  renderShareSheet();
+  render();
+}
+
+async function revokeShareCode() {
+  SH.busy = true;
+  renderShareSheet();
+  try {
+    await api.revokeShareCode();
+    S.share = null;
+    SH.code = null;
+    saveCache();
+    toast("קיצור הדרך נותק. הוא כבר לא יכול לשמור פתקים.");
+  } catch (e) { toast(errorText(e)); }
+  SH.busy = false;
+  renderShareSheet();
+  render();
+}
+
+function renderShareSheet() {
+  const d = $("#sheet-share");
+  if (!SH) return;
+  const url = shareUrl();
+  const b = (t) => h("b", {}, t);
+  const mono = (t) => h("code", { class: "mono", dir: "ltr" }, t);
+  // The English name of an iOS action, kept in one piece inside the Hebrew line.
+  const en = (t) => h("bdi", { class: "en" }, `(${t})`);
+  const copyBtn = (value, done) => h("button", {
+    class: "btn btn-tinted btn-small", onclick: () => copyText(value).then(() => toast(done)),
+  }, "העתקה");
+  const step = (n, ...content) => h("li", { class: "install-step share-step" },
+    h("span", { class: "install-num" }, String(n)), h("div", { class: "share-step-text" }, ...content));
+
+  let codeSection;
+  if (SH.code) {
+    codeSection = h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "קוד החיבור"),
+      h("div", { class: "list" },
+        h("div", { class: "row" }, h("span", { class: "row-title mono code-value", dir: "ltr" }, SH.code),
+          copyBtn(SH.code, "הקוד הועתק"))),
+      h("p", { class: "list-footer" },
+        "הקוד מוצג רק עכשיו. מעתיקים אותו לקיצור הדרך (שלב 4). מי שמחזיק בקוד יכול להוסיף פתקים, אז לא משתפים אותו."));
+  } else if (S.share) {
+    const used = S.share.last_used_at ? ` · שימוש אחרון לפני ${formatAgo(S.share.last_used_at)}` : "";
+    codeSection = h("section", { class: "section" },
+      h("div", { class: "list" },
+        h("div", { class: "row" }, settingIcon("check", "var(--c-green)"),
+          h("span", { class: "row-title" }, "מחובר"),
+          h("span", { class: "row-value" }, `מ־${dayMonth.format(new Date(S.share.since))}${used}`)),
+        h("button", { class: "row action", disabled: SH.busy, onclick: askNewShareCode }, "קוד חדש"),
+        h("button", { class: "row action destructive", disabled: SH.busy, onclick: askRevokeShareCode }, "ניתוק")),
+      h("p", { class: "list-footer" }, "את הקוד רואים רק כשיוצרים אותו. כדי להגדיר אייפון נוסף יוצרים קוד חדש ומדביקים אותו בכל קיצורי הדרך."));
+  } else {
+    codeSection = h("section", { class: "section" },
+      h("button", { class: "btn btn-prominent btn-large btn-block", disabled: SH.busy, onclick: makeShareCode }, "יצירת קוד חיבור"),
+      h("p", { class: "list-footer" }, "הקוד מחבר את קיצור הדרך לפתקים שלך. אחר כך בונים את קיצור הדרך לפי השלבים כאן."));
+  }
+
+  const tokenLine = h("li", {}, "שדה ", b("טקסט"), " בשם ", mono("token"), ", ובו קוד החיבור",
+    SH.code ? h("span", { class: "share-inline-copy" }, copyBtn(SH.code, "הקוד הועתק")) : "");
+  const shareSteps = h("section", { class: "section" },
+    h("h3", { class: "list-header" }, "בתפריט ״שתף״"),
+    h("ol", { class: "install-steps" },
+      step(1, "פותחים את האפליקציה ", b("קיצורים"), " ", en("Shortcuts"), ", מקישים ", b("+"), " וקוראים לקיצור ", b("שמירה בנודניק"), "."),
+      step(2, "מקישים על ⓘ, מפעילים ", b("הצגה בגיליון השיתוף"), ", ובשורה ״מקבל״ משאירים רק ", b("תמונות"), " ו", b("טקסט"), "."),
+      step(3, "מוסיפים פעולה ", b("קבלת תוכן של כתובת URL"), " ", en("Get Contents of URL"), " ומדביקים בה את הכתובת:",
+        h("div", { class: "share-copy" }, h("span", { class: "mono", dir: "ltr" }, url), copyBtn(url, "הכתובת הועתקה"))),
+      step(4, "בפעולה מקישים ", b("הצג עוד"), ": שיטה ", b("POST"), ", גוף הבקשה ", b("טופס"), " ", en("Form"), ", ושני שדות:",
+        h("ul", { class: "share-fields" }, tokenLine,
+          h("li", {}, "שדה ", b("קובץ"), " בשם ", mono("file"), ", ובערך בוחרים ", b("קלט קיצור דרך"), " ", en("Shortcut Input"), ""))),
+      step(5, "מוסיפים פעולה ", b("הצג התראה"), " ", en("Show Notification"), " עם ", b("תוכן של כתובת URL"), ". ככה רואים מה נשמר."),
+      step(6, "זהו. בהודעה, במייל או בצילום מסך: ", b("שתף"), " ← ", b("שמירה בנודניק"), ".")),
+    h("p", { class: "list-footer" }, "אפשר לשתף טקסט וצילומי מסך. תמונה מהמצלמה (HEIC) עוד לא נתמכת."));
+
+  const siriSteps = h("section", { class: "section" },
+    h("h3", { class: "list-header" }, "עם סירי"),
+    h("ol", { class: "install-steps" },
+      step(1, "בקיצורים מקישים ", b("+"), " לקיצור חדש וקוראים לו ", b("נודניק"), ". זה מה שאומרים לסירי."),
+      step(2, "מוסיפים פעולה ", b("הכתבת טקסט"), " ", en("Dictate Text"), " ובוחרים שפה ", b("עברית"), "."),
+      step(3, "מוסיפים פעולה ", b("הפעלת קיצור דרך"), " ", en("Run Shortcut"), ", בוחרים ", b("שמירה בנודניק"),
+        ", ובקלט שלה בוחרים ", b("טקסט מוכתב"), " ", en("Dictated Text"), "."),
+      step(4, "״היי סירי, נודניק״, ואחרי הצליל אומרים מה להזכיר, למשל ״מחר בשמונה להתקשר לאמא״.")),
+    h("p", { class: "list-footer" }, "הקיצור הזה שולח דרך ״שמירה בנודניק״, אז בונים קודם את הקיצור שלמעלה."));
+
+  d.replaceChildren(
+    h("div", { class: "sheet-head" },
+      h("div", { class: "sheet-grabber" }),
+      h("div", { class: "sheet-bar" },
+        h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: () => { closeSheet(d); SH = null; } }, icon("xmark")),
+        h("h2", { id: "share-title" }, "קיצור דרך באייפון"),
+        h("span", {}))),
+    h("div", { class: "sheet-body" },
+      h("p", { class: "share-intro" },
+        "משתפים הודעה, מייל או צילום מסך ישר לנודניק, או אומרים לסירי מה להזכיר. Claude מבין מה צריך לעשות ומתי, והפתק נשמר מיד, בלי לפתוח את האפליקציה."),
+      codeSection, shareSteps, siriSteps));
+}
+
 // ============================================================ deep links from notifications
 function handleDeepLink(href = location.href) {
   const u = new URL(href, location.href);
@@ -1311,6 +1448,7 @@ async function refresh() {
     S.categories = st.categories;
     S.reminders = st.reminders;
     S.settings = st.settings || DEFAULT_SETTINGS;
+    S.share = st.share ?? null;
     S.loaded = true;
     saveCache();
     if (!document.querySelector("dialog.sheet[open]")) render();
@@ -1359,6 +1497,7 @@ async function boot() {
   makeSheet($("#sheet-organize"), { onRequestClose: () => { O = null; closeSheet($("#sheet-organize")); } });
   makeSheet($("#sheet-category"));
   makeSheet($("#sheet-join"));
+  makeSheet($("#sheet-share"), { onRequestClose: () => { closeSheet($("#sheet-share")); SH = null; } });
 
   loadCache();
   showView();

@@ -12,10 +12,12 @@
 //   POST /transcribe             audio -> text (needs OPENAI_API_KEY or GROQ_API_KEY)
 //   POST /tick                   cron: send due nags + morning summaries
 //   POST /ai-check               diagnostics: run the parser/organizer on sample input (cron secret)
+//   POST /share                  iPhone Shortcut (share sheet / Siri): read, sort and save at once
+//   POST/DELETE /share-code      make or switch off the Shortcut's connection code
 import { db, type Sql } from "./db.ts";
 import {
-  AiError, aiConfigured, COLORS, isEffort, MODEL, NAG_CHOICES, ORGANIZE_EFFORT, organize, PARSE_EFFORT,
-  parseNote, type OrganizePlan,
+  AiError, aiConfigured, COLORS, type ImageType, isEffort, MODEL, NAG_CHOICES, type NowInfo, ORGANIZE_EFFORT,
+  organize, PARSE_EFFORT, type ParsedReminder, parseNote, type OrganizePlan, type SharedImage,
 } from "./ai.ts";
 import { isAllowedPushEndpoint, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
@@ -152,7 +154,7 @@ async function countAiCall(sql: Sql, user: User) {
   if (row.ai_calls > limit) throw new HttpError(429, "ai_daily_limit");
 }
 
-function nowInfo(tz: string, now = new Date()) {
+function nowInfo(tz: string, now = new Date()): NowInfo {
   const p = partsInTz(now, tz);
   const today = localDateStr(now, tz);
   const upcoming = Array.from({ length: 14 }, (_, i) => {
@@ -225,19 +227,21 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders] = await Promise.all([
+  const [categories, reminders, share] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql)} from nudnik.reminders
       where user_id = ${user.id}
         and (done_at is null or done_at > now() - interval '14 days')
       order by due_at asc nulls last, created_at asc`,
+    shareInfo(sql, user.id),
   ]);
   return json({
     categories,
     reminders,
     settings: user.settings,
     tz: user.tz,
+    share,
     server_time: new Date().toISOString(),
   });
 }
@@ -256,7 +260,12 @@ async function routeParse(sql: Sql, req: Request, user: User) {
     nowInfo(tz),
     categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
   );
-  const items = parsed
+  return json({ items: cleanParsed(parsed, known, tz, user), model: MODEL });
+}
+
+/** The model's reminders, checked and shaped like the items the app saves. */
+function cleanParsed(parsed: ParsedReminder[], known: Set<string>, tz: string, user: User) {
+  return parsed
     .filter((r) => str(r.title, 300))
     .slice(0, 20)
     .map((r) => {
@@ -285,14 +294,19 @@ async function routeParse(sql: Sql, req: Request, user: User) {
           .slice(0, 6),
       };
     });
-  return json({ items, model: MODEL });
 }
 
 async function routeCreateReminders(sql: Sql, req: Request, user: User) {
   const b = await body(req);
   const items = Array.isArray(b.items) ? b.items.slice(0, 50) : [];
   if (!items.length) throw new HttpError(400, "bad_request", "items is required");
-  const created = await sql.begin(async (tx: any) => {
+  const created = await insertReminders(sql, user, items);
+  return json({ reminders: created, categories: await userCategories(sql, user.id) }, 201);
+}
+
+/** Saves reminders in one transaction, creating the categories they name. */
+async function insertReminders(sql: Sql, user: User, items: Record<string, any>[]): Promise<any[]> {
+  return await sql.begin(async (tx: any) => {
     const out = [];
     for (const it of items) {
       const title = str(it.title, 300);
@@ -315,7 +329,7 @@ async function routeCreateReminders(sql: Sql, req: Request, user: User) {
         nag_lines: nagLines,
         next_nag_at: doneAt ? null : due,
         done_at: doneAt,
-        source: it.source === "voice" ? "voice" : "text",
+        source: ["voice", "share"].includes(it.source) ? it.source : "text",
         raw_text: str(it.raw_text, 4000),
       };
       // An undo after delete re-creates the same row with its old id.
@@ -328,7 +342,6 @@ async function routeCreateReminders(sql: Sql, req: Request, user: User) {
     }
     return out;
   });
-  return json({ reminders: created, categories: await userCategories(sql, user.id) }, 201);
 }
 
 async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: string) {
@@ -599,6 +612,305 @@ async function routeTranscribe(req: Request) {
   return json({ text: String(out.text ?? "").trim() });
 }
 
+// ---------------------------------------------------------------- share (iPhone Shortcuts)
+//
+// The iPhone share sheet can't offer a Home Screen web app, so an iOS Shortcut
+// posts what was shared (or dictated to Siri) here. A Shortcut can't keep the
+// device key safe, so it signs with a separate connection code from Settings.
+// Claude reads it and the reminders are saved at once; the reply is plain Hebrew
+// text that the Shortcut shows as its notification.
+//
+//   POST multipart/form-data { token, file }   (what the Shortcut sends)
+//   POST application/json    { token, text?, image?, media_type? }
+
+const SHARE_IMAGE_TYPES: ImageType[] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const MAX_SHARE_IMAGE = 3_700_000; // bytes; as base64 it grows by a third, and the API takes up to 5 MB
+const MAX_SHARE_UPLOAD = 25_000_000;
+const SETTINGS_PATH = "הגדרות ← קיצור דרך באייפון";
+
+/** One or more bare photo/file names: a picture sent through a Text field instead of a File field. */
+const FILE_NAME_RE =
+  /^(?:\s*(?:IMG_[A-Z]?\d+(?:\.\w{3,4})?|PHOTO-[\d-]+(?:\.\w{3,4})?|Screenshot[\w\- .,:]*?\.(?:png|jpe?g|heic)|[\w-]+\.(?:heic|heif|jpe?g|png|gif|webp)))+\s*$/i;
+
+/** The picture type from its first bytes, for files sent without one. */
+export function sniffImage(b: Uint8Array): string | null {
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return "image/gif";
+  const ascii = (from: number, to: number) => String.fromCharCode(...b.subarray(from, to));
+  if (ascii(4, 8) === "ftyp" && /heic|heix|hevc|mif1|msf1|heif/.test(ascii(8, 12))) return "image/heic";
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
+/**
+ * RTF -> plain text. Sharing from Messages or Notes sends rich text (RTF, or
+ * RTFD: a small wrapper around RTF). Reads the outer RTF group and drops the
+ * font and colour tables and hidden field instructions.
+ */
+export function rtfToText(rtf: string): string {
+  const SKIP = new Set([
+    "fonttbl", "colortbl", "expandedcolortbl", "stylesheet", "info", "pict", "header", "footer",
+    "listtable", "listoverridetable", "themedata", "colorschememapping", "datastore", "latentstyles",
+  ]);
+  let out = "";
+  const stack: { skip: boolean; uc: number }[] = [];
+  let skip = false, uc = 1, pendingSkip = 0, i = 0;
+  while (i < rtf.length) {
+    const c = rtf[i];
+    if (c === "{") { stack.push({ skip, uc }); i++; continue; }
+    if (c === "}") {
+      const st = stack.pop();
+      if (st) { skip = st.skip; uc = st.uc; }
+      i++;
+      if (!stack.length) break;
+      continue;
+    }
+    if (c === "\\") {
+      const next = rtf[i + 1];
+      if (next === "\\" || next === "{" || next === "}") {
+        if (pendingSkip) pendingSkip--;
+        else if (!skip) out += next;
+        i += 2;
+        continue;
+      }
+      if (next === "\n" || next === "\r") { if (!skip) out += "\n"; i += 2; continue; }
+      if (next === "*") { skip = true; i += 2; continue; }
+      if (next === "'") {
+        const ch = String.fromCharCode(parseInt(rtf.substr(i + 2, 2), 16));
+        if (pendingSkip) pendingSkip--;
+        else if (!skip) out += ch;
+        i += 4;
+        continue;
+      }
+      const m = /^([a-zA-Z]+)(-?\d+)? ?/.exec(rtf.slice(i + 1, i + 40));
+      if (!m) { i += 2; continue; }
+      i += 1 + m[0].length;
+      const word = m[1], arg = m[2] === undefined ? null : Number(m[2]);
+      if (SKIP.has(word)) skip = true;
+      else if (word === "uc") uc = arg ?? 1;
+      else if (word === "u" && arg !== null) {
+        if (!skip) out += String.fromCharCode(arg < 0 ? arg + 65536 : arg);
+        pendingSkip = uc;
+      } else if (!skip && (word === "par" || word === "line")) out += "\n";
+      else if (!skip && word === "tab") out += "\t";
+      continue;
+    }
+    if (c === "\n" || c === "\r") { i++; continue; }
+    if (pendingSkip) { pendingSkip--; i++; continue; }
+    if (!skip) out += c;
+    i++;
+  }
+  return out.replace(/[\u0000-\u0008\u000B-\u001F]/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+type ShareProblem = "big" | "heic" | "text-field" | "type";
+export interface SharedInput {
+  token: string;
+  text: string;
+  image: SharedImage | null;
+  problem: ShareProblem | null;
+}
+
+/** What was shared, however the Shortcut sent it: text and at most one picture. */
+export async function readShare(req: Request): Promise<SharedInput> {
+  const type = req.headers.get("content-type") ?? "";
+  const out: SharedInput = { token: "", text: "", image: null, problem: null };
+  const addText = (t: string) => { if (t.trim()) out.text = [out.text, t.trim()].filter(Boolean).join("\n"); };
+  const addImage = (bytes: Uint8Array, kind: string) => {
+    if (out.image) return;
+    if (kind === "image/heic" || kind === "image/heif") out.problem = "heic";
+    else if (bytes.length > MAX_SHARE_IMAGE) out.problem = "big";
+    else out.image = { media_type: kind as ImageType, data: toBase64(bytes) };
+  };
+
+  if (type.includes("application/json")) {
+    const b = await body(req);
+    out.token = typeof b.token === "string" ? b.token : "";
+    if (typeof b.text === "string") addText(b.text);
+    if (typeof b.image === "string" && b.image) {
+      const bytes = Uint8Array.from(atob(b.image.replace(/\s+/g, "")), (ch) => ch.charCodeAt(0));
+      addImage(bytes, sniffImage(bytes) ?? String(b.media_type ?? "image/jpeg"));
+    }
+    return out;
+  }
+
+  const form = await req.formData();
+  // Field shapes differ between iOS versions and setups; log them without content.
+  console.log("share fields", [...form.entries()].map(([k, v]) =>
+    typeof v === "string" ? `${k}: text(${v.length})` : `${k}: file(${v.type || "?"}, ${v.size}b)`).join("; "));
+  for (const [key, value] of form.entries()) {
+    if (key === "token") {
+      if (typeof value === "string") out.token = value;
+      continue;
+    }
+    if (typeof value === "string") {
+      if (FILE_NAME_RE.test(value.trim())) out.problem = "text-field";
+      else addText(value);
+      continue;
+    }
+    const file = value as File;
+    if (!file.size) continue;
+    if (file.size > MAX_SHARE_UPLOAD) { out.problem = "big"; continue; }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const kind = sniffImage(bytes) ?? (file.type.startsWith("image/") ? file.type : null);
+    if (kind) { addImage(bytes, kind); continue; }
+    // Rich text from Messages or Notes: read its RTF part.
+    const latin = new TextDecoder("latin1").decode(bytes.subarray(0, 2_000_000));
+    const rtfAt = latin.indexOf("{\\rtf");
+    if (rtfAt >= 0) {
+      const t = rtfToText(latin.slice(rtfAt));
+      if (t) addText(t);
+      else out.problem = "type";
+      continue;
+    }
+    const t = new TextDecoder().decode(bytes);
+    // Plain text only: a binary file read as text is full of replacement characters.
+    if (!/\uFFFD|\u0000/.test(t.slice(0, 2000))) addText(t);
+    else out.problem = "type";
+  }
+  return out;
+}
+
+const plain = (status: number, text: string) =>
+  new Response(text, { status, headers: { ...CORS, "content-type": "text/plain; charset=utf-8" } });
+
+const HE_DAYS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
+
+/** "היום ב-17:00", "מחר ב-08:00", "ביום שלישי ב-09:00", "ב-24.12 ב-09:00". */
+export function whenText(dueLocal: string, now: NowInfo): string {
+  const [date, time] = dueLocal.split("T");
+  if (date === now.local.slice(0, 10)) return `היום ב-${time}`;
+  const i = now.upcoming.findIndex((d) => d.date === date);
+  if (i === 0) return `מחר ב-${time}`;
+  if (i > 0 && i < 6) return `ביום ${HE_DAYS[now.upcoming[i].weekday]} ב-${time}`;
+  const [, m, d] = date.split("-");
+  return `ב-${Number(d)}.${Number(m)} ב-${time}`;
+}
+
+/** The Shortcut's notification: what was saved and when it will nag. */
+export function shareReply(items: { title: string; due_local: string | null }[], now: NowInfo): string {
+  const line = (it: { title: string; due_local: string | null }) =>
+    `${it.title} · ${it.due_local ? whenText(it.due_local, now) : "בלי שעה"}`;
+  if (items.length === 1) return `✓ נשמר בנודניק: ${line(items[0])}`;
+  const lines = items.slice(0, 4).map((it) => `• ${line(it)}`);
+  if (items.length > 4) lines.push(`ועוד ${items.length - 4}`);
+  return `✓ ${items.length} פתקים נשמרו בנודניק:\n${lines.join("\n")}`;
+}
+
+/** The shared text as one undated reminder, for when Claude can't read it now. */
+export function rawShareItem(text: string) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const first = lines[0] ?? text.trim();
+  const long = first.length > 120;
+  return {
+    title: long ? `${first.slice(0, 117).trimEnd()}…` : first,
+    notes: str([long ? first : "", ...lines.slice(1)].filter(Boolean).join("\n"), 2000),
+    due_at: null,
+    due_local: null,
+    category_id: null,
+    new_category: null,
+    priority: "normal",
+    nag_every_min: null,
+    nag_lines: [],
+  };
+}
+
+async function routeShare(sql: Sql, req: Request) {
+  let share: SharedInput;
+  try {
+    share = await readShare(req);
+  } catch (e) {
+    console.error("share: unreadable request", e);
+    return plain(400, "לא הצלחתי לקרוא את מה ששותף.");
+  }
+  const token = share.token.trim();
+  if (token.startsWith("nd-")) {
+    return plain(401, `זה הקוד האישי של המכשיר. לקיצור הדרך צריך קוד חיבור, מנודניק: ${SETTINGS_PATH}.`);
+  }
+  if (token.length < 20 || token.length > 200) {
+    return plain(401, `חסר קוד חיבור. יוצרים אותו בנודניק: ${SETTINGS_PATH}, ומדביקים בשדה token בקיצור הדרך.`);
+  }
+  const [link] = await sql`
+    update nudnik.share_tokens set last_used_at = now()
+    where token_hash = ${await sha256hex(token)}
+    returning user_id`;
+  if (!link) return plain(401, `קוד החיבור לא תקף. יוצרים קוד חדש בנודניק: ${SETTINGS_PATH}.`);
+  const [u] = await sql`
+    update nudnik.users set last_seen_at = now() where id = ${link.user_id}
+    returning id, tz, settings, ai_day::text, ai_calls`;
+  if (!u) return plain(401, `קוד החיבור לא תקף. יוצרים קוד חדש בנודניק: ${SETTINGS_PATH}.`);
+  const user: User = { ...(u as any), settings: mergeSettings(u.settings) };
+
+  const text = share.text.replace(/\r\n?/g, "\n").trim().slice(0, 4000);
+  if (!text && !share.image) {
+    if (share.problem === "heic") return plain(415, "תמונה מהמצלמה (HEIC) עוד לא נתמכת. צילום מסך או טקסט יעבדו.");
+    if (share.problem === "big") return plain(413, "התמונה גדולה מדי. צילום מסך יעבוד.");
+    if (share.problem === "text-field") {
+      return plain(400, "הגיע רק שם הקובץ, בלי התמונה. בקיצור הדרך, השדה file צריך להיות מסוג קובץ (File) עם קלט קיצור הדרך.");
+    }
+    if (share.problem) return plain(415, "אפשר לשתף טקסט או צילום מסך. את הסוג הזה עוד אי אפשר.");
+    return plain(400, "לא הגיע כלום. בקיצור הדרך, השדה file צריך להיות מסוג קובץ (File) עם קלט קיצור הדרך.");
+  }
+
+  const now = nowInfo(user.tz);
+  let items: Record<string, any>[];
+  let raw = false;
+  try {
+    if (!aiConfigured()) throw new AiError("ai_unavailable");
+    await countAiCall(sql, user);
+    const categories = await userCategories(sql, user.id);
+    const { reminders } = await parseNote(
+      text,
+      now,
+      categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
+      { shared: true, image: share.image ?? undefined },
+    );
+    items = cleanParsed(reminders, new Set(categories.map((c) => c.id)), user.tz, user);
+  } catch (e) {
+    if (!(e instanceof AiError) && !(e instanceof HttpError)) throw e;
+    console.error("share: claude failed", e.code, e.message);
+    // Don't lose it: keep the text as is, and the time can be set in the app.
+    if (!text) return plain(503, "לא הצלחתי לקרוא את התמונה כרגע. כדאי לנסות שוב עוד מעט.");
+    items = [rawShareItem(text)];
+    raw = true;
+  }
+  if (!items.length) return plain(200, "לא מצאתי מה לשמור. אפשר לנסות שוב, עם כמה מילים על מה להזכיר.");
+  const rawText = share.image ? ["[צילום מסך]", text].filter(Boolean).join("\n") : text;
+  await insertReminders(sql, user, items.map((it) => ({ ...it, source: "share", raw_text: rawText })));
+  if (raw) return plain(200, `✓ נשמר בנודניק כמו שהוא: ${items[0].title}\nClaude לא היה זמין, אז אין שעה. אפשר לקבוע אותה באפליקציה.`);
+  return plain(200, shareReply(items as { title: string; due_local: string | null }[], now));
+}
+
+async function shareInfo(sql: Sql, userId: string) {
+  const [row] = await sql`
+    select created_at as since, last_used_at from nudnik.share_tokens
+    where user_id = ${userId} order by created_at desc limit 1`;
+  return row ?? null;
+}
+
+/** POST: a new connection code (shown once; earlier codes stop working). DELETE: switch sharing off. */
+async function routeShareCode(sql: Sql, req: Request, user: User) {
+  if (req.method === "DELETE") {
+    await sql`delete from nudnik.share_tokens where user_id = ${user.id}`;
+    return json({ share: null });
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  const code = "nds-" + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const hash = await sha256hex(code);
+  await sql.begin(async (tx: any) => {
+    await tx`delete from nudnik.share_tokens where user_id = ${user.id}`;
+    await tx`insert into nudnik.share_tokens (token_hash, user_id) values (${hash}, ${user.id})`;
+  });
+  return json({ code, share: await shareInfo(sql, user.id) }, 201);
+}
+
 // ---------------------------------------------------------------- tick
 
 const GENERIC_NAGS = [
@@ -757,10 +1069,13 @@ async function routeAiCheck(sql: Sql, req: Request) {
     const out = await organize(reminders, categories, { effort, system });
     return json({ ...meta, ms: Date.now() - started, ...out });
   }
-  const text = str(b.text, 4000);
-  if (!text) throw new HttpError(400, "bad_request", "text is required");
+  const text = str(b.text, 4000) ?? "";
+  const image = b.image && SHARE_IMAGE_TYPES.includes(b.image.media_type) && typeof b.image.data === "string"
+    ? { media_type: b.image.media_type as ImageType, data: b.image.data }
+    : undefined;
+  if (!text && !image) throw new HttpError(400, "bad_request", "text is required");
   const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
-  const out = await parseNote(text, now, categories, { effort, system });
+  const out = await parseNote(text, now, categories, { effort, system, shared: b.shared === true, image });
   return json({ ...meta, now: now.local, ms: Date.now() - started, ...out });
 }
 
@@ -789,6 +1104,7 @@ export async function handle(req: Request): Promise<Response> {
       return json(await runTick(sql));
     }
     if (path === "/ai-check" && m === "POST") return await routeAiCheck(sql, req);
+    if (path === "/share" && m === "POST") return await routeShare(sql, req);
     if (path === "/session" && m === "POST") return await routeSession(sql, req);
 
     const user = await authUser(sql, req);
@@ -811,6 +1127,7 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/push/unsubscribe" && m === "POST") return await routeUnsubscribe(sql, req, user);
     if (path === "/push/test" && m === "POST") return await routePushTest(sql, user);
     if (path === "/settings" && m === "PUT") return await routeSettings(sql, req, user);
+    if (path === "/share-code" && (m === "POST" || m === "DELETE")) return await routeShareCode(sql, req, user);
     if (path === "/transcribe" && m === "POST") return await routeTranscribe(req);
     throw new HttpError(404, "not_found");
   } catch (e) {

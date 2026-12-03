@@ -789,3 +789,21 @@ a.row:active, button.row:active { background: var(--fill); }
   *, *::before, *::after { animation-duration: 1ms !important; scroll-behavior: auto !important; }
   .btn:active, .folder:active, .mic-btn:active { transform: none; }
 }
+
+/* ------------------------------------------------------------ iPhone Shortcut setup sheet */
+.share-intro { margin: 4px 22px 20px; color: var(--ink-2); font-size: 0.95rem; line-height: 1.5; }
+.share-step { align-items: flex-start; }
+.share-step .install-num { margin-block-start: 1px; }
+.share-step-text { flex: 1; min-inline-size: 0; line-height: 1.5; padding-block-start: 3px; }
+.mono { font: 0.86rem/1.4 ui-monospace, "SF Mono", Menlo, monospace; overflow-wrap: anywhere; }
+.code-value { color: var(--ink); user-select: all; -webkit-user-select: all; }
+.share-copy {
+  display: flex; align-items: center; gap: 10px; margin-block-start: 8px; padding: 8px 10px;
+  border-radius: 10px; background: var(--fill); text-align: start;
+}
+.share-copy > .mono { flex: 1; min-inline-size: 0; }
+.share-copy .btn, .share-inline-copy .btn { flex: none; }
+.share-fields { margin: 6px 0 0; padding-inline-start: 18px; display: grid; gap: 6px; }
+.share-inline-copy { display: inline-block; margin-inline-start: 8px; vertical-align: middle; }
+.row-chevron { display: grid; place-items: center; color: var(--ink-3); font-size: 15px; flex: none; }
+.en { white-space: nowrap; }

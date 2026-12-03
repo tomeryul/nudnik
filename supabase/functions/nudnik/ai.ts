@@ -184,6 +184,20 @@ Three reminders, none with a time cue, so all three have due null:
 
 These examples show the reasoning only. Always fill all the fields, including 4 nag_lines for every reminder.`;
 
+// Added to the parse instructions when the note comes from an iPhone Shortcut.
+const SHARED_SYSTEM = `
+
+# Notes from the iPhone Shortcut
+This note did not come from the app's compose box but from an iPhone Shortcut. Either the user dictated it to Siri, and then it reads like any other note, or the user shared something from another app with the share sheet: a chat message, an email, a web page, a list, or a screenshot (attached as a picture).
+- The user shared it to remember to act on it. Find what the user needs to do, and when, and make reminders by all the rules above.
+- A shared message is often written by someone else, to the user: "תביא מחר את המסמכים", "הפגישה נדחתה ליום שלישי ב-10". Turn it into the user's own task ("להביא את המסמכים") and keep who asked in the title or notes ("דני ביקש").
+- An appointment or event at a set time (a doctor, a meeting, a class, a flight, a delivery): the title names the event ("תור לרופא שיניים"), due_local is 1 hour before it starts (3 hours before a flight; 5 minutes from NOW if that time already passed), and notes hold the exact time and place ("ביום שלישי ב-10:00, הרצל 5, תל אביב").
+- A bill, a payment or a form with a due date is a deadline (see due_local). Keep the amount and the due date in notes.
+- Copy useful details exactly into notes: addresses, phone numbers, codes, amounts, links. Never copy a whole message. Write a date in notes as its weekday from the calendar and the date ("יום שבת 5.12 ב-08:15").
+- Give a task its context in the title when it would be unclear alone: "להגיד לדנה על הארוחה אצל סבתא", not "להגיד לדנה".
+- Ignore what is not for the user to do: ads, signatures, greetings, small talk, and a screenshot's status bar, clock and app buttons.
+- When nothing in it is a clear task, still make one reminder to deal with it, with a short title that says what it is about ("לחזור להודעה של דני", "לקרוא את הכתבה על חיסכון לפנסיה") and due_local null.`;
+
 export interface ExistingCategory {
   id: string;
   name: string;
@@ -246,9 +260,15 @@ function categoryHandles(categories: ExistingCategory[]) {
   return { toId, text: lines.length ? lines.join("\n") : "(none yet)" };
 }
 
+export type ImageType = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+export interface SharedImage {
+  media_type: ImageType;
+  data: string; // base64
+}
+
 async function callJson<T>(opts: {
   system: string;
-  user: string;
+  user: string | Anthropic.Beta.BetaContentBlockParam[];
   schema: Record<string, unknown>;
   effort: Effort;
   maxTokens: number;
@@ -310,16 +330,26 @@ export async function parseNote(
   text: string,
   now: NowInfo,
   categories: ExistingCategory[],
-  opts: { effort?: Effort; system?: string } = {},
+  opts: { effort?: Effort; system?: string; shared?: boolean; image?: SharedImage } = {},
 ): Promise<{ reminders: ParsedReminder[]; usage: AiUsage | null }> {
   if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
     const m = await fakeModule();
     return { reminders: await m.heuristicParse(text, now.local, categories), usage: null };
   }
   const cats = categoryHandles(categories);
-  const user = `${describeNow(now)}\n\nThe user's existing categories:\n${cats.text}\n\nNote:\n"""\n${text}\n"""`;
+  const head = `${describeNow(now)}\n\nThe user's existing categories:\n${cats.text}\n\n`;
+  const shared = opts.shared || Boolean(opts.image);
+  const note = shared
+    ? `Shared through the iPhone Shortcut${opts.image ? " (the picture is attached above)" : ""}:\n"""\n${text || "(no text, only the picture)"}\n"""`
+    : `Note:\n"""\n${text}\n"""`;
+  const user: string | Anthropic.Beta.BetaContentBlockParam[] = opts.image
+    ? [
+      { type: "image", source: { type: "base64", media_type: opts.image.media_type, data: opts.image.data } },
+      { type: "text", text: head + note },
+    ]
+    : head + note;
   const { data, usage } = await callJson<{ reminders: RawReminder[] }>({
-    system: opts.system ?? PARSE_SYSTEM,
+    system: (opts.system ?? PARSE_SYSTEM) + (shared ? SHARED_SYSTEM : ""),
     user,
     schema: PARSE_SCHEMA,
     effort: opts.effort ?? PARSE_EFFORT,
