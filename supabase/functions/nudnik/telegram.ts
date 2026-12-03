@@ -411,7 +411,9 @@ export async function handleWebhook(sql: Sql, req: Request, deps: WebhookDeps): 
   }
   try {
     if (update.callback_query) await onButton(sql, bot, update.callback_query);
-    else if (update.message) await later(onMessage(sql, bot, update.message, deps));
+    else if (update.message) {
+      await later(onMessage(sql, bot, update.message, deps).catch((e) => console.error("telegram message", e)));
+    }
   } catch (e) {
     // Answer 200 anyway: Telegram would otherwise send the same update again and again.
     console.error("telegram webhook", e);
