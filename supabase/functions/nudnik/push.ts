@@ -66,7 +66,7 @@ export interface PushPayload {
   url?: string;
   id?: string;
   badge?: number;
-  kind: "nag" | "summary" | "test";
+  kind: "nag" | "heads_up" | "summary" | "test";
 }
 
 export interface PushResult {

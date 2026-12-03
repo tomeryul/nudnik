@@ -268,3 +268,16 @@ export const isIOS = () =>
   (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 export const isStandalone = () =>
   matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+
+/** Early heads-ups, latest first: the evening before at 20:00, or N days before at 09:00 (as on the server). */
+export const LEADS = ["1e", "1", "2", "3", "7", "14"];
+export const LEAD_LABELS = {
+  "1e": "ערב לפני, ב־20:00", "1": "יום לפני, ב־09:00", "2": "יומיים לפני", "3": "3 ימים לפני",
+  "7": "שבוע לפני", "14": "שבועיים לפני",
+};
+export function leadTime(dueIso, lead) {
+  const d = new Date(dueIso);
+  d.setDate(d.getDate() - (lead === "1e" ? 1 : Number(lead)));
+  d.setHours(lead === "1e" ? 20 : 9, 0, 0, 0);
+  return d;
+}

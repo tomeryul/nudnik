@@ -2,7 +2,7 @@
 import { api, ApiError, deviceTz, getKey, isDemo, newKey, setKey, shareUrl } from "./api.js";
 import {
   closeSheet, copyText, dayDiff, formatAgo, formatDue, formatTime, formatToday, h, icon, isIOS,
-  isStandalone, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, presetTime, toast, toLocalInput,
+  isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, presetTime, toast, toLocalInput,
 } from "./ui.js";
 import { VoiceInput, voiceAvailable } from "./voice.js";
 import { enablePush, pushStatus, registerServiceWorker, setBadge, syncPush } from "./push.js";
@@ -13,6 +13,7 @@ const DEFAULT_SETTINGS = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
+  heads_up: { enabled: true },
   escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4 } },
 };
 const COLORS = ["red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray"];
@@ -184,6 +185,9 @@ function reminderRow(r, now, { showCategory = true, when = null } = {}) {
   else if (r.due_at && !r.done_at && !when) meta.push(h("span", { class: "meta" }, icon("clock"), formatDue(r.due_at, now)));
   if (!r.done_at && r.nag_count > 0) {
     meta.push(h("span", { class: "pill nag", "aria-label": `נדנדתי ${r.nag_count} פעמים` }, icon("bell"), String(r.nag_count)));
+  }
+  if (!r.done_at && headsUpOn() && r.heads_up_state === "set" && r.heads_up_at && new Date(r.heads_up_at) > now) {
+    meta.push(h("span", { class: "meta heads-up" }, icon("sparkles"), `תזכורת מוקדמת ${formatDue(r.heads_up_at, now)}`));
   }
   if (showCategory && cat) meta.push(catTag(cat));
   const check = h("button", {
@@ -608,6 +612,7 @@ function changeSettings(patch) {
     ...S.settings, ...patch,
     quiet: { ...S.settings.quiet, ...(patch.quiet || {}) },
     summary: { ...S.settings.summary, ...(patch.summary || {}) },
+    heads_up: { ...S.settings.heads_up, ...(patch.heads_up || {}) },
     escalate: {
       ...DEFAULT_SETTINGS.escalate, ...S.settings.escalate, ...(patch.escalate || {}),
       call: { ...DEFAULT_SETTINGS.escalate.call, ...S.settings.escalate?.call, ...(patch.escalate?.call || {}) },
@@ -667,6 +672,12 @@ function renderSettings() {
         switchRow("סיכום בוקר", s.summary.enabled, (on) => changeSettings({ summary: { enabled: on } }), settingIcon("sun", "var(--c-yellow)")),
         s.summary.enabled ? timeRow("בשעה", s.summary.at, (val) => changeSettings({ summary: { at: val } })) : null),
       h("p", { class: "list-footer" }, "הודעה אחת בבוקר עם כל מה שמחכה היום.")),
+
+    h("section", { class: "section" },
+      h("div", { class: "list" },
+        switchRow("תזכורת מוקדמת", s.heads_up?.enabled !== false, (on) => changeSettings({ heads_up: { enabled: on } }),
+          settingIcon("sparkles", "linear-gradient(135deg,#8B7CFF,#5A45E6)"))),
+      h("p", { class: "list-footer" }, "פעם ביום Claude עובר על השבועיים הקרובים, ומה שצריך להתכונן אליו מראש (תשלום, משלוח, אירוע, תור) מקבל עוד התראה אחת, יום או כמה ימים לפני.")),
 
     h("section", { class: "section" },
       h("h3", { class: "list-header" }, "Claude"),
@@ -1022,11 +1033,39 @@ function openDetail(id) {
   if (!r) { toast("התזכורת לא נמצאה"); return; }
   D = {
     id, title: r.title, notes: r.notes || "", due_at: r.due_at, category_id: r.category_id || "",
-    nag_every_min: r.nag_every_min, priority: r.priority,
+    nag_every_min: r.nag_every_min, priority: r.priority, heads_up: headsUpValue(r),
   };
   renderDetail();
   openSheet($("#sheet-detail"));
 }
+/** The heads-up as the sheet shows it: a lead, "auto" (the daily check decides) or "off". */
+function headsUpValue(r) {
+  if (["set", "sent"].includes(r.heads_up_state) && LEADS.includes(r.heads_up_lead)) return r.heads_up_lead;
+  return r.heads_up_state == null ? "auto" : "off";
+}
+const headsUpOn = () => S.settings?.heads_up?.enabled !== false;
+
+function headsUpSection(r, now) {
+  const leads = LEADS.filter((l) => l === D.heads_up || leadTime(D.due_at, l) > now);
+  const options = [["auto", "ש־Claude יחליט"], ["off", "בלי"], ...leads.map((l) => [l, LEAD_LABELS[l]])];
+  const same = D.heads_up === headsUpValue(r) && D.due_at === r.due_at;
+  let foot = "";
+  if (LEADS.includes(D.heads_up)) {
+    const at = same && r.heads_up_at ? new Date(r.heads_up_at) : leadTime(D.due_at, D.heads_up);
+    const note = same && r.heads_up_note ? ` · ${r.heads_up_note}` : "";
+    foot = same && r.heads_up_state === "sent" ? `נשלחה ${formatDue(at.toISOString(), now)}${note}` : `תגיע ${formatDue(at.toISOString(), now)}${note}`;
+  } else if (D.heads_up === "auto") {
+    foot = "בבדיקה היומית Claude יחליט אם צריך להתכונן לזה מראש, ואם כן יוסיף התראה מוקדמת.";
+  } else if (same && r.heads_up_state === "none") {
+    foot = "Claude בדק ולא נראה שצריך להתכונן לזה מראש.";
+  }
+  return h("section", { class: "section" },
+    h("div", { class: "list" },
+      selectRow("תזכורת מוקדמת", D.heads_up, options, (v) => { D.heads_up = v; renderDetail(); },
+        settingIcon("sparkles", "linear-gradient(135deg,#8B7CFF,#5A45E6)"))),
+    foot ? h("p", { class: "list-footer" }, foot) : null);
+}
+
 function detailDirty() {
   const r = S.reminders.find((x) => x.id === D?.id);
   if (!r) return {};
@@ -1038,6 +1077,7 @@ function detailDirty() {
   if ((D.category_id || null) !== (r.category_id || null)) patch.category_id = D.category_id || null;
   if (D.nag_every_min !== r.nag_every_min) patch.nag_every_min = D.nag_every_min;
   if (D.priority !== r.priority) patch.priority = D.priority;
+  if (D.due_at && D.heads_up !== headsUpValue(r)) patch.heads_up = D.heads_up;
   return patch;
 }
 async function saveDetail() {
@@ -1122,6 +1162,7 @@ function renderDetail() {
           h("span", { class: "time-pill" }, formatDue(D.due_at, now), dueInput)) : null,
         selectRow("להציק", D.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "פעם אחת" : nagLabel(n)]),
           (v) => { D.nag_every_min = Number(v); renderDetail(); }, settingIcon("repeat", "var(--c-orange)")))),
+    hasDue && !r.done_at && headsUpOn() ? headsUpSection(r, now) : null,
     h("section", { class: "section" },
       h("div", { class: "list" },
         selectRow("מגירה", D.category_id, cats, (v) => { D.category_id = v; renderDetail(); },
