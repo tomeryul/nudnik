@@ -1,7 +1,7 @@
 // Demo backend: same interface as the real API, stored in localStorage.
 // Used when no server is configured (e.g. a design preview).
 import { heuristicParse, heuristicOrganize } from "./parse-heuristic.js";
-import { nowLocal, toLocalInput } from "./ui.js";
+import { leadTime, nowLocal, toLocalInput } from "./ui.js";
 
 const STORE = "nudnik.demo";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -13,6 +13,7 @@ const DEFAULT_SETTINGS = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
+  heads_up: { enabled: true },
 };
 
 function seed() {
@@ -99,6 +100,11 @@ export class MockApi {
     for (const k of ["title", "notes", "priority", "nag_every_min", "category_id"]) if (patch[k] !== undefined) r[k] = patch[k];
     if (patch.new_category) r.category_id = this.ensureCat(patch.new_category);
     if (patch.due_at !== undefined) { r.due_at = patch.due_at; r.next_nag_at = patch.due_at; r.nag_count = 0; }
+    if (patch.heads_up === "off" || patch.heads_up === "auto") {
+      Object.assign(r, { heads_up_state: patch.heads_up === "off" ? "off" : null, heads_up_at: null });
+    } else if (patch.heads_up) {
+      Object.assign(r, { heads_up_state: "set", heads_up_lead: patch.heads_up, heads_up_at: leadTime(r.due_at, patch.heads_up).toISOString() });
+    }
     if (patch.done === true) { r.done_at = now.toISOString(); r.next_nag_at = null; }
     if (patch.done === false) { r.done_at = null; r.next_nag_at = r.due_at; }
     if (patch.snooze_min) r.next_nag_at = new Date(now.getTime() + patch.snooze_min * 60000).toISOString();
@@ -153,6 +159,7 @@ export class MockApi {
       ...this.db.settings, ...settings,
       quiet: { ...this.db.settings.quiet, ...(settings.quiet || {}) },
       summary: { ...this.db.settings.summary, ...(settings.summary || {}) },
+      heads_up: { ...this.db.settings.heads_up, ...(settings.heads_up || {}) },
     };
     this.save();
     return { settings: this.db.settings };

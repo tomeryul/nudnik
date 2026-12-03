@@ -355,6 +355,7 @@ svg.icon { inline-size: 1em; block-size: 1em; flex: none; }
 .meta { display: inline-flex; align-items: center; gap: 4px; }
 .meta svg { font-size: 13px; }
 .meta.overdue { color: var(--red); font-weight: 700; }
+.meta.heads-up { color: var(--c-indigo); }
 .cat-tag { color: var(--c, var(--ink-2)); font-weight: 700; white-space: nowrap; }
 .pill { display: inline-flex; align-items: center; gap: 3px; font-weight: 800; white-space: nowrap; }
 .pill.nag { color: var(--red); }
