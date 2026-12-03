@@ -13,7 +13,7 @@ const DEFAULT_SETTINGS = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
-  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, phone: null, after: 4 } },
+  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4 } },
 };
 const COLORS = ["red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray"];
 
@@ -32,7 +32,6 @@ const S = {
   installGate: false,
   share: null, // the iPhone Shortcut's connection: { since, last_used_at } or null
   telegram: null, // escalation bot: { bot, can_setup, linked: { name, since } | null }
-  call: null, // phone calls (Twilio, set up on the server): { available, from }
 };
 const scrollPos = {};
 
@@ -84,7 +83,7 @@ function errorText(e) {
 function saveCache() {
   if (isDemo) return;
   try {
-    localStorage.setItem(CACHE, JSON.stringify({ categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share, telegram: S.telegram, call: S.call }));
+    localStorage.setItem(CACHE, JSON.stringify({ categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share, telegram: S.telegram }));
   } catch { /* storage full or blocked */ }
 }
 function loadCache() {
@@ -680,7 +679,7 @@ function renderSettings() {
         : "Claude מפצל כל פתק לתזכורות, מבין מתי, וממיין למגירות לפי מה שקשור.")),
   ];
   if (!isDemo) sections.push(escalationSection(s));
-  if (!isDemo && S.call?.available) sections.push(callSection(s));
+  if (!isDemo) sections.push(callSection(s));
   if (!isDemo) {
     sections.push(h("section", { class: "section" },
       h("h3", { class: "list-header" }, "קיצור דרך באייפון"),
@@ -1491,7 +1490,7 @@ function escalationSection(s) {
     if (e.enabled) rows.push(selectRow("מתי", e.after, ESCALATE_AFTER, (v) => changeSettings({ escalate: { after: Number(v) } })));
   }
   // Which notes escalate, for Telegram and for the phone call alike.
-  if ((linked && e.enabled) || (S.call?.available && e.call?.enabled)) {
+  if ((linked && e.enabled) || e.call?.enabled) {
     rows.push(selectRow("אילו פתקים", e.only_high ? "high" : "all", [["all", "כולם"], ["high", "רק דחופים ‼︎"]],
       (v) => changeSettings({ escalate: { only_high: v === "high" } })));
   }
@@ -1508,13 +1507,17 @@ function escalationSection(s) {
     h("p", { class: "list-footer" }, footer));
 }
 
-// The last step: a phone call, which can ring through Silent when the caller's
-// number is a contact with Emergency Bypass. Shown once Twilio is set up on the server.
+// The last step: CallMeBot (free) rings the person on Telegram and reads the
+// reminder aloud. It needs a one-time /start to @CallMeBot_txtbot, and a
+// Telegram @username or phone number to call. No keys: done stays on the buttons.
 const CALL_AFTER = [[2, "אחרי 2 התראות"], [3, "אחרי 3 התראות"], [4, "אחרי 4 התראות"], [6, "אחרי 6 התראות"], [10, "אחרי 10 התראות"]];
 
-/** Mirrors the server's check: E.164, or an Israeli local number. */
-function normPhone(v) {
-  let x = String(v || "").replace(/[\s\-().\u200e\u200f]/g, "");
+/** Mirrors the server's check: a Telegram @username, or a phone number (Israeli local numbers too). */
+function normCallee(v) {
+  const t = String(v || "").trim().replace(/^https?:\/\/t\.me\//i, "@");
+  const name = /^@?([A-Za-z][A-Za-z0-9_]{3,31})$/.exec(t);
+  if (name) return `@${name[1]}`;
+  let x = t.replace(/[\s\-().\u200e\u200f]/g, "");
   if (x.startsWith("00")) x = "+" + x.slice(2);
   if (/^0[2-9]\d{7,8}$/.test(x)) x = "+972" + x.slice(1);
   return /^\+[1-9]\d{7,14}$/.test(x) ? x : null;
@@ -1522,33 +1525,37 @@ function normPhone(v) {
 
 function callSection(s) {
   const c = { ...DEFAULT_SETTINGS.escalate.call, ...(s.escalate?.call || {}) };
-  const rows = [switchRow("שיחת טלפון", c.enabled, (on) => changeSettings({ escalate: { call: { enabled: on } } }), settingIcon("phone", "var(--c-green)"))];
+  const mine = S.telegram?.linked?.username ? `@${S.telegram.linked.username}` : null;
+  const rows = [switchRow("שיחה בטלגרם", c.enabled,
+    (on) => changeSettings({ escalate: { call: on && !c.user && mine ? { enabled: on, user: mine } : { enabled: on } } }),
+    settingIcon("phone", "var(--c-green)"))];
   if (c.enabled) {
     const input = h("input", {
-      type: "tel", class: "row-input", dir: "ltr", value: c.phone || "", placeholder: "050-1234567",
-      "aria-label": "מספר הטלפון שלך", autocomplete: "tel",
+      type: "text", class: "row-input", dir: "ltr", value: c.user || "", placeholder: mine || "@username",
+      "aria-label": "למי להתקשר", autocomplete: "off", autocapitalize: "off", spellcheck: false,
     });
     input.addEventListener("change", () => {
-      const phone = normPhone(input.value);
-      if (input.value.trim() && !phone) { toast("המספר לא נראה תקין"); return; }
-      changeSettings({ escalate: { call: { phone } } });
+      const user = normCallee(input.value);
+      if (input.value.trim() && !user) { toast("צריך שם משתמש בטלגרם (\u2066@name\u2069) או מספר טלפון"); return; }
+      changeSettings({ escalate: { call: { user } } });
     });
     rows.push(
-      h("label", { class: "row" }, h("span", { class: "row-title" }, "המספר שלי"), input),
+      h("a", { class: "row", href: "https://t.me/CallMeBot_txtbot", target: "_blank", rel: "noopener" },
+        h("span", { class: "row-title" }, "אישור חד פעמי ל־CallMeBot"),
+        h("span", { class: "row-value" }, h("bdi", { dir: "ltr" }, "/start")), h("span", { class: "row-chevron" }, icon("chevron"))),
+      h("label", { class: "row" }, h("span", { class: "row-title" }, "למי להתקשר"), input),
       selectRow("מתי", c.after, CALL_AFTER, (v) => changeSettings({ escalate: { call: { after: Number(v) } } })),
-      h("button", { class: "row action", disabled: !c.phone, onclick: testCall, style: c.phone ? {} : { opacity: ".4" } }, "שיחת ניסיון"));
+      h("button", { class: "row action", disabled: !c.user, onclick: testCall, style: c.user ? {} : { opacity: ".4" } }, "שיחת ניסיון"));
   }
-  const from = S.call?.from ? h("bdi", { dir: "ltr" }, S.call.from) : "המספר של נודניק";
   const footer = !c.enabled
-    ? h("p", { class: "list-footer" }, "אם גם אחרי זה לא מגיבים, נודניק מתקשר ומקריא את הפתק. 1 = בוצע, 2 = עוד שעה.")
-    : h("p", { class: "list-footer" }, "פעם אחת לכל סבב של התעלמות. השיחה מגיעה מ־", from,
-      ". כדי שתצלצל גם במצב שקט: שומרים את המספר באנשי הקשר, ובאיש הקשר ← רינגטון ← ", h("b", {}, "עקיפת חירום"), ".");
-  return h("section", { class: "section" }, h("div", { class: "list" }, ...rows), footer);
+    ? "אם גם אחרי זה לא מגיבים, בוט מתקשר אליך בטלגרם ומקריא את הפתק. בחינם, דרך CallMeBot."
+    : "שיחה אחת לכל סבב של התעלמות. CallMeBot הוא שירות חיצוני ומקבל רק את כותרת הפתק. באייפון השיחה מצלצלת, אבל לפעמים טלגרם לא משמיע את הקול. אם אין צלצול, בודקים בטלגרם ← פרטיות ← שיחות.";
+  return h("section", { class: "section" }, h("div", { class: "list" }, ...rows), h("p", { class: "list-footer" }, footer));
 }
 async function testCall() {
   try {
     await api.testCall();
-    toast("מתקשר אליך עכשיו 📞");
+    toast("מתקשר אליך בטלגרם 📞 זה יכול לקחת דקה");
   } catch (e) { toast(e.message && e.code?.startsWith("call_") ? e.message : errorText(e)); }
 }
 
@@ -1738,7 +1745,6 @@ async function refresh() {
     S.settings = st.settings || DEFAULT_SETTINGS;
     S.share = st.share ?? null;
     S.telegram = st.telegram ?? null;
-    S.call = st.call ?? null;
     S.loaded = true;
     saveCache();
     if (!document.querySelector("dialog.sheet[open]")) render();

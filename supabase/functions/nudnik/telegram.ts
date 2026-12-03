@@ -167,11 +167,11 @@ export async function removeBot(sql: Sql, userId: string): Promise<boolean> {
 export async function telegramInfo(sql: Sql, userId: string) {
   const bot = await loadBot(sql);
   const [link] = await sql`
-    select name, linked_at from nudnik.telegram_links where user_id = ${userId}`;
+    select name, username, linked_at from nudnik.telegram_links where user_id = ${userId}`;
   return {
     bot: bot ? bot.username : null,
     can_setup: !bot?.owner || bot.owner === userId,
-    linked: bot && link ? { name: link.name, since: link.linked_at } : null,
+    linked: bot && link ? { name: link.name, username: link.username, since: link.linked_at } : null,
   };
 }
 
@@ -493,10 +493,11 @@ async function onMessage(sql: Sql, bot: Bot, msg: any, deps: WebhookDeps) {
     await sql.begin(async (tx: any) => {
       await tx`delete from nudnik.telegram_links where chat_id = ${chat.id} and user_id <> ${pending.user_id}`;
       await tx`
-        insert into nudnik.telegram_links (user_id, chat_id, name, app_url)
-        values (${pending.user_id}, ${chat.id}, ${name ? String(name).slice(0, 80) : null}, ${pending.app_url})
+        insert into nudnik.telegram_links (user_id, chat_id, name, username, app_url)
+        values (${pending.user_id}, ${chat.id}, ${name ? String(name).slice(0, 80) : null}, ${chat.username ?? null}, ${pending.app_url})
         on conflict (user_id) do update
-          set chat_id = excluded.chat_id, name = excluded.name, app_url = coalesce(excluded.app_url, nudnik.telegram_links.app_url),
+          set chat_id = excluded.chat_id, name = excluded.name, username = excluded.username,
+              app_url = coalesce(excluded.app_url, nudnik.telegram_links.app_url),
               linked_at = now()`;
     });
     return void await reply(`✓ מחובר לנודניק!\n${HOW_TO}`);

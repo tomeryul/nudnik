@@ -19,8 +19,7 @@
 //   GET  /telegram/status        bot and link state (the app polls it while linking)
 //   POST /telegram/test          a sample message with buttons
 //   POST /telegram/webhook       Telegram: button taps, /start <code>, notes sent to the bot
-//   POST /call/test              a test phone call to the number in settings (Twilio)
-//   POST /call/answer            Twilio: the key pressed during an escalation call
+//   POST /call/test              a test Telegram call (CallMeBot) to the user in settings
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, type Sql } from "./db.ts";
 import {
@@ -32,7 +31,7 @@ import {
   closeLive, escalate, type EscalationRow, handleWebhook, makeLinkCode, removeBot, sendTest, setupBot,
   type SetupProblem, telegramInfo, unlink,
 } from "./telegram.ts";
-import { answerTwiml, CallError, callSig, callTwiml, normalizePhone, placeCall, takeCallSlot, twilio } from "./call.ts";
+import { CallError, callText, normalizeCallee, placeCall, takeCallSlot } from "./call.ts";
 import {
   addDays, endOfLocalDay, hmToMinutes, isHm, isLocalDateTime, isValidTz, localDateStr,
   localDateTimeStr, localMinutes, partsInTz, quietWindowEnd, zonedToUtc,
@@ -116,12 +115,12 @@ interface Settings {
   summary: { enabled: boolean; at: string };
   // Ignored reminders also go to Telegram: after `after` notifications without a tap,
   // every further one (all reminders, or only the urgent ‼︎ ones). After `call.after`
-  // a phone call too, once per round of ignoring.
+  // a Telegram call too (CallMeBot), once per round of ignoring.
   escalate: {
     enabled: boolean;
     after: number;
     only_high: boolean;
-    call: { enabled: boolean; phone: string | null; after: number };
+    call: { enabled: boolean; user: string | null; after: number }; // user: "@name" or "+972…"
   };
 }
 
@@ -132,7 +131,7 @@ const DEFAULT_SETTINGS: Settings = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
-  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, phone: null, after: 4 } },
+  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4 } },
 };
 
 function mergeSettings(raw: unknown): Settings {
@@ -154,7 +153,7 @@ function mergeSettings(raw: unknown): Settings {
       only_high: typeof s.escalate?.only_high === "boolean" ? s.escalate.only_high : DEFAULT_SETTINGS.escalate.only_high,
       call: {
         enabled: s.escalate?.call?.enabled === true,
-        phone: normalizePhone(s.escalate?.call?.phone),
+        user: normalizeCallee(s.escalate?.call?.user),
         after: CALL_AFTER.includes(s.escalate?.call?.after) ? s.escalate.call.after : DEFAULT_SETTINGS.escalate.call.after,
       },
     },
@@ -329,7 +328,6 @@ async function routeState(sql: Sql, user: User) {
     tz: user.tz,
     share,
     telegram,
-    call: { available: Boolean(twilio()), from: twilio()?.from ?? null },
     server_time: new Date().toISOString(),
   });
 }
@@ -1183,55 +1181,19 @@ async function telegramNote(sql: Sql, userId: string, text: string, image: { med
   return (await readAndSave(sql, user, share, noteForModel(text), "telegram")).text;
 }
 
-// ---------------------------------------------------------------- phone call (Twilio)
-
-const twimlResponse = (text: string) =>
-  new Response(answerTwiml(text), { headers: { "content-type": "text/xml; charset=utf-8" } });
-
-/** Twilio posts the key pressed during an escalation call: 1 = done, 2 = an hour later. */
-async function routeCallAnswer(sql: Sql, req: Request) {
-  const url = new URL(req.url);
-  const id = url.searchParams.get("r");
-  const sig = url.searchParams.get("s") ?? "";
-  const [row] = await sql`select value from nudnik.config where key = 'cron_secret'`;
-  if (!isUuid(id) || !row || sig !== await callSig(row.value, id)) return new Response("forbidden", { status: 403 });
-  const form = await req.formData().catch(() => null);
-  const digit = String(form?.get("Digits") ?? "");
-  const [r] = await sql`
-    select r.id, r.title, r.done_at, r.tg_chat_id, r.tg_message_id, u.tz
-    from nudnik.reminders r join nudnik.users u on u.id = r.user_id where r.id = ${id}`;
-  if (!r) return twimlResponse("הפתק הזה כבר נמחק.");
-  if (r.done_at) return twimlResponse("זה כבר סומן בוצע. תודה!");
-  if (digit === "1") {
-    await sql`
-      update nudnik.reminders set done_at = now(), next_nag_at = null, ignored_nags = 0, called_at = null, updated_at = now()
-      where id = ${id} and done_at is null`;
-    await closeLive(sql, r, { done: true }).catch((e) => console.error("telegram close", e));
-    return twimlResponse("סומן בוצע. כל הכבוד!");
-  }
-  if (digit === "2") {
-    const until = new Date(Date.now() + 60 * 60_000);
-    await sql`
-      update nudnik.reminders
-      set next_nag_at = ${until}, due_at = coalesce(due_at, ${until}), ignored_nags = 0, called_at = null, updated_at = now()
-      where id = ${id} and done_at is null`;
-    await closeLive(sql, r, { until, tz: r.tz }).catch((e) => console.error("telegram close", e));
-    return twimlResponse("בסדר. אזכיר שוב בעוד שעה.");
-  }
-  return twimlResponse("לא הבנתי. אפשר לסמן באפליקציה.");
-}
+// ---------------------------------------------------------------- Telegram call (CallMeBot)
 
 async function routeCallTest(sql: Sql, user: User) {
-  const t = twilio();
-  if (!t) throw new HttpError(503, "call_unavailable", "שיחות עוד לא מחוברות בשרת.");
-  const phone = user.settings.escalate.call.phone;
-  if (!phone) throw new HttpError(400, "call_no_phone", "קודם מוסיפים מספר טלפון.");
+  const callee = user.settings.escalate.call.user;
+  if (!callee) throw new HttpError(400, "call_no_user", "קודם כותבים את שם המשתמש בטלגרם או את מספר הטלפון.");
   if (!(await takeCallSlot(sql, user.id))) throw new HttpError(429, "call_daily_limit", "הגעת למספר השיחות להיום.");
   try {
-    await placeCall(t, phone, callTwiml("זו שיחת ניסיון. ככה תישמע תזכורת שמתעלמים ממנה", null));
+    await placeCall(callee, "זו שיחת ניסיון מנודניק. ככה תישמע תזכורת שמתעלמים ממנה.");
   } catch (e) {
     console.error("call test", e);
-    throw new HttpError(502, "call_failed", e instanceof CallError ? `השיחה לא יצאה (Twilio: ${e.detail})` : "השיחה לא יצאה.");
+    throw new HttpError(502, "call_failed", e instanceof CallError
+      ? `השיחה לא יצאה: ${e.detail}. אם עוד לא אישרת את CallMeBot, שולחים \u2066/start\u2069 ל-\u2066@CallMeBot_txtbot\u2069 בטלגרם.`
+      : "השיחה לא יצאה.");
   }
   return json({ ok: true });
 }
@@ -1261,10 +1223,10 @@ export function shouldEscalate(r: { link_chat: unknown; priority: string; ignore
     r.ignored_nags >= s.escalate.after;
 }
 
-/** Whether this nag also rings the phone: still ignored after `call.after`, and not called yet this round. */
+/** Whether this nag also rings: still ignored after `call.after`, and not called yet this round. */
 export function shouldCall(r: { priority: string; ignored_nags: number; called_at: unknown }, s: Settings): boolean {
   const c = s.escalate.call;
-  return c.enabled && Boolean(c.phone) && (!s.escalate.only_high || r.priority === "high") &&
+  return c.enabled && Boolean(c.user) && (!s.escalate.only_high || r.priority === "high") &&
     r.ignored_nags >= c.after && !r.called_at;
 }
 
@@ -1274,10 +1236,6 @@ export function spokenTitle(title: string): string {
 }
 
 async function escalateByPhone(sql: Sql, rows: any[]): Promise<number> {
-  const t = twilio();
-  if (!t || !rows.length) return 0;
-  const base = await functionUrl(sql);
-  const [{ value: secret }] = await sql`select value from nudnik.config where key = 'cron_secret'`;
   let placed = 0;
   for (const r of rows) {
     // Claim it first, so overlapping ticks can't call twice for the same round.
@@ -1288,10 +1246,8 @@ async function escalateByPhone(sql: Sql, rows: any[]): Promise<number> {
       console.log("call: daily cap reached");
       continue;
     }
-    const s = mergeSettings(r.settings);
-    const answer = `${base}/call/answer?r=${r.id}&s=${await callSig(secret, r.id)}`;
     try {
-      await placeCall(t, s.escalate.call.phone!, callTwiml(spokenTitle(r.title), answer));
+      await placeCall(mergeSettings(r.settings).escalate.call.user!, callText(spokenTitle(r.title)));
       placed++;
     } catch (e) {
       console.error("call failed", e instanceof CallError ? `${e.status} ${e.detail}` : e);
@@ -1374,7 +1330,7 @@ export async function runTick(sql: Sql) {
       return { sent: 0, failed: toTelegram.length };
     });
 
-  // Still ignored after that: a phone call, once per round, within the daily cap.
+  // Still ignored after that: a Telegram call, once per round, within the daily cap.
   const calls = await escalateByPhone(sql, due.filter((r) => shouldCall(r, mergeSettings(r.settings))))
     .catch((e) => {
       console.error("call escalate", e);
@@ -1511,7 +1467,6 @@ export async function handle(req: Request): Promise<Response> {
     }
     if (path === "/ai-check" && m === "POST") return await routeAiCheck(sql, req);
     if (path === "/share" && m === "POST") return await routeShare(sql, req);
-    if (path === "/call/answer" && m === "POST") return await routeCallAnswer(sql, req);
     if (path === "/telegram/webhook" && m === "POST") {
       return await handleWebhook(sql, req, { saveNote: (userId, text, image) => telegramNote(sql, userId, text, image) });
     }

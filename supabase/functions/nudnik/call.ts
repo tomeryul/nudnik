@@ -1,28 +1,19 @@
-// Phone call: the last step of escalation. A web push or a Telegram message
-// can't ring through Silent or Focus; a phone call can, once the caller's
-// number is saved as a contact with "Emergency Bypass" on. Twilio places the
-// call and reads the reminder; pressing 1 marks it done, 2 snoozes it an hour.
+// Phone call: the last step of escalation. If the reminder is still ignored
+// after the Telegram messages, CallMeBot (a free service for personal use)
+// rings the person on Telegram and reads the reminder aloud. A call rings for
+// much longer than a notification and is hard to miss.
 //
-// The Twilio account lives in function secrets (never in the app):
-//   NUDNIK_TWILIO_SID, NUDNIK_TWILIO_TOKEN, NUDNIK_TWILIO_FROM (+1…, a number on that account)
-// Optional: NUDNIK_CALL_VOICE (default Google.he-IL-Standard-A), NUDNIK_CALLS_PER_DAY (default 6).
+// No keys or account on the server: the person allows CallMeBot once (send
+// /start to @CallMeBot_txtbot) and gives their Telegram @username or phone
+// number in Settings. CallMeBot reads the reminder's text, so only the title
+// is sent. It is one-way: done/snooze stay on the Telegram buttons and in the app.
+// On iPhone the call rings, but CallMeBot says Telegram may not play the voice.
+//
+// Optional env: NUDNIK_CALL_VOICE (default he-IL-Standard-A), NUDNIK_CALLS_PER_DAY (default 6).
 import type { Sql } from "./db.ts";
 
-export interface Twilio {
-  sid: string;
-  token: string;
-  from: string;
-}
-
-export function twilio(): Twilio | null {
-  const sid = Deno.env.get("NUDNIK_TWILIO_SID");
-  const token = Deno.env.get("NUDNIK_TWILIO_TOKEN");
-  const from = Deno.env.get("NUDNIK_TWILIO_FROM");
-  return sid && token && from ? { sid, token, from } : null;
-}
-
-const apiBase = () => (Deno.env.get("NUDNIK_TWILIO_API") ?? "https://api.twilio.com").replace(/\/+$/, "");
-const VOICE = () => Deno.env.get("NUDNIK_CALL_VOICE") ?? "Google.he-IL-Standard-A";
+const apiBase = () => (Deno.env.get("NUDNIK_CALLMEBOT_API") ?? "https://api.callmebot.com").replace(/\/+$/, "");
+const VOICE = () => Deno.env.get("NUDNIK_CALL_VOICE") ?? "he-IL-Standard-A";
 export const CALLS_PER_DAY = () => Number(Deno.env.get("NUDNIK_CALLS_PER_DAY") ?? 6);
 
 /** E.164, or an Israeli local number (050-1234567) turned into one. */
@@ -34,59 +25,40 @@ export function normalizePhone(v: unknown): string | null {
   return /^\+[1-9]\d{7,14}$/.test(s) ? s : null;
 }
 
-const xml = (s: string) =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-
-/** A short signature so only Twilio's call back for this reminder can act on it. */
-export async function callSig(secret: string, reminderId: string): Promise<string> {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`call:${reminderId}`)));
-  return [...mac.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+/** Who CallMeBot calls: a Telegram "@username" or a phone number with its country code. */
+export function normalizeCallee(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const t = v.trim().replace(/^https?:\/\/t\.me\//i, "@");
+  const name = /^@?([A-Za-z][A-Za-z0-9_]{3,31})$/.exec(t);
+  if (name && !/^\d/.test(name[1])) return `@${name[1]}`;
+  return normalizePhone(t);
 }
 
-const say = (text: string) => `<Say language="he-IL" voice="${xml(VOICE())}">${xml(text)}</Say>`;
-
-/** What the phone says: the reminder twice, and the keys. */
-export function callTwiml(title: string, answerUrl: string | null): string {
-  const keys = answerUrl ? " לסימון בוצע הקישו 1. לדחייה בשעה הקישו 2." : "";
-  const first = say(`שלום, כאן נודניק. ${title}.${keys}`);
-  if (!answerUrl) return `<Response>${first}<Pause length="1"/>${say(`שוב: ${title}.`)}</Response>`;
-  const gather = (inner: string) =>
-    `<Gather input="dtmf" numDigits="1" timeout="6" action="${xml(answerUrl)}" method="POST">${inner}</Gather>`;
-  return `<Response>${gather(first)}${gather(say(`שוב: ${title}.${keys}`))}${say("אחזור אליך שוב עוד מעט.")}</Response>`;
-}
-
-/** The answer to a key press, as TwiML. */
-export function answerTwiml(text: string): string {
-  return `<Response>${say(text)}</Response>`;
+/** What the call says (CallMeBot reads up to 256 characters, twice). */
+export function callText(title: string): string {
+  const t = title.length > 200 ? `${title.slice(0, 199)}…` : title;
+  return `נודניק מזכיר: ${t}.`;
 }
 
 export class CallError extends Error {
   constructor(public status: number, public detail: string) {
-    super(`twilio ${status}: ${detail}`);
+    super(`callmebot ${status}: ${detail}`);
   }
 }
 
-/** Places the call. Returns Twilio's call SID. */
-export async function placeCall(t: Twilio, to: string, twiml: string): Promise<string> {
-  const form = new URLSearchParams({ To: to, From: t.from, Twiml: twiml, Timeout: "30" });
+/** Starts the call. CallMeBot answers with a small HTML page; a failure says "Error: …". */
+export async function placeCall(callee: string, text: string): Promise<void> {
+  const q = new URLSearchParams({ user: callee, text: text.slice(0, 256), lang: VOICE(), rpt: "2", cc: "missed" });
   let res: Response;
   try {
-    res = await fetch(`${apiBase()}/2010-04-01/Accounts/${encodeURIComponent(t.sid)}/Calls.json`, {
-      method: "POST",
-      headers: {
-        authorization: `Basic ${btoa(`${t.sid}:${t.token}`)}`,
-        "content-type": "application/x-www-form-urlencoded",
-      },
-      body: form,
-      signal: AbortSignal.timeout(10_000),
-    });
+    res = await fetch(`${apiBase()}/start.php?${q}`, { signal: AbortSignal.timeout(15_000) });
   } catch (e) {
     throw new CallError(0, String(e).slice(0, 200));
   }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new CallError(res.status, String(data?.message ?? res.statusText).slice(0, 200));
-  return String(data.sid ?? "");
+  const page = (await res.text().catch(() => ""))
+    .replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+  const error = /\bError:?\s*([^.]{0,160})/i.exec(page);
+  if (!res.ok || error) throw new CallError(res.status, (error?.[1] ?? page).slice(0, 200));
 }
 
 /** Counts a call against the user's daily cap; false when the cap is reached. */
