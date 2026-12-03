@@ -1,5 +1,5 @@
 // נודניק service worker: offline shell, push notifications, app badge.
-const VERSION = "nudnik-v4";
+const VERSION = "nudnik-v5";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./config.js", "./app.js", "./ui.js", "./api.js",
   "./mock-api.js", "./parse-heuristic.js", "./voice.js", "./push.js",

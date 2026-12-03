@@ -2,7 +2,7 @@
 //   GET  /config                 public: VAPID key + which features are on
 //   POST /session                create/load the account for this device key
 //   GET  /state                  categories + reminders + settings
-//   POST /parse                  Claude: note -> proposed reminders (not saved)
+//   POST /parse                  Claude: note or pasted chat -> proposed reminders (not saved)
 //   POST /reminders              save reminders (creates categories as needed)
 //   PATCH/DELETE /reminders/:id  edit, complete, snooze, delete
 //   POST/PATCH/DELETE /categories[/:id]
@@ -14,10 +14,11 @@
 //   POST /ai-check               diagnostics: run the parser/organizer on sample input (cron secret)
 //   POST /share                  iPhone Shortcut (share sheet / Siri): read, sort and save at once
 //   POST/DELETE /share-code      make or switch off the Shortcut's connection code
+import { unzipSync } from "npm:fflate@0.8.2";
 import { db, type Sql } from "./db.ts";
 import {
-  AiError, aiConfigured, COLORS, type ImageType, isEffort, MODEL, NAG_CHOICES, type NowInfo, ORGANIZE_EFFORT,
-  organize, PARSE_EFFORT, type ParsedReminder, parseNote, type OrganizePlan, type SharedImage,
+  AiError, aiConfigured, CHAT_EFFORT, CHAT_THINKING, COLORS, type ImageType, isEffort, MODEL, NAG_CHOICES, noteForModel, type NowInfo,
+  ORGANIZE_EFFORT, organize, PARSE_EFFORT, type ParsedReminder, parseNote, type OrganizePlan, type SharedImage,
 } from "./ai.ts";
 import { isAllowedPushEndpoint, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
@@ -44,6 +45,55 @@ function json(data: unknown, status = 200): Response {
     status,
     headers: { ...CORS, "content-type": "application/json; charset=utf-8" },
   });
+}
+
+/** The status and body for an error, as every route answers it. */
+function errorInfo(e: unknown): { status: number; body: { error: string; message: string } } {
+  if (e instanceof HttpError) return { status: e.status, body: { error: e.code, message: e.message } };
+  if (e instanceof AiError) {
+    const status = e.code === "ai_unavailable" ? 503 : e.code === "ai_rate_limited" ? 429 : 502;
+    console.error("ai error", e.code, e.message);
+    return { status, body: { error: e.code, message: e.message } };
+  }
+  console.error("unhandled", e);
+  return { status: 500, body: { error: "server_error", message: String(e).slice(0, 300) } };
+}
+
+/**
+ * For an answer that takes a while (Claude reads a whole chat in 20 s to over a
+ * minute): the headers go out at once, then a filler character every 10 s keeps
+ * the connection from looking idle to the phone, then the answer. The status is
+ * always 200, so a failure is told in the body. JSON readers skip the leading
+ * spaces; in the Shortcut's notification the right-to-left marks don't show.
+ */
+function slowResponse(kind: "json" | "text", work: () => Promise<string>): Response {
+  const enc = new TextEncoder();
+  const filler = enc.encode(kind === "json" ? " " : "\u200f");
+  let timer: number | undefined;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const send = (bytes: Uint8Array) => {
+        try {
+          controller.enqueue(bytes);
+        } catch {
+          clearInterval(timer); // the phone went away; the work still finishes and saves
+        }
+      };
+      send(filler);
+      timer = setInterval(() => send(filler), 10_000);
+      work().then((text) => send(enc.encode(text))).finally(() => {
+        clearInterval(timer);
+        try {
+          controller.close();
+        } catch { /* already closed */ }
+      });
+    },
+    cancel() {
+      clearInterval(timer);
+    },
+  });
+  const type = kind === "json" ? "application/json" : "text/plain";
+  return new Response(stream, { status: 200, headers: { ...CORS, "content-type": `${type}; charset=utf-8` } });
 }
 
 // ---------------------------------------------------------------- settings
@@ -248,26 +298,46 @@ async function routeState(sql: Sql, user: User) {
 
 async function routeParse(sql: Sql, req: Request, user: User) {
   const b = await body(req);
-  const text = str(b.text, 4000);
-  if (!text) throw new HttpError(400, "bad_request", "text is required");
+  const input = str(b.text, MAX_INPUT);
+  if (!input) throw new HttpError(400, "bad_request", "text is required");
+  const note = noteForModel(input); // a pasted chat is read from its latest part
   const tz = isValidTz(b.tz) ? b.tz : user.tz;
   if (!aiConfigured()) throw new HttpError(503, "ai_unavailable");
   await countAiCall(sql, user);
   const categories = await userCategories(sql, user.id);
   const known = new Set(categories.map((c) => c.id));
-  const { reminders: parsed } = await parseNote(
-    text,
-    nowInfo(tz),
-    categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
-  );
-  return json({ items: cleanParsed(parsed, known, tz, user), model: MODEL });
+  const run = async () => {
+    const { reminders: parsed } = await parseNote(
+      note.text,
+      nowInfo(tz),
+      categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
+      { chat: note.chat },
+    );
+    return {
+      items: cleanParsed(parsed, known, tz, user, note.chat ? 40 : 20),
+      chat: note.chat,
+      cut: note.cut,
+      model: MODEL,
+    };
+  };
+  if (!note.chat) return json(await run());
+  return slowResponse("json", async () => {
+    try {
+      return JSON.stringify(await run());
+    } catch (e) {
+      return JSON.stringify(errorInfo(e).body);
+    }
+  });
 }
 
+/** Longest text taken in: a long chat export is cut to its latest part before the model reads it. */
+const MAX_INPUT = 2_000_000;
+
 /** The model's reminders, checked and shaped like the items the app saves. */
-function cleanParsed(parsed: ParsedReminder[], known: Set<string>, tz: string, user: User) {
+function cleanParsed(parsed: ParsedReminder[], known: Set<string>, tz: string, user: User, max = 20) {
   return parsed
     .filter((r) => str(r.title, 300))
-    .slice(0, 20)
+    .slice(0, max)
     .map((r) => {
       const dueLocal = isLocalDateTime(r.due_local) ? r.due_local : null;
       const categoryId = r.category_id && known.has(r.category_id) ? r.category_id : null;
@@ -622,6 +692,9 @@ async function routeTranscribe(req: Request) {
 //
 //   POST multipart/form-data { token, file }   (what the Shortcut sends)
 //   POST application/json    { token, text?, image?, media_type? }
+//
+// A whole chat works too: messages shared as text, or WhatsApp's "Export Chat"
+// (a .txt, or on iPhone a .zip holding _chat.txt). Claude finds every task in it.
 
 const SHARE_IMAGE_TYPES: ImageType[] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MAX_SHARE_IMAGE = 3_700_000; // bytes; as base64 it grows by a third, and the API takes up to 5 MB
@@ -761,6 +834,13 @@ export async function readShare(req: Request): Promise<SharedInput> {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const kind = sniffImage(bytes) ?? (file.type.startsWith("image/") ? file.type : null);
     if (kind) { addImage(bytes, kind); continue; }
+    // WhatsApp's "Export Chat" on iPhone: a zip with the chat in _chat.txt (and media, if chosen).
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+      const t = chatFromZip(bytes);
+      if (t) addText(t);
+      else out.problem = "type";
+      continue;
+    }
     // Rich text from Messages or Notes: read its RTF part.
     const latin = new TextDecoder("latin1").decode(bytes.subarray(0, 2_000_000));
     const rtfAt = latin.indexOf("{\\rtf");
@@ -776,6 +856,21 @@ export async function readShare(req: Request): Promise<SharedInput> {
     else out.problem = "type";
   }
   return out;
+}
+
+/** The chat text inside a WhatsApp export zip, or null. Media files in it are skipped unread. */
+export function chatFromZip(bytes: Uint8Array): string | null {
+  let files: Record<string, Uint8Array>;
+  try {
+    files = unzipSync(bytes, { filter: (f) => /\.txt$/i.test(f.name) && !f.name.startsWith("__MACOSX/") });
+  } catch {
+    return null;
+  }
+  const names = Object.keys(files).sort((a, b) =>
+    Number(/(^|\/)_chat\.txt$/i.test(b)) - Number(/(^|\/)_chat\.txt$/i.test(a)));
+  if (!names.length) return null;
+  const t = new TextDecoder().decode(files[names[0]]);
+  return /\u0000/.test(t.slice(0, 2000)) ? null : t;
 }
 
 const plain = (status: number, text: string) =>
@@ -795,13 +890,23 @@ export function whenText(dueLocal: string, now: NowInfo): string {
 }
 
 /** The Shortcut's notification: what was saved and when it will nag. */
-export function shareReply(items: { title: string; due_local: string | null }[], now: NowInfo): string {
+export function shareReply(
+  items: { title: string; due_local: string | null }[],
+  now: NowInfo,
+  opts: { chat?: boolean; cut?: boolean } = {},
+): string {
   const line = (it: { title: string; due_local: string | null }) =>
     `${it.title} · ${it.due_local ? whenText(it.due_local, now) : "בלי שעה"}`;
-  if (items.length === 1) return `✓ נשמר בנודניק: ${line(items[0])}`;
+  const cut = !opts.cut ? "" : opts.chat
+    ? "\nהשיחה ארוכה, אז נקרא רק החלק האחרון שלה."
+    : "\nהטקסט ארוך, אז נקרא רק החלק הראשון שלו.";
+  if (items.length === 1) {
+    return `✓ ${opts.chat ? "מהשיחה נשמר בנודניק" : "נשמר בנודניק"}: ${line(items[0])}${cut}`;
+  }
   const lines = items.slice(0, 4).map((it) => `• ${line(it)}`);
   if (items.length > 4) lines.push(`ועוד ${items.length - 4}`);
-  return `✓ ${items.length} פתקים נשמרו בנודניק:\n${lines.join("\n")}`;
+  const head = opts.chat ? `✓ ${items.length} משימות מהשיחה נשמרו בנודניק:` : `✓ ${items.length} פתקים נשמרו בנודניק:`;
+  return `${head}\n${lines.join("\n")}${cut}`;
 }
 
 /** The shared text as one undated reminder, for when Claude can't read it now. */
@@ -848,7 +953,8 @@ async function routeShare(sql: Sql, req: Request) {
   if (!u) return plain(401, `קוד החיבור לא תקף. יוצרים קוד חדש בנודניק: ${SETTINGS_PATH}.`);
   const user: User = { ...(u as any), settings: mergeSettings(u.settings) };
 
-  const text = share.text.replace(/\r\n?/g, "\n").trim().slice(0, 4000);
+  const note = noteForModel(share.text); // a chat is read from its latest part
+  const text = note.text;
   if (!text && !share.image) {
     if (share.problem === "heic") return plain(415, "תמונה מהמצלמה (HEIC) עוד לא נתמכת. צילום מסך או טקסט יעבדו.");
     if (share.problem === "big") return plain(413, "התמונה גדולה מדי. צילום מסך יעבוד.");
@@ -859,6 +965,29 @@ async function routeShare(sql: Sql, req: Request) {
     return plain(400, "לא הגיע כלום. בקיצור הדרך, השדה file צריך להיות מסוג קובץ (File) עם קלט קיצור הדרך.");
   }
 
+  const finish = () => readAndSave(sql, user, share, note);
+  if (!note.chat) {
+    const r = await finish();
+    return plain(r.status, r.text);
+  }
+  return slowResponse("text", async () => {
+    try {
+      return (await finish()).text;
+    } catch (e) {
+      console.error("share: failed", e);
+      return "משהו השתבש בשמירה. כדאי לנסות שוב עוד מעט.";
+    }
+  });
+}
+
+/** Claude reads what was shared and the reminders are saved; the answer is the notification text. */
+async function readAndSave(
+  sql: Sql,
+  user: User,
+  share: SharedInput,
+  note: { text: string; chat: boolean; cut: boolean },
+): Promise<{ status: number; text: string }> {
+  const text = note.text;
   const now = nowInfo(user.tz);
   let items: Record<string, any>[];
   let raw = false;
@@ -870,22 +999,27 @@ async function routeShare(sql: Sql, req: Request) {
       text,
       now,
       categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
-      { shared: true, image: share.image ?? undefined },
+      { shared: true, image: share.image ?? undefined, chat: note.chat },
     );
-    items = cleanParsed(reminders, new Set(categories.map((c) => c.id)), user.tz, user);
+    items = cleanParsed(reminders, new Set(categories.map((c) => c.id)), user.tz, user, note.chat ? 40 : 20);
   } catch (e) {
     if (!(e instanceof AiError) && !(e instanceof HttpError)) throw e;
     console.error("share: claude failed", e.code, e.message);
     // Don't lose it: keep the text as is, and the time can be set in the app.
-    if (!text) return plain(503, "לא הצלחתי לקרוא את התמונה כרגע. כדאי לנסות שוב עוד מעט.");
-    items = [rawShareItem(text)];
+    if (!text) return { status: 503, text: "לא הצלחתי לקרוא את התמונה כרגע. כדאי לנסות שוב עוד מעט." };
+    items = [note.chat ? { ...rawShareItem(text), title: "לעבור על השיחה ששותפה" } : rawShareItem(text)];
     raw = true;
   }
-  if (!items.length) return plain(200, "לא מצאתי מה לשמור. אפשר לנסות שוב, עם כמה מילים על מה להזכיר.");
+  if (!items.length) return { status: 200, text: "לא מצאתי מה לשמור. אפשר לנסות שוב, עם כמה מילים על מה להזכיר." };
   const rawText = share.image ? ["[צילום מסך]", text].filter(Boolean).join("\n") : text;
   await insertReminders(sql, user, items.map((it) => ({ ...it, source: "share", raw_text: rawText })));
-  if (raw) return plain(200, `✓ נשמר בנודניק כמו שהוא: ${items[0].title}\nClaude לא היה זמין, אז אין שעה. אפשר לקבוע אותה באפליקציה.`);
-  return plain(200, shareReply(items as { title: string; due_local: string | null }[], now));
+  if (raw) {
+    return {
+      status: 200,
+      text: `✓ נשמר בנודניק כמו שהוא: ${items[0].title}\nClaude לא היה זמין, אז אין שעה. אפשר לקבוע אותה באפליקציה.`,
+    };
+  }
+  return { status: 200, text: shareReply(items as { title: string; due_local: string | null }[], now, note) };
 }
 
 async function shareInfo(sql: Sql, userId: string) {
@@ -1058,7 +1192,7 @@ async function routeAiCheck(sql: Sql, req: Request) {
     emoji: str(c?.emoji, 16),
   }));
   const started = Date.now();
-  const meta = { model: MODEL, defaults: { parse: PARSE_EFFORT, organize: ORGANIZE_EFFORT } };
+  const meta = { model: MODEL, defaults: { parse: PARSE_EFFORT, chat: CHAT_EFFORT, chat_thinking: CHAT_THINKING, organize: ORGANIZE_EFFORT } };
   if (b.mode === "organize") {
     const reminders = (Array.isArray(b.reminders) ? b.reminders : []).slice(0, 150).map((r: any, i: number) => ({
       id: str(r?.id, 64) ?? `rem-${i + 1}`,
@@ -1069,14 +1203,29 @@ async function routeAiCheck(sql: Sql, req: Request) {
     const out = await organize(reminders, categories, { effort, system });
     return json({ ...meta, ms: Date.now() - started, ...out });
   }
-  const text = str(b.text, 4000) ?? "";
+  const note = noteForModel(str(b.text, MAX_INPUT) ?? "");
+  const chat = typeof b.chat === "boolean" ? b.chat : note.chat;
+  const text = note.text;
   const image = b.image && SHARE_IMAGE_TYPES.includes(b.image.media_type) && typeof b.image.data === "string"
     ? { media_type: b.image.media_type as ImageType, data: b.image.data }
     : undefined;
   if (!text && !image) throw new HttpError(400, "bad_request", "text is required");
   const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
-  const out = await parseNote(text, now, categories, { effort, system, shared: b.shared === true, image });
-  return json({ ...meta, now: now.local, ms: Date.now() - started, ...out });
+  const chatSystem = str(b.chat_system, 40000) ?? undefined;
+  const thinking = typeof b.thinking === "boolean" ? b.thinking : undefined;
+  const run = async () => {
+    const out = await parseNote(text, now, categories, { effort, system, shared: b.shared === true, image, chat, chatSystem, thinking });
+    return { ...meta, now: now.local, chat, cut: note.cut, ms: Date.now() - started, ...out };
+  };
+  if (!chat) return json(await run());
+  // The same slow answer the app gets for a chat, so a check also shows that it streams.
+  return slowResponse("json", async () => {
+    try {
+      return JSON.stringify(await run());
+    } catch (e) {
+      return JSON.stringify(errorInfo(e).body);
+    }
+  });
 }
 
 // ---------------------------------------------------------------- router
@@ -1131,13 +1280,7 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/transcribe" && m === "POST") return await routeTranscribe(req);
     throw new HttpError(404, "not_found");
   } catch (e) {
-    if (e instanceof HttpError) return json({ error: e.code, message: e.message }, e.status);
-    if (e instanceof AiError) {
-      const status = e.code === "ai_unavailable" ? 503 : e.code === "ai_rate_limited" ? 429 : 502;
-      console.error("ai error", e.code, e.message);
-      return json({ error: e.code, message: e.message }, status);
-    }
-    console.error("unhandled", e);
-    return json({ error: "server_error", message: String(e).slice(0, 300) }, 500);
+    const { status, body } = errorInfo(e);
+    return json(body, status);
   }
 }

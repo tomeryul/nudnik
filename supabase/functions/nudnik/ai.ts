@@ -18,6 +18,12 @@ const effortFromEnv = (name: string, fallback: Effort): Effort => {
 };
 export const PARSE_EFFORT = effortFromEnv("CLAUDE_PARSE_EFFORT", "medium");
 export const ORGANIZE_EFFORT = effortFromEnv("CLAUDE_ORGANIZE_EFFORT", "medium");
+// A whole pasted conversation. Tried on real chats: "low" finds the same tasks as
+// "medium", with less noise, in about half the time (20-40 s instead of a minute).
+export const CHAT_EFFORT = effortFromEnv("CLAUDE_CHAT_EFFORT", "low");
+// Thinking stays on for chats: without it the model is 3x faster but erratic (3
+// tasks in one run, 23 noisy ones in the next). CLAUDE_CHAT_THINKING=off switches it off.
+export const CHAT_THINKING = Deno.env.get("CLAUDE_CHAT_THINKING") !== "off";
 
 export const COLORS = [
   "red", "orange", "yellow", "green", "mint", "teal", "cyan",
@@ -88,6 +94,32 @@ const PARSE_SCHEMA = {
         },
       },
     },
+  },
+};
+
+// A whole conversation: the model first lists every message that may hold a task,
+// in its visible answer, then writes the reminders. A small model misses far fewer
+// tasks this way than when it reads a long chat and answers at once.
+const CHAT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["candidates", "reminders"],
+  properties: {
+    candidates: {
+      type: "array",
+      description: "Every message that may hold a task, in chat order, before leaving anything out",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["quote", "task", "keep"],
+        properties: {
+          quote: { type: "string", description: "A few words of the message, as written" },
+          task: { type: "string", description: "What needs doing, from the user's side" },
+          keep: { type: "boolean", description: "false only when the rules leave it out" },
+        },
+      },
+    },
+    reminders: PARSE_SCHEMA.properties.reminders,
   },
 };
 
@@ -198,6 +230,90 @@ This note did not come from the app's compose box but from an iPhone Shortcut. E
 - Ignore what is not for the user to do: ads, signatures, greetings, small talk, and a screenshot's status bar, clock and app buttons.
 - When nothing in it is a clear task, still make one reminder to deal with it, with a short title that says what it is about ("לחזור להודעה של דני", "לקרוא את הכתבה על חיסכון לפנסיה") and due_local null.`;
 
+// Added to the parse instructions when the text is a whole conversation.
+export const CHAT_SYSTEM = `
+
+# A whole conversation
+This time the text is not a note but a chat conversation the user copied or shared: messages between the user and someone else (a partner, family, friends, a work group), sometimes with a name and a date on every line, often without. The user wants every open task in it as a reminder, so nothing that was asked or agreed in the chat gets forgotten. Your reminders replace reading the chat again, so missing a task is the worst mistake.
+
+## How to work
+Your answer has two lists, filled in this order.
+1. "candidates": go through the chat from top to bottom, message by message, and add every message that may hold a task: a request, an offer, a plan, a chore, a payment, a purchase, a question that waits for an answer or a decision, a follow-up ("מה עם…?"), and anything that "צריך" to happen. For each one: quote a few words of the message as written, say the task from the user's side together with any time it has (worked out to a date when the line carries one), and set keep to false only when the rules below leave it out. When in doubt, keep it.
+2. "reminders": one reminder per kept task, merging candidates about the same thing. Every kept candidate must end up in a reminder.
+
+## Who is who
+- The user is one of the people in the chat. A header like "הודעות מנועה" or a name at the top is the other person. When lines carry no names, read them as a back-and-forth; you don't need to know who wrote each line. In a group chat with names, the user is usually the one the others ask by name ("יואב, אתה יכול…?").
+- Make a reminder for each thing the user was asked to do, said they would do, or that the user and the other person need to do or settle together: buy, order, pay, transfer, call, check, fix, book, prepare, bring, follow up, answer, decide.
+- When someone asks the user to remind them of something, the task is to remind them: "תזכיר לי לחתום על הטופס" from דני → "להזכיר לדני לחתום על הטופס".
+- When the other person will do something themselves but waits for an answer from the user first (when, how much, which number), the user's task is to give that answer: "מתי צריך להעביר לצלם? אני אעביר מהחשבון שלי" → "להגיד לנועה מתי להעביר את התשלום לצלם".
+- A question that waits for the user's answer or decision is a task: "איזה צבע אתה רוצה לווילונות?" → "להחליט עם נועה על צבע הווילונות". So is a follow-up question: "מה עם הזיכוי מהחנות?" → "לבדוק מה עם הזיכוי מהחנות".
+- A task the other person will clearly do alone is not the user's ("אני אסדר את התמונות באלבום"), but the user's part in it is ("…ואתה תשלח לי את הקבצים?" → "לשלוח לנועה את הקבצים לאלבום"). When it isn't clear who will do it ("צריך להחליף נורה במרפסת, אני אעשה את זה אחר כך"), include it: an extra reminder is deleted in a second, a missed one is lost.
+- Write everything from the user's side, in titles and in notes. In the other person's messages "אני", "שלי" and "אצלי" are them: "אמא שלי תבוא" from נועה is "אמא של נועה תבוא", "מהחשבון שלי" is "מהחשבון של נועה". "אתה", "שלך" and "אצלך" in their messages are the user. Titles and notes are the user's own notes to self, so they never say "שלי", "שלך", "אתה" or "לך": name the person ("של נועה") or leave the possessive out ("החברים שלך שלא אישרו" → "לברר מי מהחברים לא אישר הגעה").
+
+## What to leave out
+- Small talk, feelings, jokes, compliments, greetings, emojis, photos, stickers, videos, voice messages, locations, reactions and app invitations.
+- Questions about that very moment ("מה אתה עושה?", "מתי אתה חוזר?", "סגרת את החלון?"), requests for right then ("יכול לפתוח לי את הדלת?") and the other person's doubts about that day ("אני מתלבטת אם לקחת מעיל"): they were handled in the chat itself.
+- Pleas to answer ("תענה לי", "לא ענית לי"): not a task of their own, they make the request they refer to "high".
+- Information with nothing to do ("השארתי לך אוכל במקרר"), and anything the chat shows was already done, answered or cancelled.
+- Tasks nobody asked for or offered: don't invent follow-ups (driving someone to an appointment another person already booked).
+
+## How to write them
+- One reminder per task. When the same task comes up several times, one reminder collects all its details.
+- Things to buy: whenever anyone in the chat asks to buy something or add it to the shopping list, there is one shopping reminder ("קניות לבית") and its notes list every item asked for anywhere in the chat: when one message asks for milk and a later one for bread and basil, the notes are "חלב, לחם, בזיליקום". Checking a past purchase (a refund, a receipt against the bill) is a separate task, not part of the shopping list.
+- The title must make sense on its own a week later: the action and its object, with the context from the chat ("לשלם לצלם באשראי של נועה", "להעביר לאחי 300 ₪ על המתנה לאבא"), never a vague "לענות לנועה", "לענות על ההודעות" or "לבדוק את זה". When someone asks for answers, the reminder is the specific question they asked.
+- A place mentioned in the chat is usually where a task happens, not a task of its own: "נלך אחר כך לסניף ברמת אביב" goes in the notes of the bank errand it belongs to.
+- notes: the details needed to do it, in a few words: amounts, which account or card, who to call, places, dates, and "מהשיחה עם <name>" when the name is known. Never copy whole messages.
+- Tasks that belong to one project or event (a wedding, a move, a renovation, a trip) all share one category named after it: its payments and vendors, its bank errands, its documents, its guests and RSVPs.
+- priority "high" when the chat presses: "היום!!", "חייב", "דחוף", "לא ענית לי", or the same request repeated.
+
+## Times in a chat
+Work out each task's time from the message it came from.
+- Lines that carry their own date (exports like "[1.12.2026, 09:03] נועה: …") make every day word in them exact: count from that line's date, not from NOW. "עד יום ראשון" in a line from Tuesday 1.12 is Sunday 6.12, "ביום שלישי ב-10:00" is Tuesday 8.12 at 10:00, "מחר בבוקר" in a line from 3.12 is 4.12 at 09:00. A full date in a message ("לפני ה-15.12") is exact too. Set due_local for every such time that is still ahead of NOW: a deadline ("עד…", "לפני…") at 09:00 on the last day to do it, an appointment a little before it starts.
+- Lines without dates: "היום", "מחר", "בחמישי" or "הערב" mean that day of the chat, which may already be over. Count them from NOW only in the last few messages of the chat ("היום" with no hour: one hour from NOW, or 09:00 if that is later). Otherwise due_local is null, and the time words go in the notes of the task they belong to ("בשישי הבא", "עד יוני"), even when they came in a nearby message.
+
+If the text turns out to be one person's own note or list and not a conversation, handle it like any other note. If the chat has no task at all, return one reminder to go over it ("לעבור על השיחה עם נועה") with due_local null.`;
+
+const CHAT_MARKERS =
+  /(?:^|\n)\s*(?:\[?\d{1,2}[./]\d{1,2}[./]\d{2,4},? \d{1,2}:\d{2}|[📷🎤📹📍💟]|Sent an? (?:photo|sticker|video)|Reacted |Voice message|<Media omitted>|(?:image|sticker|video|audio|GIF) omitted|המדיה לא נכללה|הודעה זו נמחקה)/gu;
+
+// "אמא: מי מביא את הכיסאות?" — a line that starts with who wrote it.
+const SPEAKER = /^\s*([^\s:\d][^:\n]{0,24}):\s+\S/;
+
+/** A pasted or shared conversation, as opposed to a note the user wrote. */
+export function looksLikeChat(text: string): boolean {
+  const lines = text.split("\n").filter((l) => l.trim());
+  if (lines.length < 6) return false;
+  if ((text.match(CHAT_MARKERS) ?? []).length >= 3) return true;
+  // Half the lines or more start with a name, and at least two people talk. A note
+  // with a label on each line ("קניות: חלב") passes too; the chat instructions then
+  // read it as a note.
+  const names = lines.map((l) => SPEAKER.exec(l)?.[1].trim()).filter(Boolean);
+  if (names.length * 2 >= lines.length && new Set(names).size >= 2) return true;
+  return lines.length >= 15 && text.length >= 500;
+}
+
+// Lines that say only "a photo was here" (with or without an export's date and name): nothing to read.
+const MEDIA_LINE = new RegExp(
+  String.raw`^\s*(?:(?:\[[^\]]{6,30}\]|\d{1,2}[./]\d{1,2}[./]\d{2,4},? \d{1,2}:\d{2}(?::\d{2})?(?: ?[AP]M)? -)\s*[^:\n]{1,40}:\s*)?` +
+    String.raw`[\u200e\u200f]?(?:[📷🎤📹💟📍]\s*)?` +
+    String.raw`(?:Sent an? (?:photo|sticker|video|GIF|attachment)|Voice message(?: \(\d+:\d+\))?|Reacted .{1,8} to .{1,40}|Sharing live location|` +
+    String.raw`<Media omitted>|(?:image|sticker|video|audio|GIF|document) omitted|<attached: [^>]+>|<המדיה לא נכללה>|הודעה זו נמחקה|This message was deleted)\s*$`,
+  "iu",
+);
+
+export const MAX_NOTE = 4000;
+export const MAX_CHAT = 30000;
+
+/** What the model reads: a note from its start, a conversation from its latest part. */
+export function noteForModel(input: string): { text: string; chat: boolean; cut: boolean } {
+  const text = input.replace(/\r\n?/g, "\n").trim();
+  if (!looksLikeChat(text)) return { text: text.slice(0, MAX_NOTE), chat: false, cut: text.length > MAX_NOTE };
+  const kept = text.split("\n").filter((l) => !MEDIA_LINE.test(l)).join("\n").replace(/\n{3,}/g, "\n\n");
+  if (kept.length <= MAX_CHAT) return { text: kept, chat: true, cut: false };
+  const tail = kept.slice(-MAX_CHAT);
+  return { text: tail.slice(tail.indexOf("\n") + 1), chat: true, cut: true };
+}
+
 export interface ExistingCategory {
   id: string;
   name: string;
@@ -216,6 +332,11 @@ export interface ParsedReminder {
 }
 
 type RawReminder = Omit<ParsedReminder, "category_id"> & { category: string | null };
+export interface ChatCandidate {
+  quote: string;
+  task: string;
+  keep: boolean;
+}
 
 const HE_WEEKDAYS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
 const EN_WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -272,6 +393,7 @@ async function callJson<T>(opts: {
   schema: Record<string, unknown>;
   effort: Effort;
   maxTokens: number;
+  thinking?: boolean; // false: no hidden thinking (default: the model's own adaptive thinking)
 }): Promise<{ data: T; usage: AiUsage }> {
   let res;
   try {
@@ -281,6 +403,7 @@ async function callJson<T>(opts: {
       max_tokens: opts.maxTokens,
       system: opts.system,
       messages: [{ role: "user", content: opts.user }],
+      ...(opts.thinking === false ? { thinking: { type: "disabled" as const } } : {}),
       output_config: {
         effort: opts.effort,
         format: { type: "json_schema", schema: opts.schema },
@@ -330,8 +453,16 @@ export async function parseNote(
   text: string,
   now: NowInfo,
   categories: ExistingCategory[],
-  opts: { effort?: Effort; system?: string; shared?: boolean; image?: SharedImage } = {},
-): Promise<{ reminders: ParsedReminder[]; usage: AiUsage | null }> {
+  opts: {
+    effort?: Effort;
+    system?: string;
+    shared?: boolean;
+    image?: SharedImage;
+    chat?: boolean; // a whole conversation (see noteForModel): find every task in it
+    chatSystem?: string; // try a change to the conversation instructions before deploying it
+    thinking?: boolean; // chats only: override CLAUDE_CHAT_THINKING
+  } = {},
+): Promise<{ reminders: ParsedReminder[]; usage: AiUsage | null; candidates?: ChatCandidate[] }> {
   if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
     const m = await fakeModule();
     return { reminders: await m.heuristicParse(text, now.local, categories), usage: null };
@@ -339,28 +470,33 @@ export async function parseNote(
   const cats = categoryHandles(categories);
   const head = `${describeNow(now)}\n\nThe user's existing categories:\n${cats.text}\n\n`;
   const shared = opts.shared || Boolean(opts.image);
-  const note = shared
-    ? `Shared through the iPhone Shortcut${opts.image ? " (the picture is attached above)" : ""}:\n"""\n${text || "(no text, only the picture)"}\n"""`
-    : `Note:\n"""\n${text}\n"""`;
+  const label = opts.chat
+    ? `A conversation ${shared ? "shared through the iPhone Shortcut" : "pasted into the app"}`
+    : shared
+    ? `Shared through the iPhone Shortcut${opts.image ? " (the picture is attached above)" : ""}`
+    : "Note";
+  const note = `${label}:\n"""\n${text || "(no text, only the picture)"}\n"""`;
   const user: string | Anthropic.Beta.BetaContentBlockParam[] = opts.image
     ? [
       { type: "image", source: { type: "base64", media_type: opts.image.media_type, data: opts.image.data } },
       { type: "text", text: head + note },
     ]
     : head + note;
-  const { data, usage } = await callJson<{ reminders: RawReminder[] }>({
-    system: (opts.system ?? PARSE_SYSTEM) + (shared ? SHARED_SYSTEM : ""),
+  const { data, usage } = await callJson<{ reminders: RawReminder[]; candidates?: ChatCandidate[] }>({
+    system: (opts.system ?? PARSE_SYSTEM) + (shared ? SHARED_SYSTEM : "") +
+      (opts.chat ? opts.chatSystem ?? CHAT_SYSTEM : ""),
     user,
-    schema: PARSE_SCHEMA,
-    effort: opts.effort ?? PARSE_EFFORT,
-    maxTokens: 12000,
+    schema: opts.chat ? CHAT_SCHEMA : PARSE_SCHEMA,
+    effort: opts.effort ?? (opts.chat ? CHAT_EFFORT : PARSE_EFFORT),
+    maxTokens: opts.chat ? 32000 : 12000,
+    thinking: opts.chat ? opts.thinking ?? CHAT_THINKING : undefined,
   });
   const reminders = (data.reminders ?? []).map(({ category, ...r }) => ({
     ...r,
     category_id: category ? cats.toId.get(category.trim()) ?? null : null,
     due_local: rollPastToday(r.due_local, now),
   }));
-  return { reminders, usage };
+  return { reminders, usage, candidates: data.candidates };
 }
 
 const ORGANIZE_SCHEMA = {

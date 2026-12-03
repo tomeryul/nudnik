@@ -16,6 +16,8 @@ export function h(tag, props = {}, ...children) {
     else if (k === "dataset") Object.assign(el.dataset, v);
     else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v);
     else if (k === "html") el.innerHTML = v;
+    // A textarea ignores a value attribute: its text is set through the property.
+    else if (k === "value" && el instanceof HTMLTextAreaElement) el.value = v;
     else if (k in el && typeof v !== "string") el[k] = v;
     else el.setAttribute(k, v === true ? "" : v);
   }

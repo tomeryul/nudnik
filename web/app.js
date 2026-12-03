@@ -723,7 +723,20 @@ async function onTestPush() {
 // ============================================================ compose sheet
 let C = null;
 function freshCompose() {
-  return { phase: "input", text: "", items: [], source: "text", aiNote: null, voice: null, base: "" };
+  return { phase: "input", text: "", items: [], source: "text", aiNote: null, voice: null, base: "", chat: false, fallback: false };
+}
+
+// A pasted conversation (WhatsApp and the like) rather than a note. The server
+// decides for real (looksLikeChat in ai.ts); this only picks the waiting text.
+const CHAT_MARK = /(?:^|\n)\s*(?:\[?\d{1,2}[./]\d{1,2}[./]\d{2,4},? \d{1,2}:\d{2}|[📷🎤📹📍💟]|Sent an? (?:photo|sticker|video)|Reacted |Voice message|<Media omitted>|(?:image|sticker|video|audio|GIF) omitted|המדיה לא נכללה|הודעה זו נמחקה)/gu;
+const SPEAKER = /^\s*([^\s:\d][^:\n]{0,24}):\s+\S/;
+function looksLikeChat(text) {
+  const lines = text.split("\n").filter((l) => l.trim());
+  if (lines.length < 6) return false;
+  if ((text.match(CHAT_MARK) || []).length >= 3) return true;
+  const names = lines.map((l) => SPEAKER.exec(l)?.[1].trim()).filter(Boolean);
+  if (names.length * 2 >= lines.length && new Set(names).size >= 2) return true;
+  return lines.length >= 15 && text.length >= 500;
 }
 function openCompose({ focus = false } = {}) {
   if (!C || C.phase === "saving") C = freshCompose();
@@ -786,7 +799,9 @@ function renderCompose() {
       input: ["להקליט", canVoice ? "הקשה אחת כדי לדבר, עוד אחת לסיום" : "אפשר גם להכתיב עם המיקרופון שבמקלדת"],
       listening: ["מקשיב…", "הקשה על הריבוע לסיום"],
       transcribing: ["מתמלל…", "רגע אחד"],
-      thinking: ["Claude קורא…", "מפצל לפתקים, מבין מתי ובוחר מגירה"],
+      thinking: C.chat
+        ? ["Claude קורא את השיחה…", "מוציא ממנה את כל המשימות. בשיחה ארוכה זה לוקח עד דקה"]
+        : ["Claude קורא…", "מפצל לפתקים, מבין מתי ובוחר מגירה"],
     }[C.phase];
     body.append(
       h("div", { class: "pad" }, h("div", { class: "pad-bind", "aria-hidden": "true" }), ta),
@@ -794,16 +809,18 @@ function renderCompose() {
         h("div", { class: "mic-status", id: "mic-status" }, h("strong", { class: "hand" }, status[0]), h("span", {}, status[1]))));
     if (C.phase === "input" && !C.text.trim()) {
       body.append(
-        h("p", { class: "hint" }, "אפשר כמה דברים ביחד, עם זמן או בלי. Claude יפצל לפתקים, יבין מתי וימיין למגירות."),
+        h("p", { class: "hint" }, "אפשר כמה דברים ביחד, עם זמן או בלי, וגם להדביק שיחה שלמה מוואטסאפ. Claude יפצל לפתקים, יבין מתי וימיין למגירות."),
         h("div", { class: "examples" }, EXAMPLES.map((ex) =>
           h("button", { class: "chip", onclick: () => { C.text = ex; renderCompose(); $("#compose-text")?.focus(); } }, ex))));
     }
   } else {
     body.append(
       h("div", { class: "scrap" },
-        h("p", { class: "hand" }, C.text.trim()),
+        h("p", { class: `hand ${C.chat ? "clamp" : ""}` }, C.text.trim()),
         h("button", { class: "btn btn-plain btn-small", onclick: () => { C.phase = "input"; C.items = []; renderCompose(); } }, "עריכה")),
-      h("p", { class: "label" }, icon("sparkles"), n > 1 ? `Claude פיצל ל־${n} פתקים` : "Claude סידר את הפתק"),
+      h("p", { class: "label" }, icon("sparkles"), C.fallback ? "בלי Claude הפעם" : C.chat
+        ? (n === 1 ? "Claude מצא בשיחה משימה אחת" : `Claude מצא בשיחה ${n} משימות`)
+        : (n > 1 ? `Claude פיצל ל־${n} פתקים` : "Claude סידר את הפתק")),
       h("div", { class: "proposals" }, C.items.map((it, i) => proposalRow(it, i))),
       h("p", { class: "ai-note" }, C.aiNote || "אפשר לשנות הכל לפני השמירה"));
   }
@@ -862,8 +879,11 @@ function proposalRow(it, i) {
 }
 
 function fallbackItems(text) {
+  // A whole chat makes a poor title: keep it in the notes of one "go over it" reminder.
+  const chat = C?.chat;
   return [{
-    title: text.trim().slice(0, 300), notes: null, due_at: null, category_id: null, new_category: null,
+    title: chat ? "לעבור על השיחה שהודבקה" : text.trim().slice(0, 300), notes: chat ? text.trim().slice(0, 2000) : null,
+    due_at: null, category_id: null, new_category: null,
     catChoice: "", priority: "normal", nag_every_min: null, nag_lines: [],
   }];
 }
@@ -875,22 +895,29 @@ async function submitCompose() {
     if (!text) return;
     if (S.config && S.config.ai === false) {
       C.items = fallbackItems(text);
+      C.fallback = true;
       C.aiNote = "Claude לא מחובר, אז נשמר כמו שכתבת. אפשר להוסיף זמן וקטגוריה.";
       C.phase = "review";
       renderCompose();
       return;
     }
+    C.chat = looksLikeChat(text);
     C.phase = "thinking";
     renderCompose();
     try {
       const res = await api.parse(text, S.tz);
+      C.chat = res.chat ?? C.chat;
       C.items = (res.items || []).map((it) => ({
         ...it, catChoice: it.category_id || (it.new_category ? "new" : ""),
       }));
+      C.fallback = !C.items.length;
       if (!C.items.length) C.items = fallbackItems(text);
-      C.aiNote = null;
+      C.aiNote = !res.cut ? null : C.chat
+        ? "השיחה ארוכה, אז נקרא רק החלק האחרון שלה. אפשר לשנות הכל לפני השמירה"
+        : "הטקסט ארוך, אז נקרא רק החלק הראשון שלו. אפשר לשנות הכל לפני השמירה";
     } catch (e) {
       C.items = fallbackItems(text);
+      C.fallback = true;
       C.aiNote = `${errorText(e)}. נשמר כמו שכתבת.`;
     }
     if (C.phase === "thinking") { C.phase = "review"; renderCompose(); }
@@ -1396,7 +1423,7 @@ function renderShareSheet() {
     h("h3", { class: "list-header" }, "בתפריט ״שתף״"),
     h("ol", { class: "install-steps" },
       step(1, "פותחים את האפליקציה ", b("קיצורים"), " ", en("Shortcuts"), ", מקישים ", b("+"), " וקוראים לקיצור ", b("שמירה בנודניק"), "."),
-      step(2, "מקישים על ⓘ, מפעילים ", b("הצגה בגיליון השיתוף"), ", ובשורה ״מקבל״ משאירים רק ", b("תמונות"), " ו", b("טקסט"), "."),
+      step(2, "מקישים על ⓘ, מפעילים ", b("הצגה בגיליון השיתוף"), ", ובשורה ״מקבל״ משאירים רק ", b("תמונות"), ", ", b("טקסט"), " ו", b("קבצים"), "."),
       step(3, "מוסיפים פעולה ", b("קבלת תוכן של כתובת URL"), " ", en("Get Contents of URL"), " ומדביקים בה את הכתובת:",
         h("div", { class: "share-copy" }, h("span", { class: "mono", dir: "ltr" }, url), copyBtn(url, "הכתובת הועתקה"))),
       step(4, "בפעולה מקישים ", b("הצג עוד"), ": שיטה ", b("POST"), ", גוף הבקשה ", b("טופס"), " ", en("Form"), ", ושני שדות:",
@@ -1404,7 +1431,8 @@ function renderShareSheet() {
           h("li", {}, "שדה ", b("קובץ"), " בשם ", mono("file"), ", ובערך בוחרים ", b("קלט קיצור דרך"), " ", en("Shortcut Input"), ""))),
       step(5, "מוסיפים פעולה ", b("הצג התראה"), " ", en("Show Notification"), " עם ", b("תוכן של כתובת URL"), ". ככה רואים מה נשמר."),
       step(6, "זהו. בהודעה, במייל או בצילום מסך: ", b("שתף"), " ← ", b("שמירה בנודניק"), ".")),
-    h("p", { class: "list-footer" }, "אפשר לשתף טקסט וצילומי מסך. תמונה מהמצלמה (HEIC) עוד לא נתמכת."));
+    h("p", { class: "list-footer" }, "אפשר לשתף טקסט, צילומי מסך וגם שיחה שלמה מוואטסאפ: מסמנים הודעות ומשתפים, או בפרטי הצ׳אט ",
+      b("ייצוא צ׳אט"), " ← ", b("ללא מדיה"), ". Claude מוציא ממנה את כל המשימות. תמונה מהמצלמה (HEIC) עוד לא נתמכת."));
 
   const siriSteps = h("section", { class: "section" },
     h("h3", { class: "list-header" }, "עם סירי"),

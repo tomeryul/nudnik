@@ -48,7 +48,8 @@ class HttpApi {
     }
     let data = null;
     try { data = await res.json(); } catch { /* empty */ }
-    if (!res.ok) throw new ApiError(res.status, data?.error || "http_error", data?.message);
+    // A slow answer (a whole chat) always comes back 200 and tells a failure in its body.
+    if (!res.ok || data?.error) throw new ApiError(res.ok ? 502 : res.status, data?.error || "http_error", data?.message);
     return data;
   }
   config() { return this.req("/config", { key: null }); }
