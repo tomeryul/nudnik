@@ -812,3 +812,53 @@ a.row:active, button.row:active { background: var(--fill); }
 .share-inline-copy { display: inline-block; margin-inline-start: 8px; vertical-align: middle; }
 .row-chevron { display: grid; place-items: center; color: var(--ink-3); font-size: 15px; flex: none; }
 .en { white-space: nowrap; }
+
+/* ------------------------------------------------------------ נודניק לשניים */
+.who-tag { display: inline-flex; align-items: center; gap: 3px; color: var(--c-pink); font-weight: 700; white-space: nowrap; }
+.who-tag svg { font-size: 12px; }
+.meta.who-done { color: var(--c-green); font-weight: 700; }
+.rrow-swipe.trail.back { background: var(--c-indigo); color: #fff; }
+.chip.who-chip.on { color: var(--c-pink); border-color: currentColor; }
+.chip.who-chip svg { font-size: 14px; }
+
+/* Two little notes with the two names, a heart between them. */
+.pair-hero { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 6px 0 18px; }
+.pair-note {
+  min-inline-size: 92px; max-inline-size: 42%; padding: 16px 14px 14px; text-align: center;
+  font-size: 1.55rem; line-height: 1.05; color: var(--note-ink, #2B2620); background: var(--tone);
+  box-shadow: var(--note-shadow); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  filter: var(--paper-dim, none);
+}
+.pair-note:first-child { rotate: -4deg; }
+.pair-note:last-child { rotate: 3.5deg; }
+.pair-note.empty { color: rgba(43, 38, 32, .4); }
+.pair-heart { color: var(--c-pink); font-size: 26px; display: grid; place-items: center; z-index: 1; }
+.share-intro.center { text-align: center; }
+.pair-cta { margin-block-start: 14px; gap: 8px; }
+.pair-card .pair-glyph { color: var(--c-pink); }
+
+/* The invitation code: big, spaced, easy to read out loud or copy. */
+.invite-card {
+  display: grid; gap: 14px; padding: 20px 16px 16px; margin-block-end: 18px;
+  background: var(--paper); border-radius: 6px 6px 14px 14px; box-shadow: var(--card-shadow); text-align: center;
+}
+.invite-code {
+  font-size: 2.1rem; line-height: 1.1; font-weight: 700; letter-spacing: .12em; color: var(--ink);
+  user-select: all; -webkit-user-select: all;
+}
+.invite-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.invite-actions .btn { gap: 6px; }
+.row-input {
+  flex: 1; min-inline-size: 0; border: 0; background: transparent; color: var(--ink);
+  font-size: 16px; padding: 4px 0; text-align: end;
+}
+.row-input::placeholder { color: var(--ink-3); }
+.row-input:focus { outline: none; }
+.invite-input { text-align: center; letter-spacing: .12em; text-transform: uppercase; font-size: 1.1rem; }
+.row .invite-input { text-align: start; }
+.invite-field { position: relative; margin-block-end: 10px; }
+.invite-field .invite-paste { position: absolute; inset-block: 0; inset-inline-end: 6px; margin: auto 0; block-size: 34px; }
+#view-join .field + .btn, #view-join .field + .field { margin-block-start: 10px; }
+#view-join .field:not(.invite-input) { direction: rtl; }
+.or-line { display: flex; align-items: center; gap: 12px; margin: 26px 0 14px; color: var(--ink-3); font-size: .85rem; }
+.or-line::before, .or-line::after { content: ""; flex: 1; block-size: 1px; background: var(--rule); }
