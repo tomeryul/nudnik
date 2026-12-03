@@ -449,7 +449,7 @@ async function onButton(sql: Sql, bot: Bot, cq: any) {
   if (action.kind === "done") {
     await sql`
       update nudnik.reminders
-      set done_at = now(), next_nag_at = null, ignored_nags = 0, updated_at = now(),
+      set done_at = now(), next_nag_at = null, ignored_nags = 0, called_at = null, updated_at = now(),
           tg_chat_id = null, tg_message_id = null
       where id = ${row.id} and done_at is null`;
     await answer("✓ בוצע");
@@ -459,7 +459,7 @@ async function onButton(sql: Sql, bot: Bot, cq: any) {
   const until = action.min === "morning" ? tomorrowMorning(row.tz) : new Date(Date.now() + action.min * 60_000);
   await sql`
     update nudnik.reminders
-    set next_nag_at = ${until}, due_at = coalesce(due_at, ${until}), ignored_nags = 0, updated_at = now(),
+    set next_nag_at = ${until}, due_at = coalesce(due_at, ${until}), ignored_nags = 0, called_at = null, updated_at = now(),
         tg_chat_id = null, tg_message_id = null
     where id = ${row.id} and done_at is null`;
   await answer(`💤 ${snoozedLabel(until, row.tz)}`);

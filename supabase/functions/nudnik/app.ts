@@ -19,6 +19,8 @@
 //   GET  /telegram/status        bot and link state (the app polls it while linking)
 //   POST /telegram/test          a sample message with buttons
 //   POST /telegram/webhook       Telegram: button taps, /start <code>, notes sent to the bot
+//   POST /call/test              a test phone call to the number in settings (Twilio)
+//   POST /call/answer            Twilio: the key pressed during an escalation call
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, type Sql } from "./db.ts";
 import {
@@ -30,6 +32,7 @@ import {
   closeLive, escalate, type EscalationRow, handleWebhook, makeLinkCode, removeBot, sendTest, setupBot,
   type SetupProblem, telegramInfo, unlink,
 } from "./telegram.ts";
+import { answerTwiml, CallError, callSig, callTwiml, normalizePhone, placeCall, takeCallSlot, twilio } from "./call.ts";
 import {
   addDays, endOfLocalDay, hmToMinutes, isHm, isLocalDateTime, isValidTz, localDateStr,
   localDateTimeStr, localMinutes, partsInTz, quietWindowEnd, zonedToUtc,
@@ -112,17 +115,24 @@ interface Settings {
   quiet: { enabled: boolean; from: string; to: string };
   summary: { enabled: boolean; at: string };
   // Ignored reminders also go to Telegram: after `after` notifications without a tap,
-  // every further one (all reminders, or only the urgent ‼︎ ones).
-  escalate: { enabled: boolean; after: number; only_high: boolean };
+  // every further one (all reminders, or only the urgent ‼︎ ones). After `call.after`
+  // a phone call too, once per round of ignoring.
+  escalate: {
+    enabled: boolean;
+    after: number;
+    only_high: boolean;
+    call: { enabled: boolean; phone: string | null; after: number };
+  };
 }
 
 export const ESCALATE_AFTER = [0, 1, 2, 3, 5] as const;
+export const CALL_AFTER = [2, 3, 4, 6, 10] as const;
 
 const DEFAULT_SETTINGS: Settings = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
-  escalate: { enabled: true, after: 2, only_high: false },
+  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, phone: null, after: 4 } },
 };
 
 function mergeSettings(raw: unknown): Settings {
@@ -142,6 +152,11 @@ function mergeSettings(raw: unknown): Settings {
       enabled: typeof s.escalate?.enabled === "boolean" ? s.escalate.enabled : DEFAULT_SETTINGS.escalate.enabled,
       after: ESCALATE_AFTER.includes(s.escalate?.after) ? s.escalate.after : DEFAULT_SETTINGS.escalate.after,
       only_high: typeof s.escalate?.only_high === "boolean" ? s.escalate.only_high : DEFAULT_SETTINGS.escalate.only_high,
+      call: {
+        enabled: s.escalate?.call?.enabled === true,
+        phone: normalizePhone(s.escalate?.call?.phone),
+        after: CALL_AFTER.includes(s.escalate?.call?.after) ? s.escalate.call.after : DEFAULT_SETTINGS.escalate.call.after,
+      },
     },
   };
 }
@@ -314,6 +329,7 @@ async function routeState(sql: Sql, user: User) {
     tz: user.tz,
     share,
     telegram,
+    call: { available: Boolean(twilio()), from: twilio()?.from ?? null },
     server_time: new Date().toISOString(),
   });
 }
@@ -462,11 +478,13 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
     set.nag_count = 0;
     set.last_nagged_at = null;
     set.ignored_nags = 0;
+    set.called_at = null;
   }
   if (b.done === true && !cur.done_at) {
     set.done_at = now;
     set.next_nag_at = null;
     set.ignored_nags = 0;
+    set.called_at = null;
   } else if (b.done === false && cur.done_at) {
     set.done_at = null;
     const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
@@ -479,6 +497,7 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
     if (until) {
       set.next_nag_at = until;
       set.ignored_nags = 0; // a snooze is an answer: escalation counts again from zero
+      set.called_at = null;
       if (!cur.due_at && set.due_at === undefined) set.due_at = until;
     }
   }
@@ -674,7 +693,11 @@ async function routeSettings(sql: Sql, req: Request, user: User) {
     ...incoming,
     quiet: { ...user.settings.quiet, ...(incoming.quiet ?? {}) },
     summary: { ...user.settings.summary, ...(incoming.summary ?? {}) },
-    escalate: { ...user.settings.escalate, ...(incoming.escalate ?? {}) },
+    escalate: {
+      ...user.settings.escalate,
+      ...(incoming.escalate ?? {}),
+      call: { ...user.settings.escalate.call, ...(incoming.escalate?.call ?? {}) },
+    },
   });
   const tz = isValidTz(b.tz) ? b.tz : user.tz;
   await sql`
@@ -1160,6 +1183,59 @@ async function telegramNote(sql: Sql, userId: string, text: string, image: { med
   return (await readAndSave(sql, user, share, noteForModel(text), "telegram")).text;
 }
 
+// ---------------------------------------------------------------- phone call (Twilio)
+
+const twimlResponse = (text: string) =>
+  new Response(answerTwiml(text), { headers: { "content-type": "text/xml; charset=utf-8" } });
+
+/** Twilio posts the key pressed during an escalation call: 1 = done, 2 = an hour later. */
+async function routeCallAnswer(sql: Sql, req: Request) {
+  const url = new URL(req.url);
+  const id = url.searchParams.get("r");
+  const sig = url.searchParams.get("s") ?? "";
+  const [row] = await sql`select value from nudnik.config where key = 'cron_secret'`;
+  if (!isUuid(id) || !row || sig !== await callSig(row.value, id)) return new Response("forbidden", { status: 403 });
+  const form = await req.formData().catch(() => null);
+  const digit = String(form?.get("Digits") ?? "");
+  const [r] = await sql`
+    select r.id, r.title, r.done_at, r.tg_chat_id, r.tg_message_id, u.tz
+    from nudnik.reminders r join nudnik.users u on u.id = r.user_id where r.id = ${id}`;
+  if (!r) return twimlResponse("הפתק הזה כבר נמחק.");
+  if (r.done_at) return twimlResponse("זה כבר סומן בוצע. תודה!");
+  if (digit === "1") {
+    await sql`
+      update nudnik.reminders set done_at = now(), next_nag_at = null, ignored_nags = 0, called_at = null, updated_at = now()
+      where id = ${id} and done_at is null`;
+    await closeLive(sql, r, { done: true }).catch((e) => console.error("telegram close", e));
+    return twimlResponse("סומן בוצע. כל הכבוד!");
+  }
+  if (digit === "2") {
+    const until = new Date(Date.now() + 60 * 60_000);
+    await sql`
+      update nudnik.reminders
+      set next_nag_at = ${until}, due_at = coalesce(due_at, ${until}), ignored_nags = 0, called_at = null, updated_at = now()
+      where id = ${id} and done_at is null`;
+    await closeLive(sql, r, { until, tz: r.tz }).catch((e) => console.error("telegram close", e));
+    return twimlResponse("בסדר. אזכיר שוב בעוד שעה.");
+  }
+  return twimlResponse("לא הבנתי. אפשר לסמן באפליקציה.");
+}
+
+async function routeCallTest(sql: Sql, user: User) {
+  const t = twilio();
+  if (!t) throw new HttpError(503, "call_unavailable", "שיחות עוד לא מחוברות בשרת.");
+  const phone = user.settings.escalate.call.phone;
+  if (!phone) throw new HttpError(400, "call_no_phone", "קודם מוסיפים מספר טלפון.");
+  if (!(await takeCallSlot(sql, user.id))) throw new HttpError(429, "call_daily_limit", "הגעת למספר השיחות להיום.");
+  try {
+    await placeCall(t, phone, callTwiml("זו שיחת ניסיון. ככה תישמע תזכורת שמתעלמים ממנה", null));
+  } catch (e) {
+    console.error("call test", e);
+    throw new HttpError(502, "call_failed", e instanceof CallError ? `השיחה לא יצאה (Twilio: ${e.detail})` : "השיחה לא יצאה.");
+  }
+  return json({ ok: true });
+}
+
 // ---------------------------------------------------------------- tick
 
 const GENERIC_NAGS = [
@@ -1185,12 +1261,51 @@ export function shouldEscalate(r: { link_chat: unknown; priority: string; ignore
     r.ignored_nags >= s.escalate.after;
 }
 
+/** Whether this nag also rings the phone: still ignored after `call.after`, and not called yet this round. */
+export function shouldCall(r: { priority: string; ignored_nags: number; called_at: unknown }, s: Settings): boolean {
+  const c = s.escalate.call;
+  return c.enabled && Boolean(c.phone) && (!s.escalate.only_high || r.priority === "high") &&
+    r.ignored_nags >= c.after && !r.called_at;
+}
+
+/** The title as the phone reads it: no emoji, no symbols that TTS spells out. */
+export function spokenTitle(title: string): string {
+  return title.replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, "").replace(/[‼!]{2,}|[#*_~|<>]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+async function escalateByPhone(sql: Sql, rows: any[]): Promise<number> {
+  const t = twilio();
+  if (!t || !rows.length) return 0;
+  const base = await functionUrl(sql);
+  const [{ value: secret }] = await sql`select value from nudnik.config where key = 'cron_secret'`;
+  let placed = 0;
+  for (const r of rows) {
+    // Claim it first, so overlapping ticks can't call twice for the same round.
+    const [claimed] = await sql`
+      update nudnik.reminders set called_at = now() where id = ${r.id} and called_at is null returning id`;
+    if (!claimed) continue;
+    if (!(await takeCallSlot(sql, r.user_id))) {
+      console.log("call: daily cap reached");
+      continue;
+    }
+    const s = mergeSettings(r.settings);
+    const answer = `${base}/call/answer?r=${r.id}&s=${await callSig(secret, r.id)}`;
+    try {
+      await placeCall(t, s.escalate.call.phone!, callTwiml(spokenTitle(r.title), answer));
+      placed++;
+    } catch (e) {
+      console.error("call failed", e instanceof CallError ? `${e.status} ${e.detail}` : e);
+    }
+  }
+  return placed;
+}
+
 export async function runTick(sql: Sql) {
   const now = new Date();
   const due: any[] = await sql.begin(async (tx: any) => {
     const rows = await tx`
       select r.id, r.user_id, r.title, r.notes, r.nag_lines, r.nag_count, r.nag_every_min,
-             r.priority, r.due_at, r.ignored_nags, r.tg_chat_id, r.tg_message_id,
+             r.priority, r.due_at, r.ignored_nags, r.tg_chat_id, r.tg_message_id, r.called_at,
              c.emoji, u.tz, u.settings, t.chat_id as link_chat, t.app_url
       from nudnik.reminders r
       join nudnik.users u on u.id = r.user_id
@@ -1259,8 +1374,15 @@ export async function runTick(sql: Sql) {
       return { sent: 0, failed: toTelegram.length };
     });
 
+  // Still ignored after that: a phone call, once per round, within the daily cap.
+  const calls = await escalateByPhone(sql, due.filter((r) => shouldCall(r, mergeSettings(r.settings))))
+    .catch((e) => {
+      console.error("call escalate", e);
+      return 0;
+    });
+
   const summaries = await sendSummaries(sql, now);
-  return { nags: due.length, pushes: sent, telegram: telegram.sent, summaries };
+  return { nags: due.length, pushes: sent, telegram: telegram.sent, calls, summaries };
 }
 
 async function sendSummaries(sql: Sql, now: Date) {
@@ -1389,6 +1511,7 @@ export async function handle(req: Request): Promise<Response> {
     }
     if (path === "/ai-check" && m === "POST") return await routeAiCheck(sql, req);
     if (path === "/share" && m === "POST") return await routeShare(sql, req);
+    if (path === "/call/answer" && m === "POST") return await routeCallAnswer(sql, req);
     if (path === "/telegram/webhook" && m === "POST") {
       return await handleWebhook(sql, req, { saveNote: (userId, text, image) => telegramNote(sql, userId, text, image) });
     }
@@ -1416,6 +1539,7 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/settings" && m === "PUT") return await routeSettings(sql, req, user);
     if (path === "/share-code" && (m === "POST" || m === "DELETE")) return await routeShareCode(sql, req, user);
     if (parts[0] === "telegram" && parts.length === 2) return await routeTelegram(sql, req, user, parts[1]);
+    if (path === "/call/test" && m === "POST") return await routeCallTest(sql, user);
     if (path === "/transcribe" && m === "POST") return await routeTranscribe(req);
     throw new HttpError(404, "not_found");
   } catch (e) {

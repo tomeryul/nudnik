@@ -13,7 +13,7 @@
   כינויים קצרים (c1, r1) במקום מזהים ארוכים, ושעה שכבר עברה היום עוברת למחר.
 - **הנודניק**: `pg_cron` קורא ל-`/tick` כל דקה. כשמגיע הזמן נשלחת התראה, ואז שוב כל 10 דקות (ניתן לשינוי לכל תזכורת)
   עד שמסמנים בוצע. בשעות השקט (ברירת מחדל 22:30–07:30) ההצקות החוזרות מחכות לבוקר, ובבוקר מגיע סיכום יומי.
-- **הסלמה לטלגרם**: פתק שמתעלמים ממנו מגיע גם מבוט טלגרם, עם כפתורי ✓ בוצע ודחייה (פירוט למטה).
+- **הסלמה**: פתק שמתעלמים ממנו מגיע גם מבוט טלגרם, עם כפתורי ✓ בוצע ודחייה, ובסוף גם שיחת טלפון (פירוט למטה).
 
 ## מבנה
 
@@ -26,7 +26,7 @@ web/                      האפליקציה (HTML/CSS/JS בלי build)
   parse-heuristic.js      פענוח בסיסי בלי Claude (למצב הדגמה ולפיתוח)
 supabase/
   migrations/             0001 סכימה, 0002 cron, 0003 קיצור דרך, 0006 הסלמה לטלגרם
-  functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), telegram.ts, push.ts, time.ts, db.ts
+  functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), telegram.ts, call.ts, push.ts, time.ts, db.ts
 dev/                      שרת פיתוח מקומי (Deno + Postgres)
 tests/                    בדיקות זמן ובדיקת Web Push מקצה לקצה
 tools/make-icons.mjs      יצירת האייקונים
@@ -73,6 +73,21 @@ tools/make-icons.mjs      יצירת האייקונים
   `/list` מראה מה באיחור או להיום, כל פתק עם הכפתורים שלו.
 - משתמש שחסם את הבוט מנותק אוטומטית. בבדיקות, `NUDNIK_TELEGRAM_API` מפנה לשרת טלגרם מזויף (`tests/telegram_test.ts`),
   ו-`NUDNIK_PUBLIC_URL` קובע את כתובת ה-webhook (ברירת מחדל: `SUPABASE_URL` + `/functions/v1/nudnik`).
+
+### שיחת טלפון (Twilio)
+
+השלב האחרון: אם גם אחרי `settings.escalate.call.after` התראות (ברירת מחדל 4) לא הגיבו, Twilio מתקשר למספר שבהגדרות
+ומקריא את הפתק. 1 = בוצע, 2 = עוד שעה (`POST /call/answer`, חתום ב-HMAC של ה-`cron_secret`). שיחה אחת לכל סבב של התעלמות
+(`reminders.called_at`, מתאפס כשמסמנים, דוחים או משנים זמן), ועד `NUDNIK_CALLS_PER_DAY` שיחות ביום (ברירת מחדל 6).
+באייפון, שומרים את המספר של Twilio באנשי הקשר עם "עקיפת חירום" ברינגטון, וכך השיחה מצלצלת גם במצב שקט.
+האזור בהגדרות מופיע רק כשהסודות האלה מוגדרים בשרת:
+
+| משתנה | מה |
+|---|---|
+| `NUDNIK_TWILIO_SID` / `NUDNIK_TWILIO_TOKEN` | ה-Account SID וה-Auth Token מ-Twilio |
+| `NUDNIK_TWILIO_FROM` | מספר Twilio שממנו מתקשרים (`+1…`) |
+| `NUDNIK_CALL_VOICE` | לא חובה. הקול, ברירת מחדל `Google.he-IL-Standard-A` |
+| `NUDNIK_CALLS_PER_DAY` | לא חובה. תקרת שיחות ביום, ברירת מחדל 6 |
 
 ## חשבון ומכשירים
 

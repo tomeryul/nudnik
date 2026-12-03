@@ -818,3 +818,8 @@ a.btn { text-decoration: none; }
 .tg-token { display: grid; gap: 12px; }
 .tg-token .list-footer { margin-block-start: -4px; }
 .tg-ready { margin-inline: 6px; }
+.row-input {
+  flex: 0 1 55%; min-inline-size: 0; border: 0; background: transparent; color: var(--ink-2);
+  font: inherit; font-size: 16px; text-align: left; direction: ltr; padding: 0; outline: none;
+}
+.row-input::placeholder { color: var(--ink-3); }

@@ -1,5 +1,6 @@
 -- Escalation: a reminder that keeps being ignored also goes to Telegram, where
--- the message has "✓ בוצע" and snooze buttons (web push on iPhone shows none).
+-- the message has "✓ בוצע" and snooze buttons (web push on iPhone shows none),
+-- and at last a phone call (Twilio) that can ring through Silent and Focus.
 -- The bot is the owner's own (made with @BotFather); its token and the webhook
 -- secret live in nudnik.config, like the VAPID keys.
 
@@ -7,7 +8,13 @@ alter table nudnik.reminders
   add column if not exists ignored_nags int not null default 0, -- notifications since the last tap (done, snooze, new time)
   add column if not exists escalated_at timestamptz,             -- first time it went to Telegram
   add column if not exists tg_chat_id bigint,                    -- its live Telegram message, to replace or close
-  add column if not exists tg_message_id bigint;
+  add column if not exists tg_message_id bigint,
+  add column if not exists called_at timestamptz;               -- the phone call for this round of ignoring
+
+-- A daily cap on phone calls (they cost money).
+alter table nudnik.users
+  add column if not exists call_day date,
+  add column if not exists call_count int not null default 0;
 
 -- The Telegram chat that gets a user's escalations (one per user, one user per chat).
 create table if not exists nudnik.telegram_links (

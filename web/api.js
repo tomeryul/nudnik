@@ -76,6 +76,7 @@ class HttpApi {
   telegramLink(appUrl) { return this.req("/telegram/link", { method: "POST", body: { app_url: appUrl } }); }
   telegramUnlink() { return this.req("/telegram/link", { method: "DELETE" }); }
   telegramTest() { return this.req("/telegram/test", { method: "POST", body: {} }); }
+  testCall() { return this.req("/call/test", { method: "POST", body: {} }); }
   transcribe(blob, lang = "he") {
     return this.req(`/transcribe?lang=${lang}`, { method: "POST", raw: blob, contentType: blob.type || "audio/mp4" });
   }
