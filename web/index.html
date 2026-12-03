@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>נודניק</title>
+  <meta name="description" content="תזכורות שמסתדרות לבד ומציקות עד שמסיימים">
+  <meta name="theme-color" content="#F2F2F7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="נודניק">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+  <script src="config.js"></script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div id="app">
+    <section class="view active" id="view-home" aria-labelledby="home-title"></section>
+    <section class="view" id="view-cats" aria-labelledby="cats-title"></section>
+    <section class="view" id="view-cat"></section>
+    <section class="view" id="view-settings" aria-labelledby="settings-title"></section>
+    <section class="view" id="view-join"></section>
+  </div>
+
+  <nav class="dock" id="dock" aria-label="ניווט">
+    <div class="tabbar glass" role="tablist">
+      <button class="tab" data-tab="home" aria-current="page"><span class="tab-icon" data-icon="list"></span><span>תזכורות</span></button>
+      <button class="tab" data-tab="cats"><span class="tab-icon" data-icon="grid"></span><span>קטגוריות</span></button>
+      <button class="tab" data-tab="settings"><span class="tab-icon" data-icon="gear"></span><span>הגדרות</span></button>
+    </div>
+    <button class="fab glass" id="add-btn" aria-label="תזכורת חדשה"><span data-icon="plus"></span></button>
+  </nav>
+
+  <dialog class="sheet" id="sheet-compose" aria-labelledby="compose-title"></dialog>
+  <dialog class="sheet" id="sheet-detail" aria-label="פרטי תזכורת"></dialog>
+  <dialog class="sheet" id="sheet-organize" aria-labelledby="organize-title"></dialog>
+  <dialog class="sheet" id="sheet-category" aria-labelledby="category-title"></dialog>
+  <dialog class="sheet" id="sheet-join" aria-labelledby="join-title"></dialog>
+  <div class="toast" id="toast" aria-live="polite"></div>
+</body>
+</html>

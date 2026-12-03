@@ -1,0 +1,76 @@
+// Talks to the נודניק edge function. With no apiBase configured, a local
+// demo backend (localStorage + offline heuristics) stands in.
+import { MockApi } from "./mock-api.js";
+
+const CFG = window.NUDNIK_CONFIG || {};
+const KEY_STORE = "nudnik.key";
+
+export class ApiError extends Error {
+  constructor(status, code, message) {
+    super(message || code);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function getKey() {
+  try { return localStorage.getItem(KEY_STORE); } catch { return null; }
+}
+export function setKey(k) {
+  try { localStorage.setItem(KEY_STORE, k); } catch { /* private mode */ }
+}
+export function newKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(30));
+  return "nd-" + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+export function deviceTz() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jerusalem"; } catch { return "Asia/Jerusalem"; }
+}
+
+class HttpApi {
+  constructor(base) {
+    this.base = base.replace(/\/+$/, "");
+  }
+  async req(path, { method = "GET", body, raw, contentType, key = getKey() } = {}) {
+    const headers = {};
+    if (key) headers["x-nudnik-key"] = key;
+    if (raw) headers["content-type"] = contentType || "application/octet-stream";
+    else if (body !== undefined) headers["content-type"] = "application/json";
+    let res;
+    try {
+      res = await fetch(this.base + path, {
+        method,
+        headers,
+        body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
+      });
+    } catch {
+      throw new ApiError(0, "offline", "אין חיבור לשרת");
+    }
+    let data = null;
+    try { data = await res.json(); } catch { /* empty */ }
+    if (!res.ok) throw new ApiError(res.status, data?.error || "http_error", data?.message);
+    return data;
+  }
+  config() { return this.req("/config", { key: null }); }
+  session(tz, { join = false, key } = {}) { return this.req("/session", { method: "POST", body: { tz, join }, key }); }
+  state() { return this.req("/state"); }
+  parse(text, tz) { return this.req("/parse", { method: "POST", body: { text, tz } }); }
+  createReminders(items) { return this.req("/reminders", { method: "POST", body: { items } }); }
+  updateReminder(id, patch) { return this.req(`/reminders/${id}`, { method: "PATCH", body: patch }); }
+  deleteReminder(id) { return this.req(`/reminders/${id}`, { method: "DELETE" }); }
+  createCategory(c) { return this.req("/categories", { method: "POST", body: c }); }
+  updateCategory(id, c) { return this.req(`/categories/${id}`, { method: "PATCH", body: c }); }
+  deleteCategory(id) { return this.req(`/categories/${id}`, { method: "DELETE" }); }
+  organize() { return this.req("/organize", { method: "POST", body: {} }); }
+  applyOrganize(plan) { return this.req("/organize/apply", { method: "POST", body: { plan } }); }
+  subscribe(subscription) { return this.req("/push/subscribe", { method: "POST", body: { subscription } }); }
+  unsubscribe(endpoint) { return this.req("/push/unsubscribe", { method: "POST", body: { endpoint } }); }
+  testPush() { return this.req("/push/test", { method: "POST", body: {} }); }
+  saveSettings(settings, tz) { return this.req("/settings", { method: "PUT", body: { settings, tz } }); }
+  transcribe(blob, lang = "he") {
+    return this.req(`/transcribe?lang=${lang}`, { method: "POST", raw: blob, contentType: blob.type || "audio/mp4" });
+  }
+}
+
+export const isDemo = !CFG.apiBase;
+export const api = isDemo ? new MockApi() : new HttpApi(CFG.apiBase);
