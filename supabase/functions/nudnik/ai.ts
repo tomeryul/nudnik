@@ -8,6 +8,7 @@
 // tomorrow.
 import Anthropic from "npm:@anthropic-ai/sdk@1.14.0";
 import { HEBREW_MONTH_NAMES, nextHebrewDate } from "./calendar.ts";
+import { addDays } from "./time.ts";
 
 export const MODEL = Deno.env.get("CLAUDE_MODEL") ?? "claude-haiku-5-5";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -25,6 +26,7 @@ export const CHAT_EFFORT = effortFromEnv("CLAUDE_CHAT_EFFORT", "low");
 // Thinking stays on for chats: without it the model is 3x faster but erratic (3
 // tasks in one run, 23 noisy ones in the next). CLAUDE_CHAT_THINKING=off switches it off.
 export const CHAT_THINKING = Deno.env.get("CLAUDE_CHAT_THINKING") !== "off";
+export const HEADS_UP_EFFORT = effortFromEnv("CLAUDE_HEADS_UP_EFFORT", "medium");
 
 export const COLORS = [
   "red", "orange", "yellow", "green", "mint", "teal", "cyan",
@@ -818,4 +820,184 @@ export async function organize(
     }
   });
   return { plan, usage };
+}
+
+// ---------------------------------------------------------------- early heads-ups
+
+/**
+ * How early a heads-up goes out, latest first: "1e" the evening before at 20:00,
+ * then 1, 2, 3, 7 or 14 days before at 09:00.
+ */
+export const LEADS = ["1e", "1", "2", "3", "7", "14"] as const;
+export type Lead = (typeof LEADS)[number];
+export const isLead = (x: unknown): x is Lead => LEADS.includes(x as Lead);
+
+/** The local wall-clock time a heads-up with this lead goes out, for a reminder due at `dueLocal`. */
+export function leadLocal(dueLocal: string, lead: Lead): string {
+  const date = dueLocal.slice(0, 10);
+  return lead === "1e" ? `${addDays(date, -1)}T20:00` : `${addDays(date, -Number(lead))}T09:00`;
+}
+
+/** The leads still ahead of `nowLocal`. They are always a prefix of LEADS. */
+export function leadsThatFit(dueLocal: string, nowLocal: string): Lead[] {
+  return LEADS.filter((l) => leadLocal(dueLocal, l) > nowLocal);
+}
+
+/** The lead asked for, or the earliest one that still fits when it is too late for it. */
+export function fitLead(want: Lead, fits: Lead[]): Lead | null {
+  for (let i = LEADS.indexOf(want); i >= 0; i--) if (fits.includes(LEADS[i])) return LEADS[i];
+  return null;
+}
+
+const HEADS_UP_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["reminders"],
+  properties: {
+    reminders: {
+      type: "array",
+      description: "One entry per reminder handle, in order",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["handle", "reason", "heads_up", "lead", "note"],
+        properties: {
+          handle: { type: "string", description: "Like r1" },
+          reason: { type: "string", description: "A few words: what the task needs first, or why nothing" },
+          heads_up: { type: "boolean" },
+          lead: nullable({ type: "string", enum: [...LEADS] }),
+          note: nullable({ type: "string", description: "Hebrew, up to about 60 characters, starts with an infinitive" }),
+        },
+      },
+    },
+  },
+};
+
+export const HEADS_UP_SYSTEM = `You are the planner of "נודניק" (Nudnik), a Hebrew reminders app. Every reminder already sends a push notification at its own time and keeps nagging until it is done. Once a day you look at the reminders coming up in the next two weeks and decide which of them also deserve ONE early heads-up ("תזכורת מוקדמת"): a single notification a day or more before, so the user has time to get ready. The heads-up does not replace the reminder.
+
+# When a heads-up helps
+Give one when, by the reminder's own time, it would be too late to do something the task needs first:
+- Money: a payment, transfer, bill, check or deposit. The money, the card or the papers have to be ready, and a bank transfer can take a day or two.
+- Deliveries, pickups, technicians, installations: someone has to be home, clear the space, confirm the time.
+- Events: a birthday, wedding, party, holiday dinner, guests coming. A gift, food to cook, clothes, a ride, a booking.
+- Appointments: a doctor, tests, a government office, the bank, a meeting. Documents, a referral, fasting, a ride, questions to bring.
+- Deadlines: a form, a document, taxes, homework, a work task to hand in. What it needs has to be gathered, and the work started in time.
+- Trips and flights: packing, tickets, passport, the car, someone for the kids, the pets or the house.
+- Renewals and bookings that take weeks: a passport, a license, insurance, a venue, a vacation.
+- Buying or ordering something for a set day.
+
+# When not to
+Most reminders don't need one. The app already nags, and a heads-up nobody needs is noise that teaches people to ignore notifications. Say no when:
+- The task is quick and done on the spot at its time: a phone call, a message, a pill, taking out the trash, buying milk, watering plants.
+- Nothing has to happen before it: "לצפות במשחק", "להתקשר לסבתא".
+- The reminder is itself the getting-ready step: "לקנות מתנה לנועה" is already the preparation for her birthday.
+- Another reminder on the list already covers the preparation: with "לקנות מתנה לנועה" on Tuesday, "יום הולדת לנועה" on Thursday needs no heads-up about the gift.
+- It is routine that needs nothing new each time.
+
+# How early (lead)
+Choose only from the leads listed as still fitting for that reminder:
+- "1e": the evening before, at 20:00. Things to set up the night before: pack a bag, put out documents, an early-morning appointment or flight, cooking the night before.
+- "1": the day before, at 09:00. Needs a day: buy something, confirm a time, arrange a ride, print, withdraw cash.
+- "2" or "3": two or three days before, at 09:00. Bank transfers and payments, ordering something, buying a gift, planning food for guests.
+- "7": a week before. Bookings, invitations, online orders, big events, collecting documents.
+- "14": two weeks before. Renewals, travel abroad, big projects.
+Take the lead that leaves just enough time, not more. When the right lead no longer fits, take the earliest one that still does.
+
+# The note
+One short line in Hebrew, up to about 60 characters: what to do ahead, from the user's side. Start with an infinitive, which is also gender-neutral: "להכין את ההפניה ותעודת הזהות", "לוודא שיש מספיק כסף בחשבון", "לקנות מתנה ולתאם הסעה". Don't say when (the app adds "מחר ב-10:00"), and don't just repeat the title.
+
+# Output
+One entry per handle (r1, r2, …), in the order given, each exactly once:
+- reason: a few words, before deciding: what the task needs first, or why nothing.
+- heads_up: true or false.
+- lead and note: filled when heads_up is true, otherwise null.
+
+# Examples (NOW is Thursday 3.12, 10:00)
+- r1 לשלם לאולם · Sunday 13.12 10:00 · fits 1e, 1, 2, 3, 7 → reason "תשלום, להכין כסף", heads_up true, lead "3", note "לוודא שיש מסגרת באשראי או כסף בחשבון"
+- r2 תור לרופא עור · Monday 7.12 08:15 · fits 1e, 1, 2, 3 → reason "תור מוקדם, צריך מסמכים", heads_up true, lead "1e", note "להכין את ההפניה ואת תעודת הזהות"
+- r3 להתקשר לאמא · Friday 4.12 18:00 · fits 1e → reason "שיחה קצרה", heads_up false, lead null, note null
+- r4 יום הולדת לנועה · Wednesday 9.12 09:00 · fits 1e, 1, 2, 3 → reason "צריך מתנה", heads_up true, lead "3", note "לקנות מתנה לנועה"
+- r5 להוציא את הזבל · Sunday 6.12 20:00 · fits 1e, 1, 2 → reason "משימה של רגע", heads_up false, lead null, note null
+- r6 לחדש דרכון לפני הטיסה · Thursday 17.12 09:00 · fits 1e, 1, 2, 3, 7 → reason "חידוש לוקח זמן", heads_up true, lead "7" (14 no longer fits), note "לקבוע תור ולהצטלם לדרכון"`;
+
+export interface HeadsUpItem {
+  id: string;
+  title: string;
+  notes: string | null;
+  category: string | null; // "💍 חתונה"
+  due_local: string; // YYYY-MM-DDTHH:mm
+}
+
+export interface HeadsUpDecision {
+  id: string;
+  lead: Lead | null; // null: no heads-up
+  note: string | null;
+  reason: string;
+}
+
+const dayLabel = (dateStr: string) => {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  return `${EN_WEEKDAYS[wd]} ${d}.${m}`;
+};
+const daysBetween = (a: string, b: string) =>
+  Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+
+/** Which upcoming reminders get an early heads-up, how early, and what to get ready. */
+export async function planHeadsUps(
+  items: HeadsUpItem[],
+  now: NowInfo,
+  context: { title: string; due_local: string | null }[] = [],
+  opts: { effort?: Effort; system?: string } = {},
+): Promise<{ decisions: HeadsUpDecision[]; usage: AiUsage | null }> {
+  const fits = new Map(items.map((it) => [it.id, leadsThatFit(it.due_local, now.local)]));
+  const open = items.filter((it) => fits.get(it.id)!.length > 0);
+  if (!open.length) return { decisions: [], usage: null };
+  if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
+    const m = await fakeModule();
+    const raw = await m.heuristicHeadsUp(open, now.local);
+    return { decisions: cleanHeadsUps(raw, open, fits), usage: null };
+  }
+  const today = now.local.slice(0, 10);
+  const byHandle = new Map<string, string>();
+  const list = open.map((it, i) => {
+    const handle = `r${i + 1}`;
+    byHandle.set(handle, it.id);
+    const [date, time] = it.due_local.split("T");
+    const n = daysBetween(today, date);
+    const notes = it.notes ? ` · notes: ${it.notes.slice(0, 200).replace(/\s+/g, " ")}` : "";
+    return `- ${handle}: ${it.title}${it.category ? ` [${it.category}]` : ""} · ${dayLabel(date)} ${time} (in ${n} day${n === 1 ? "" : "s"})${notes} · fits ${fits.get(it.id)!.join(", ")}`;
+  }).join("\n");
+  const others = context.length
+    ? `\n\nTheir other upcoming reminders, already planned (context only, no answer needed):\n${
+      context.slice(0, 40).map((c) => `- ${c.title}${c.due_local ? ` · ${dayLabel(c.due_local.slice(0, 10))} ${c.due_local.slice(11)}` : ""}`).join("\n")
+    }`
+    : "";
+  const { data, usage } = await callJson<{ reminders: { handle: string; reason: string; heads_up: boolean; lead: string | null; note: string | null }[] }>({
+    system: opts.system ?? HEADS_UP_SYSTEM,
+    user: `${describeNow(now)}\n\nReminders to decide on (${open.length}):\n${list}${others}`,
+    schema: HEADS_UP_SCHEMA,
+    effort: opts.effort ?? HEADS_UP_EFFORT,
+    maxTokens: 16000,
+  });
+  const raw = (data.reminders ?? []).map((r) => ({ ...r, id: byHandle.get(String(r.handle).trim()) }));
+  return { decisions: cleanHeadsUps(raw, open, fits), usage };
+}
+
+function cleanHeadsUps(
+  raw: { id?: string; reason?: string; heads_up?: boolean; lead?: string | null; note?: string | null }[],
+  open: HeadsUpItem[],
+  fits: Map<string, Lead[]>,
+): HeadsUpDecision[] {
+  const known = new Set(open.map((it) => it.id));
+  const seen = new Set<string>();
+  const out: HeadsUpDecision[] = [];
+  for (const r of raw) {
+    if (!r.id || !known.has(r.id) || seen.has(r.id)) continue;
+    seen.add(r.id);
+    const lead = r.heads_up && isLead(r.lead) ? fitLead(r.lead, fits.get(r.id)!) : null;
+    const note = lead && typeof r.note === "string" && r.note.trim() ? r.note.trim().slice(0, 120) : null;
+    out.push({ id: r.id, lead, note, reason: String(r.reason ?? "").slice(0, 200) });
+  }
+  return out;
 }

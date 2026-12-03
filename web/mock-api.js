@@ -1,7 +1,7 @@
 // Demo backend: same interface as the real API, stored in localStorage.
 // Used when no server is configured (e.g. a design preview).
 import { heuristicCommands, heuristicOrganize, heuristicParse } from "./parse-heuristic.js";
-import { nowLocal, toLocalInput } from "./ui.js";
+import { leadTime, nowLocal, toLocalInput } from "./ui.js";
 
 const STORE = "nudnik.demo";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -17,8 +17,9 @@ const DEFAULT_SETTINGS = {
   summary: { enabled: true, at: "08:00" },
   wrap: { enabled: true, at: "21:00" },
   shabbat: { enabled: false, city: "jerusalem" },
+  heads_up: { enabled: true },
 };
-const NESTED = ["quiet", "summary", "wrap", "shabbat"];
+const NESTED = ["quiet", "summary", "wrap", "shabbat", "heads_up"];
 
 // Repeating reminders, roughly: the server keeps the real rule (repeat.ts).
 const DAY_NAMES = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
@@ -162,6 +163,11 @@ export class MockApi {
     if (patch.place !== undefined) {
       r.place = patch.place || null;
       if (r.place) Object.assign(r, { due_at: null, next_nag_at: null, repeat: null, nag_count: 0 });
+    }
+    if (patch.heads_up === "off" || patch.heads_up === "auto") {
+      Object.assign(r, { heads_up_state: patch.heads_up === "off" ? "off" : null, heads_up_at: null });
+    } else if (patch.heads_up) {
+      Object.assign(r, { heads_up_state: "set", heads_up_lead: patch.heads_up, heads_up_at: leadTime(r.due_at, patch.heads_up).toISOString() });
     }
     if (patch.done === true && !r.done_at) {
       r.done_at = now.toISOString(); r.next_nag_at = null;

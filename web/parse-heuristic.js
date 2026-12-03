@@ -205,3 +205,20 @@ export function heuristicCommands(text, reminders, nowLocal) {
   }
   return { actions: [{ reminder_id: best.id, action, due_local: due }], new_note: rest };
 }
+
+// Offline stand-in for the daily heads-up check: payments, events and appointments
+// get one a few days or the evening before; everything else gets none.
+const HEADS_UP_RULES = [
+  [/לשלם|תשלום|להעביר|העברה|חשבון|ארנונה|צ׳ק|צ'ק|להפקיד/, "3", "לוודא שהכסף מוכן"],
+  [/יום הולדת|חתונה|אירוע|מסיבה|ארוחת/, "3", "להכין מה שצריך לאירוע"],
+  [/רופא|תור|בדיקת|טיסה|טסים|משלוח|טכנאי/, "1e", "להכין מה שצריך מראש"],
+  [/דרכון|רישיון|ביטוח|לחדש/, "7", "להתחיל לטפל בזה"],
+];
+export function heuristicHeadsUp(items) {
+  return items.map((it) => {
+    const rule = HEADS_UP_RULES.find(([re]) => re.test(`${it.title} ${it.notes ?? ""}`));
+    return rule
+      ? { id: it.id, reason: "heuristic", heads_up: true, lead: rule[1], note: rule[2] }
+      : { id: it.id, reason: "heuristic", heads_up: false, lead: null, note: null };
+  });
+}

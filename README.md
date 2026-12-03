@@ -24,7 +24,7 @@ web/                      האפליקציה (HTML/CSS/JS בלי build)
   mock-api.js             מצב הדגמה מקומי (?demo)
   parse-heuristic.js      פענוח בסיסי בלי Claude (למצב הדגמה ולפיתוח)
 supabase/
-  migrations/             0001 סכימה, 0002 cron
+  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת
   functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), push.ts, time.ts, db.ts
 dev/                      שרת פיתוח מקומי (Deno + Postgres)
 tests/                    בדיקות זמן ובדיקת Web Push מקצה לקצה
@@ -41,6 +41,7 @@ tools/make-icons.mjs      יצירת האייקונים
 | `CLAUDE_PARSE_EFFORT` / `CLAUDE_ORGANIZE_EFFORT` | לא | ברירות מחדל `medium` / `medium` |
 | `CLAUDE_CHAT_EFFORT` | לא | מאמץ לשיחה שלמה, ברירת מחדל `low` (מוצא אותן משימות כמו `medium` בערך בחצי מהזמן) |
 | `CLAUDE_CHAT_THINKING` | לא | `off` מכבה את החשיבה בשיחות: פי 3 מהר יותר, אבל התוצאות לא יציבות |
+| `CLAUDE_HEADS_UP_EFFORT` | לא | מאמץ לבדיקה היומית של התזכורות המוקדמות, ברירת מחדל `medium` (ב-`low` היא מפספסת מה שתזכורת אחרת כבר מכסה) |
 | `NUDNIK_AI_DAILY_LIMIT` | לא | תקרת קריאות ל-Claude ביום, ברירת מחדל 300 |
 
 ## משימות מתוך שיחה שלמה
@@ -54,6 +55,19 @@ tools/make-icons.mjs      יצירת האייקונים
 - קובץ ה-zip של "ייצוא צ׳אט" מהאייפון נפתח בשרת (`chatFromZip`), ונקרא ממנו רק `_chat.txt`.
 - כדי שקיצור הדרך והדפדפן לא יוותרו באמצע, `/parse`, `/share` ו-`/ai-check` עונים על שיחה בזרם: סטטוס 200 מיד,
   תו ריק (רווח ב-JSON, או סימן כיוון בלתי נראה בטקסט) מיד וכל 10 שניות, ואז התשובה. שגיאה מגיעה בגוף התשובה (`{"error": …}` או טקסט בעברית).
+
+## תזכורת מוקדמת
+
+פעם ביום Claude עובר על השבועיים הקרובים ונותן למשימות שצריך להתכונן אליהן (תשלום, משלוח, אירוע, תור, מועד הגשה, טיסה)
+עוד התראה אחת מראש, עם שורה קצרה של מה להכין. התזכורת עצמה נשארת כמו שהיא.
+- הבדיקה רצה מה-tick הראשון אחרי 06:00 בשעון של המשתמש, פעם ביום (`users.heads_up_on`), ברקע (`EdgeRuntime.waitUntil`),
+  ורק כשיש מכשיר עם התראות ותזכורת פתוחה ב-16 הימים הקרובים שעוד לא נבדקה. כל בדיקה נספרת בתקרה היומית.
+- `heads_up_lead`: `1e` הערב שלפני ב-20:00, או `1`, `2`, `3`, `7`, `14` ימים לפני ב-09:00. מוצעים ל-Claude רק מה שעוד לפנינו.
+- `heads_up_state`: ריק (עוד לא נבדקה, או שהשעה שלה זזה), `none` (אין מה להכין), `set` (תישלח ב-`heads_up_at`), `sent`, `off` (המשתמש הוריד אותה, והבדיקה לא נוגעת בה).
+- ה-tick שולח התראה מסוג `heads_up` ("🔔 מחר ב-10:00 · להכין את ההפניה"). בשעות השקט היא מחכה לסוף השקט, אם זה עדיין שעתיים לפחות לפני התזכורת. אחרת היא מתבטלת.
+- `PATCH /reminders/:id` עם `heads_up`: אחד מה-leads, `"auto"` (ש-Claude יחליט מחר) או `"off"`. כשהשעה של התזכורת זזה, ההתראה המוקדמת זזה איתה באותו מרחק,
+  ואם הוא כבר לא אפשרי היא חוזרת לבדיקה.
+- בהגדרות יש מתג "תזכורת מוקדמת" (`settings.heads_up.enabled`) שעוצר גם את הבדיקה וגם את השליחה.
 
 ## חשבון ומכשירים
 
@@ -114,7 +128,8 @@ tools/make-icons.mjs      יצירת האייקונים
 ## פיתוח מקומי
 
 ```sh
-createdb nudnik_dev && for f in supabase/migrations/*.sql; do psql nudnik_dev -f "$f"; done
+createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema.sql -f supabase/migrations/0003_nudnik_share.sql \
+  -f supabase/migrations/0004_nudnik_heads_up.sql -f supabase/migrations/0005_nudnik_repeat_places.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 deno test -A tests/     # בדיקות
 ```
@@ -127,3 +142,5 @@ deno test -A tests/     # בדיקות
 אפשר לשלוח גם `system` כדי לנסות נוסח חדש של ההוראות לפני שפורסים אותו,
 ו-`"shared": true` (ואופציונלית `"image": {"media_type": "image/png", "data": "<base64>"}`) כדי לבדוק תוכן שמגיע מקיצור הדרך.
 לשיחה שלמה: `"chat": true`, ואופציונלית `chat_system` (נוסח חדש של הוראות השיחה) ו-`"thinking": false`. התשובה מגיעה בזרם, כמו באפליקציה.
+לתזכורת מוקדמת: `{"mode": "heads_up", "now_local": "2026-12-03T06:05", "reminders": [{"id", "title", "notes", "category", "due_local"}], "context": [{"title", "due_local"}]}`,
+גם כאן עם `system` ו-`effort` אופציונליים. התשובה היא `decisions`: לכל תזכורת `lead` (או `null`), `note` ו-`reason`.
