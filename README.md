@@ -25,7 +25,7 @@ web/                      האפליקציה (HTML/CSS/JS בלי build)
   mock-api.js             מצב הדגמה מקומי (?demo)
   parse-heuristic.js      פענוח בסיסי בלי Claude (למצב הדגמה ולפיתוח)
 supabase/
-  migrations/             0001 סכימה, 0002 cron, 0003 קיצור דרך, 0006 הסלמה לטלגרם
+  migrations/             0001 סכימה, 0002 cron, 0003 קיצור דרך, 0007 הסלמה לטלגרם
   functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), telegram.ts, call.ts, push.ts, time.ts, db.ts
 dev/                      שרת פיתוח מקומי (Deno + Postgres)
 tests/                    בדיקות זמן ובדיקת Web Push מקצה לקצה
@@ -117,7 +117,7 @@ tools/make-icons.mjs      יצירת האייקונים
 
 ```sh
 createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema.sql -f supabase/migrations/0003_nudnik_share.sql \
-  -f supabase/migrations/0006_nudnik_escalation.sql
+  -f supabase/migrations/0007_nudnik_escalation.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 deno test -A tests/     # בדיקות
 ```
