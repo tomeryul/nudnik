@@ -372,12 +372,122 @@ svg.icon { inline-size: 1em; block-size: 1em; flex: none; }
 .rrow-when small { font-size: .9rem; color: var(--ink-2); }
 .rrow-when.late { color: var(--red); }
 
+/* a ruled line with nothing on it: "אין משימות להיום" */
+.nb-empty {
+  display: flex; align-items: center; min-block-size: 54px; margin: 0;
+  padding-inline: calc(var(--gutter) + 12px) 14px; border-block-end: 1px solid var(--rule);
+  font-size: 1.3rem; line-height: 1.1; color: var(--ink-3);
+}
+
 .rrow.leaving { animation: leave 420ms var(--ease-out) forwards; }
 @keyframes leave {
   0% { opacity: 1; max-block-size: 140px; }
   60% { opacity: 0; max-block-size: 140px; }
   100% { opacity: 0; max-block-size: 0; }
 }
+
+/* ------------------------------------------------------------ "בקרוב": an index card with the week ahead */
+.upnext {
+  margin: 0 var(--margin) 26px; padding-block-end: 6px;
+  background: var(--paper); border-radius: 4px 4px 16px 16px; box-shadow: var(--card-shadow); overflow: hidden;
+}
+.upnext > .nb-head {
+  align-items: center; padding-block: 6px 2px; padding-inline: 16px 6px;
+  border-block-end: 1.5px solid var(--margin-line); /* the red line under an index card's heading */
+}
+.upnext > .nb-head h2 { margin: 0; font-size: 1.6rem; line-height: 1; color: var(--red); }
+.upnext-all {
+  display: inline-flex; align-items: center; gap: 2px; margin-inline-start: auto; min-block-size: 44px; padding-inline: 10px;
+  border: 0; background: transparent; color: var(--pen); font-weight: 700; font-size: .88rem;
+}
+.upnext-all svg { font-size: 14px; }
+
+/* seven days, each a little column: name, number, ink dots */
+.week-strip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); padding: 8px 6px 6px; }
+.wday {
+  display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 6px 0 8px; min-block-size: 64px;
+  border: 0; border-radius: 12px; background: transparent; color: var(--ink);
+}
+.wday:active { background: var(--fill); }
+.wday-name { font-weight: 700; font-size: .72rem; color: var(--ink-3); }
+.wday.shabbat .wday-name { color: var(--red); }
+.wday-num { font: 800 1.2rem/1.1 var(--serif); font-variant-numeric: tabular-nums; }
+.dots { display: flex; justify-content: center; gap: 3px; block-size: 6px; }
+.dots i { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--c, var(--pen)); }
+.dots i.late { background: var(--red); }
+.dots i.done { background: var(--ink-3); opacity: .5; }
+
+/* tomorrow (or the next day with something), its first notes */
+.peek { border-block-start: 1px solid var(--rule); }
+.peek-head {
+  display: flex; align-items: baseline; gap: 10px; inline-size: 100%; padding: 12px 16px 4px;
+  border: 0; background: transparent; color: var(--ink); text-align: start;
+}
+.peek-day { font-weight: 800; font-size: .94rem; }
+.peek-row {
+  display: flex; align-items: baseline; gap: 12px; inline-size: 100%; min-block-size: 44px; padding: 9px 16px 7px;
+  border: 0; border-block-end: 1px solid var(--rule); background: transparent; color: var(--ink); text-align: start;
+}
+.peek-row:active { background: var(--fill); }
+.peek-time { flex: none; min-inline-size: 3em; font-size: 1.3rem; line-height: 1; color: var(--pen); font-variant-numeric: tabular-nums; }
+.peek-title { flex: 1; min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.peek-row .prio { flex: none; }
+.peek-more {
+  display: block; min-block-size: 40px; padding: 6px 16px; border: 0; background: transparent;
+  font: 1.25rem var(--hand); color: var(--pen);
+}
+/* "בלי תאריך", "אצל דקל": plain rows on the same card */
+.upnext .list { background: transparent; box-shadow: none; border-radius: 0; border-block-start: 1px solid var(--rule); margin-block-start: 8px; }
+.upnext .peek + .list { margin-block-start: 0; border-block-start: 0; }
+.upnext .row > svg.icon:last-child { color: var(--ink-3); font-size: 15px; }
+
+/* ------------------------------------------------------------ the calendar: a month on a planner page */
+.cal-title { align-items: center; }
+.cal-title .large-title, .cal-title .title-hand { align-self: baseline; }
+.cal-nav { display: flex; gap: 8px; margin-inline-start: auto; }
+.cal-nav .icon-btn svg { font-size: 18px; }
+.cal-prev svg { transform: scaleX(-1); } /* in Hebrew, back in time points right */
+.cal-sub { flex-basis: 100%; display: flex; align-items: center; gap: 12px; min-block-size: 22px; }
+.cal-heb { font-weight: 700; font-size: .82rem; color: var(--ink-3); }
+.cal-today {
+  position: relative; margin-inline-start: auto; padding: 0; border: 0; background: transparent;
+  color: var(--pen); font-weight: 700; font-size: .88rem;
+}
+.cal-today::after { content: ""; position: absolute; inset: -12px -8px; }
+
+.cal {
+  margin: 0 var(--margin) 22px; padding: 4px 4px 6px;
+  background: var(--paper); border-radius: 4px 4px 16px 16px; box-shadow: var(--card-shadow);
+  overflow: hidden; touch-action: pan-y;
+}
+.cal-week, .cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.cal-week { border-block-end: 1.5px solid var(--margin-line); }
+.cal-week span { padding: 8px 0 7px; text-align: center; font-weight: 700; font-size: .72rem; color: var(--ink-3); }
+.cal-week .shabbat { color: var(--red); }
+.cal-day {
+  display: flex; flex-direction: column; align-items: center; gap: 3px; min-block-size: 54px; padding: 5px 0 6px;
+  border: 0; border-block-end: 1px solid var(--rule); background: transparent; color: var(--ink);
+}
+.cal-grid > :nth-last-child(-n + 7) { border-block-end: 0; }
+.cal-num {
+  display: grid; place-items: center; inline-size: 34px; block-size: 34px;
+  border: 1.8px solid transparent; border-radius: 50%;
+  font-weight: 700; font-size: 1.02rem; font-variant-numeric: tabular-nums;
+  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out);
+}
+.cal-day:active .cal-num { background: var(--fill); }
+.cal-day.past .cal-num { color: var(--ink-3); }
+/* today: circled in red pen, the way you'd mark a paper calendar */
+.cal-day.today .cal-num { color: var(--red); font-weight: 800; border-color: var(--red); border-radius: 50% 44% 52% 42% / 48% 54% 44% 50%; }
+.cal-day.sel .cal-num { background: var(--pen-fill); color: #fff; border-color: transparent; border-radius: 50%; }
+.cal-day.today.sel .cal-num { background: var(--red-fill); }
+.cal-grid.slide-next { animation: cal-next 280ms var(--ease-out); }
+.cal-grid.slide-prev { animation: cal-prev 280ms var(--ease-out); }
+/* right to left: the next month comes in from the left */
+@keyframes cal-next { from { opacity: 0; transform: translateX(-32px); } }
+@keyframes cal-prev { from { opacity: 0; transform: translateX(32px); } }
+@media (prefers-reduced-motion: reduce) { .cal-grid.slide-next, .cal-grid.slide-prev { animation: none; } }
+.cal-undated { scroll-margin-block-start: calc(64px + env(safe-area-inset-top)); }
 
 /* ------------------------------------------------------------ banners (a card taped to the desk), empty states */
 .banner, .ai-card {

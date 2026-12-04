@@ -3,7 +3,7 @@ import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, newKey, placeUrl,
 import {
   closeSheet, copyText, dayDiff, fillSheet, formatAgo, formatDue, formatTime, formatToday, h, icon, isEditing, isIOS,
   growing, isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, toast,
-  toLocalInput, whenSettled,
+  startOfDay, toLocalInput, whenSettled,
 } from "./ui.js";
 import { VoiceInput, voiceAvailable } from "./voice.js";
 import { enablePush, pushStatus, registerServiceWorker, setBadge, syncPush } from "./push.js";
@@ -38,6 +38,7 @@ const S = {
   tz: deviceTz(),
   tab: "home",
   catId: null,
+  cal: { month: null, day: null, slide: null }, // the calendar: "YYYY-MM-01" on show, the day picked, how the month came in
   showDone: false,
   loaded: false,
   push: "unknown",
@@ -69,6 +70,12 @@ const TONES = {
 const toneOf = (c) => TONES[c?.color] || "yellow";
 /** "חמישי, 3.12" */
 const handDate = (d) => `${longDay.format(d).replace(/^יום\s+/, "")}, ${d.getDate()}.${d.getMonth() + 1}`;
+/** A day as a heading: "מחר, שבת 5.12", "היום, שישי 4.12", or "ראשון, 13.12" further out. */
+function dayTitle(d, now) {
+  const diff = dayDiff(d, now);
+  const near = diff === 0 ? "היום" : diff === 1 ? "מחר" : diff === -1 ? "אתמול" : null;
+  return near ? `${near}, ${longDay.format(d).replace(/^יום\s+/, "")} ${d.getDate()}.${d.getMonth() + 1}` : handDate(d);
+}
 const isOverdue = (r, now = new Date()) => Boolean(r.due_at && !r.done_at && new Date(r.due_at) <= now);
 const openReminders = () => S.reminders.filter((r) => !r.done_at);
 
@@ -229,7 +236,9 @@ function backBtn(label, run) {
 function listRow(...children) { return h("div", { class: "row" }, ...children); }
 
 // ============================================================ navigation
-const VIEWS = { home: "#view-home", cats: "#view-cats", cat: "#view-cat", settings: "#view-settings", join: "#view-join" };
+const VIEWS = {
+  home: "#view-home", cal: "#view-cal", cats: "#view-cats", cat: "#view-cat", settings: "#view-settings", join: "#view-join",
+};
 function currentViewKey() {
   if (!S.joined) return "join";
   if (S.tab === "cats" && S.catId) return "cat";
@@ -265,6 +274,7 @@ function render() {
 }
 function paint(key) {
   if (key === "home") renderHome();
+  else if (key === "cal") renderCalendar();
   else if (key === "cats") renderCats();
   else if (key === "cat") renderCategory();
   else if (key === "settings") renderSettings();
@@ -687,13 +697,23 @@ function emptyNote(doneToday) {
     h("button", { class: "btn btn-prominent", onclick: () => openCompose({ focus: true }) }, icon("pencil"), "לכתוב פתק"));
 }
 
+/** Today has nothing left on it, but other days do. */
+function freeToday() {
+  return h("section", { class: "notebook" },
+    h("h2", { class: "nb-head" }, h("span", { class: "hand" }, "היום")),
+    h("p", { class: "nb-empty hand" }, "אין משימות להיום"));
+}
+
 function renderHome() {
   const v = $(VIEWS.home);
   const now = new Date();
   const navbar = navBar({
     title: "היום",
     lead: iconBtn("gear", "הגדרות", () => switchTab("settings")),
-    trail: [h("button", { class: "pill-btn", onclick: () => switchTab("cats") }, icon("folder"), "מגירות")],
+    trail: [
+      iconBtn("calendar", "לוח חודשי", () => openCalendar()),
+      h("button", { class: "pill-btn", onclick: () => switchTab("cats") }, icon("folder"), "מגירות"),
+    ],
   });
   const title = h("div", { class: "title-block" },
     h("h1", { class: "large-title", id: "home-title" }, "היום"),
@@ -710,19 +730,274 @@ function renderHome() {
       body.push(h("h2", { class: "fridge-label" }, icon("bellRing"), "על המקרר"),
         h("div", { class: "fridge" }, g.fridge.map((r, i) => stickyNote(r, now, i))));
     }
+    // Only today here. Every other day is in the calendar, and "בקרוב" sums it up.
+    const today = [...g.today, ...g.doneToday];
     if (!myOpen().length) body.push(emptyNote(g.doneToday.length));
-    const olderDone = S.reminders.filter((r) => r.done_at && toDo(r) && dayDiff(new Date(r.done_at), now) !== 0);
-    body.push(notebook([
-      { title: g.fridge.length ? "עוד היום" : "היום", items: [...g.today, ...g.doneToday], when: "time" },
-      { title: "מחר", items: g.tomorrow, when: "time" },
-      { title: "בהמשך", items: g.later, when: "day" },
-      { title: "לפי מקום", items: g.places },
-      { title: "מתי שיתאפשר", items: g.undated },
-      { title: `אצל ${partnerName()}`, items: g.away, when: "day", showWho: false },
-    ], now, doneToggle(olderDone, now)));
+    else if (today.length) body.push(notebook([{ title: g.fridge.length ? "עוד היום" : "היום", items: today, when: "time" }], now));
+    else if (!g.fridge.length) body.push(freeToday());
+    body.push(upNext(g, now));
   }
   v.replaceChildren(navbar, title, ...body.filter(Boolean));
   observeTitle(v);
+}
+
+// ============================================================ "בקרוב": what is coming, in short
+/** The next few days at a glance: a week strip, tomorrow's first notes, and what has no day. */
+function upNext(g, now) {
+  const byDay = remindersByDay();
+  const openOn = (d) => (byDay.get(dayKey(d)) || []).filter((r) => !r.done_at);
+  const week = Array.from({ length: 7 }, (_, i) => {
+    const d = startOfDay(now);
+    d.setDate(d.getDate() + i + 1);
+    return { d, items: openOn(d) };
+  });
+  const inWeek = week.reduce((n, w) => n + w.items.length, 0);
+  const undated = g.places.length + g.undated.length;
+  const away = g.away.filter((r) => !r.done_at).length;
+  if (!g.tomorrow.length && !g.later.length && !undated && !away) return null;
+
+  // Tomorrow, or else the next day that has something.
+  const next = g.tomorrow.length ? g.tomorrow : g.later.length ? openOn(new Date(g.later[0].due_at)) : [];
+  const nextDay = next.length ? new Date(next[0].due_at) : null;
+  const MAX = 3;
+  const peek = nextDay ? h("div", { class: "peek" },
+    h("button", { class: "peek-head", onclick: () => openCalendar(dayKey(nextDay)) },
+      h("span", { class: "peek-day" }, dayDiff(nextDay, now) === 1 ? dayTitle(nextDay, now) : `הבא בתור: ${handDate(nextDay)}`),
+      h("span", { class: "nb-count" }, next.length === 1 ? "משימה אחת" : `${next.length} משימות`)),
+    next.slice(0, MAX).map((r) => h("button", { class: "peek-row", onclick: () => openDetail(r.id) },
+      h("span", { class: "peek-time hand" }, formatTime(new Date(r.due_at))),
+      h("span", { class: "peek-title" }, r.title),
+      r.priority === "high" ? h("span", { class: "prio", "aria-label": "עדיפות גבוהה" }, "!!") : null)),
+    next.length > MAX ? h("button", { class: "peek-more", onclick: () => openCalendar(dayKey(nextDay)) },
+      next.length - MAX === 1 ? "ועוד אחת" : `ועוד ${next.length - MAX}`) : null) : null;
+
+  const strip = h("div", { class: "week-strip", role: "group", "aria-label": "השבוע הקרוב" },
+    week.map(({ d, items }) => h("button", {
+      class: `wday ${d.getDay() === 6 ? "shabbat" : ""}`,
+      "aria-label": `${longDay.format(d)} ${d.getDate()}.${d.getMonth() + 1}: ${countText(items.length)}`,
+      onclick: () => openCalendar(dayKey(d)),
+    },
+      h("span", { class: "wday-name" }, WEEKDAYS[d.getDay()]),
+      h("span", { class: "wday-num" }, String(d.getDate())),
+      dayDots(items, now))));
+
+  const links = [
+    undated ? h("button", { class: "row", onclick: () => openCalendar(null, { undated: true }) },
+      settingIcon("tray", "var(--c-gray)"), h("span", { class: "row-title" }, "בלי תאריך"),
+      h("span", { class: "row-value" }, String(undated)), icon("chevron")) : null,
+    away ? h("button", { class: "row", onclick: () => navigate(() => { S.tab = "cats"; S.catId = "partner"; }) },
+      settingIcon("heart", "var(--c-pink)"), h("span", { class: "row-title" }, `אצל ${partnerName()}`),
+      h("span", { class: "row-value" }, String(away)), icon("chevron")) : null,
+  ].filter(Boolean);
+
+  return h("section", { class: "upnext" },
+    h("div", { class: "nb-head" },
+      h("h2", { class: "hand" }, "בקרוב"),
+      h("span", { class: "nb-count" }, inWeek ? `${countText(inWeek)} בשבוע הקרוב` : "שבוע פנוי"),
+      h("button", { class: "upnext-all", onclick: () => openCalendar() }, "לוח חודשי", icon("chevron"))),
+    strip, peek,
+    links.length ? h("div", { class: "list upnext-links" }, links) : null);
+}
+
+const countText = (n) => (n === 0 ? "אין משימות" : n === 1 ? "משימה אחת" : `${n} משימות`);
+
+// ============================================================ the calendar: a month on one page
+const WEEKDAYS = ["א׳", "ב׳", "ג׳", "ד׳", "ה׳", "ו׳", "ש׳"];
+const monthName = new Intl.DateTimeFormat("he-IL", { month: "long" });
+const hebMonth = (() => {
+  try { return new Intl.DateTimeFormat("he-IL-u-ca-hebrew", { month: "long" }); } catch { return null; }
+})();
+const pad2 = (n) => String(n).padStart(2, "0");
+/** A day as "YYYY-MM-DD" in the phone's own time, and back. */
+const dayKey = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const keyDate = (k) => { const [y, m, d] = k.split("-").map(Number); return new Date(y, m - 1, d); };
+const monthOf = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-01`;
+
+/**
+ * My notes by the day they belong to: the day they're due, open or done (a ticked note
+ * stays on its day, like on a paper planner). A note with no time that got done sits on
+ * the day it was done. The server sends what was done in the last 14 days.
+ */
+function remindersByDay() {
+  const map = new Map();
+  for (const r of S.reminders) {
+    if (!toDo(r)) continue;
+    const at = r.due_at || r.done_at;
+    if (!at) continue;
+    const k = dayKey(new Date(at));
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(r);
+  }
+  for (const list of map.values()) list.sort((a, b) => Number(Boolean(a.done_at)) - Number(Boolean(b.done_at)) || byDue(a, b));
+  return map;
+}
+
+/** Up to three ink dots under a day: open notes in their drawer's colour, late ones red, done ones faint. */
+function dayDots(items, now) {
+  const open = items.filter((r) => !r.done_at);
+  const shown = (open.length ? open : items).slice(0, 3);
+  return h("span", { class: "dots", "aria-hidden": "true" }, shown.map((r) => h("i", {
+    class: r.done_at ? "done" : isOverdue(r, now) ? "late" : "",
+    style: { "--c": catColor(catById(r.category_id)) },
+  })));
+}
+
+/** Opens the calendar on a day (today by default), or on the notes with no day. */
+function openCalendar(day = null, { undated = false } = {}) {
+  const d = day ? keyDate(day) : startOfDay(new Date());
+  scrollPos.cal = 0; // from the home screen it always opens at the top
+  navigate(() => { S.tab = "cal"; S.cal = { month: monthOf(d), day: dayKey(d), slide: null }; });
+  if (undated) $("#cal-undated")?.scrollIntoView({ block: "start" });
+}
+
+/**
+ * Draws the calendar again for a new day or month. The month stays where it is on the
+ * screen: render() would hold on to a note row instead, and a longer or shorter day
+ * would then move the month under the finger.
+ */
+function repaintCalendar() {
+  const y = scrollY;
+  paint("cal");
+  const to = Math.round(Math.max(0, Math.min(y, document.documentElement.scrollHeight - innerHeight)));
+  if (Math.abs(scrollY - to) >= 1) scrollTo(0, to);
+  if (to > 0) guardTop(to);
+}
+
+let swipedAt = 0; // a month flicked away: the tap that ends the flick isn't a tap on a day
+function selectDay(k) {
+  if (Date.now() - swipedAt < 400 || S.cal.day === k) return;
+  S.cal.day = k;
+  repaintCalendar();
+}
+
+/** Next (+1) or previous (-1) month. Picks today there, or else its first day with something open. */
+function shiftMonth(step) {
+  const m = keyDate(S.cal.month);
+  m.setMonth(m.getMonth() + step);
+  const now = new Date();
+  const byDay = remindersByDay();
+  const days = new Date(m.getFullYear(), m.getMonth() + 1, 0).getDate();
+  let pick = null;
+  if (m.getFullYear() === now.getFullYear() && m.getMonth() === now.getMonth()) pick = dayKey(now);
+  for (let n = 1; !pick && n <= days; n++) {
+    const k = dayKey(new Date(m.getFullYear(), m.getMonth(), n));
+    if ((byDay.get(k) || []).some((r) => !r.done_at)) pick = k;
+  }
+  S.cal = { month: monthOf(m), day: pick || dayKey(m), slide: step > 0 ? "next" : "prev" };
+  repaintCalendar();
+}
+
+/** A flick across the month turns the page: towards the start of the line (right, in Hebrew) is next. */
+function attachMonthSwipe(el) {
+  const rtl = document.dir === "rtl";
+  let x0 = 0, y0 = 0, pid = null, sideways = null;
+  el.addEventListener("pointerdown", (e) => { x0 = e.clientX; y0 = e.clientY; pid = e.pointerId; sideways = null; });
+  el.addEventListener("pointermove", (e) => {
+    if (e.pointerId !== pid || sideways !== null) return;
+    const mx = e.clientX - x0, my = e.clientY - y0;
+    if (Math.abs(mx) < 12 && Math.abs(my) < 12) return;
+    sideways = Math.abs(mx) > Math.abs(my) * 1.2;
+  });
+  const end = (e) => {
+    if (e.pointerId !== pid) return;
+    pid = null;
+    const mx = e.clientX - x0;
+    if (!sideways || Math.abs(mx) < 44) return;
+    swipedAt = Date.now();
+    shiftMonth((rtl ? mx > 0 : mx < 0) ? 1 : -1);
+  };
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", () => { pid = null; });
+}
+
+/** The month page: the days of the week, then the month, a week on each line. */
+function monthPage(first, selected, byDay, now) {
+  const year = first.getFullYear(), month = first.getMonth();
+  const days = new Date(year, month + 1, 0).getDate();
+  const cells = [];
+  for (let i = 0; i < first.getDay(); i++) cells.push(h("span", { class: "cal-day blank", "aria-hidden": "true" }));
+  for (let n = 1; n <= days; n++) {
+    const d = new Date(year, month, n);
+    const k = dayKey(d);
+    const items = byDay.get(k) || [];
+    const open = items.filter((r) => !r.done_at).length;
+    const diff = dayDiff(d, now);
+    const say = [diff === 0 ? "היום" : diff === 1 ? "מחר" : null, `${longDay.format(d)} ${n} ב${monthName.format(d)}`,
+      open ? countText(open) : items.length ? "הכל בוצע" : null].filter(Boolean).join(", ");
+    cells.push(h("button", {
+      class: ["cal-day", diff === 0 && "today", diff < 0 && "past", k === selected && "sel", d.getDay() === 6 && "shabbat"]
+        .filter(Boolean).join(" "),
+      "aria-label": say, "aria-pressed": String(k === selected),
+      onclick: () => selectDay(k),
+    }, h("span", { class: "cal-num" }, String(n)), dayDots(items, now)));
+  }
+  while (cells.length % 7) cells.push(h("span", { class: "cal-day blank", "aria-hidden": "true" }));
+  const page = h("section", { class: "cal" },
+    h("div", { class: "cal-week", "aria-hidden": "true" },
+      WEEKDAYS.map((w, i) => h("span", { class: i === 6 ? "shabbat" : "" }, w))),
+    h("div", {
+      class: `cal-grid ${S.cal.slide ? `slide-${S.cal.slide}` : ""}`, role: "group",
+      "aria-label": `${monthName.format(first)} ${year}`,
+    }, cells));
+  attachMonthSwipe(page);
+  return page;
+}
+
+function renderCalendar() {
+  const v = $(VIEWS.cal);
+  const now = new Date();
+  if (!S.cal.month) S.cal = { month: monthOf(now), day: dayKey(now), slide: null };
+  const first = keyDate(S.cal.month);
+  const last = new Date(first.getFullYear(), first.getMonth() + 1, 0);
+  const sel = keyDate(S.cal.day);
+  const byDay = remindersByDay();
+  const thisMonth = monthOf(now) === S.cal.month;
+  // The Hebrew months the page spans: "כסלו–טבת".
+  const heb = hebMonth ? [...new Set([hebMonth.format(first), hebMonth.format(last)])].join("–") : "";
+
+  const title = h("div", { class: "title-block cal-title" },
+    h("h1", { class: "large-title", id: "cal-title" }, monthName.format(first)),
+    h("span", { class: "title-hand hand" }, String(first.getFullYear())),
+    h("div", { class: "cal-nav" },
+      h("button", { class: "icon-btn cal-prev", "aria-label": "החודש הקודם", onclick: () => shiftMonth(-1) }, icon("chevron")),
+      h("button", { class: "icon-btn", "aria-label": "החודש הבא", onclick: () => shiftMonth(1) }, icon("chevron"))),
+    h("div", { class: "cal-sub" },
+      heb ? h("span", { class: "cal-heb" }, heb) : null,
+      thisMonth ? null : h("button", { class: "cal-today", onclick: () => backToToday(now) }, `חזרה ל${monthName.format(now)}`)));
+
+  // The day picked: its notes, on a notebook page under the month.
+  const diff = dayDiff(sel, now);
+  const items = byDay.get(S.cal.day) || [];
+  const head = dayTitle(sel, now);
+  const dayPage = items.length
+    ? notebook([{ title: head, items, when: "time" }], now)
+    : h("section", { class: "notebook" },
+      h("h2", { class: "nb-head" }, h("span", { class: "hand" }, head)),
+      h("p", { class: "nb-empty hand" }, diff < 0 ? "לא היה כלום ביום הזה" : "אין משימות ביום הזה"));
+
+  // Notes with no day: by place, and whenever.
+  const g = groupReminders(now);
+  const undated = notebook([
+    { title: "לפי מקום", items: g.places },
+    { title: "מתי שיתאפשר", items: g.undated },
+  ], now);
+
+  v.replaceChildren(...[
+    navBar({ title: `${monthName.format(first)} ${first.getFullYear()}`, lead: backBtn("היום", () => switchTab("home")) }),
+    title,
+    monthPage(first, S.cal.day, byDay, now),
+    dayPage,
+    undated ? h("h2", { class: "fridge-label cal-undated", id: "cal-undated" }, icon("tray"), "בלי תאריך") : null,
+    undated,
+  ].filter(Boolean));
+  S.cal.slide = null;
+  observeTitle(v);
+}
+
+/** Back to this month and today, without leaving the calendar. */
+function backToToday(now) {
+  S.cal = { month: monthOf(now), day: dayKey(now), slide: keyDate(S.cal.month) > now ? "prev" : "next" };
+  repaintCalendar();
 }
 
 // ============================================================ drawers (categories)
