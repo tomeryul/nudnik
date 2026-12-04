@@ -962,45 +962,49 @@ export async function readCommands(
 const PROGRESS_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["done", "status", "next_local"],
+  required: ["done", "status", "said_when", "next_local"],
   properties: {
     done: { type: "boolean" },
     status: nullable({ type: "string" }),
+    said_when: { type: "boolean" },
     next_local: nullable({ type: "string", description: "YYYY-MM-DDTHH:mm, or null to keep the reminder's own time" }),
   },
 };
 
-export const PROGRESS_SYSTEM = `You keep one reminder up to date for "נודניק" (Nudnik), a Hebrew reminders app that nags with notifications until a reminder is marked done. The user tapped the reminder's notification and said, in their own words (often dictated, with typos), how it is going. Answer with three fields.
+export const PROGRESS_SYSTEM = `You keep one reminder up to date for "נודניק" (Nudnik), a Hebrew reminders app that nags with notifications until a reminder is marked done. The user tapped the reminder's notification and said, in their own words (often dictated, with typos), how it is going. Answer with four fields.
 
 # done
-true only when the user says the whole task is finished: "סיימתי", "בוצע", "שילמתי", "נשלח", "הכל מוכן", "עשיתי את זה". Part of it, "כמעט", "התחלתי", "באמצע" → false.
+true only when the user says the whole task is finished: "סיימתי", "בוצע", "שילמתי", "נשלח", "דיברנו", "הכל מוכן". Part of it, "כמעט", "התחלתי", "באמצע" → false. A task with several parts is done only when all of them are.
 
 # status
-One short Hebrew line that the next notifications will show: where the task stands now, mostly what is left. Like "נשאר להתקשר לרואה החשבון", "חצי מהדוח מוכן · נשאר הסיכום", "מחכה לתשובה מהבנק".
-- Up to 60 characters, no period at the end, only what the user said (no new facts).
-- Not addressed to anyone and no gendered verbs: "נשאר…", "מחכה ל…", "… מוכן"; never "עשית", "תסיים", "סיימתי".
-- Earlier updates are listed: keep what is still true from them.
+One short Hebrew line that the next notifications will show: where the task stands now, written as a state, not as the user's sentence.
+- What is left, when the user said it: "נשאר רק הסיכום", "נשאר לשלוח לדני קבלה". Otherwise what was done, or what it waits for: "חצי מהדוח מוכן", "הרישיון והביטוח מוכנים", "מחכה לתשובה מהבנק", "אין מענה בביטוח".
+- Only facts from the update and the earlier updates. Never guess a next step the user didn't say.
+- Up to 50 characters, no period at the end. No "I" or "you" verbs: "חצי מוכן", not "עשיתי חצי" or "עשית חצי".
+- Keep what is still true from the earlier updates, when listed.
 - null when done.
+
+# said_when
+true when the update says when to go on: "בערב", "מחר", "בעוד שעה", "ביום ראשון", "לשני בעשר", "אחרי הצהריים".
 
 # next_local
 When to remind next, local "YYYY-MM-DDTHH:mm" read from NOW and the calendar, later than NOW.
-- The user said when: use it. "בעוד שעה" = NOW + 60 minutes; "בעוד חצי שעה" = NOW + 30; "בצהריים" = 13:00; "אחרי הצהריים" = 16:00; "בערב" = 19:00; "בלילה" = 21:00; "בבוקר" and "מחר" = 09:00 (tomorrow, when today's has passed); a weekday = the next such day at 09:00; "בשבוע הבא" = the day marked השבוע הבא at 09:00.
-- The user didn't say when: pick what fits the update.
+- said_when: that time. "בעוד שעה" = NOW + 60 minutes; "בעוד חצי שעה" = NOW + 30; "בצהריים" = 13:00; "אחרי הצהריים" = 16:00; "בערב" = 19:00; "בלילה" = 21:00; "בבוקר" and "מחר" = 09:00 (tomorrow, when today's has passed); a weekday = the next such day, at the hour said or 09:00; "בשבוע הבא" = the day marked השבוע הבא at 09:00.
+- Otherwise pick what fits the update:
   - Still working on it, more to do today → NOW + 2 hours.
   - Almost done → NOW + 1 hour.
-  - Waiting for someone else (a reply, a call back, a delivery, a signature) → tomorrow at 10:00.
+  - Waiting for someone else (a reply, a call back, a delivery) → tomorrow at 10:00.
   - Couldn't get to it, no time today → tomorrow at 09:00.
-  - The reminder's own time is still ahead and the update doesn't move it (getting ready early) → null: it stays.
-- A time you pick yourself must be outside the quiet hours: move it to when they end. A time the user said stays as said.
+  - The reminder's own time is still ahead and the update doesn't change when → null: it stays.
 - null when done.
 
 # Examples
-NOW: 2026-12-04 15:20, Friday. Quiet hours 22:30–07:30. Reminder "לסיים את הדוח לרו״ח", time 2026-12-04 10:00 (passed).
-- "עשיתי חצי נשאר רק הסיכום אמשיך בערב" → false, "חצי מהדוח מוכן · נשאר הסיכום", 2026-12-04T19:00
-- "שלחתי לו הכל" → true, null, null
-- "מחכה שיחזור אליי עם המספרים" → false, "מחכה למספרים מהרו״ח", 2026-12-05T10:00
-- "התחלתי" → false, "רוב הדוח עוד לא מוכן", 2026-12-04T17:20
-NOW: 2026-12-04 21:40, same reminder. "עוד קצת ואני גומר" → false, "כמעט מוכן", 2026-12-04T22:40 would be in the quiet hours → 2026-12-05T07:30`;
+NOW: 2026-12-04 15:20, Friday. Reminder "לסיים את הדוח לרו״ח", time 2026-12-04 10:00 (passed).
+- "עשיתי חצי נשאר רק הסיכום אמשיך בערב" → false, "חצי מהדוח מוכן · נשאר הסיכום", true, 2026-12-04T19:00
+- "שלחתי לו הכל" → true, null, false, null
+- "מחכה שיחזור אליי עם המספרים" → false, "מחכה למספרים מהרו״ח", false, 2026-12-05T10:00
+- "התחלתי" → false, "רוב הדוח עוד לא מוכן", false, 2026-12-04T17:20
+Reminder "טסט לאוטו", time 2026-12-06 10:00 (still ahead). "הכנתי את הרישיון" → false, "הרישיון מוכן", false, null`;
 
 export interface ProgressReminder {
   title: string;
@@ -1017,6 +1021,20 @@ export interface ProgressAnswer {
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const hm = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+
+/**
+ * A time that falls in the quiet hours moves to when they end ("22:40" → "07:30"
+ * the next morning). For times Claude picked; a time the user asked for stays.
+ */
+export function outOfQuiet(local: string, quiet: { from: string; to: string } | null | undefined): string {
+  if (!quiet || quiet.from === quiet.to) return local;
+  const m = hm(local.slice(11)), f = hm(quiet.from), t = hm(quiet.to);
+  const inside = f < t ? m >= f && m < t : m >= f || m < t;
+  if (!inside) return local;
+  const date = local.slice(0, 10);
+  return `${f > t && m >= f ? addDays(date, 1) : date}T${quiet.to}`;
+}
 
 /**
  * Reads one progress update about one reminder. The answer's next_local is later
@@ -1029,7 +1047,7 @@ export async function readProgress(
   r: ProgressReminder,
   opts: { quiet?: { from: string; to: string } | null; effort?: Effort; system?: string; meter?: Meter } = {},
 ): Promise<ProgressAnswer & { usage: AiUsage | null }> {
-  let data: Partial<ProgressAnswer>;
+  let data: Partial<ProgressAnswer> & { said_when?: boolean };
   let usage: AiUsage | null = null;
   if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
     const m = await fakeModule();
@@ -1042,7 +1060,6 @@ export async function readProgress(
       : "none";
     const lines = [
       describeNow(week),
-      `Quiet hours: ${opts.quiet ? `${opts.quiet.from}–${opts.quiet.to}` : "none"}`,
       "",
       `Reminder: "${r.title}"`,
       `Its time: ${when}`,
@@ -1055,7 +1072,7 @@ export async function readProgress(
       "",
       `The user's update:\n"""\n${text}\n"""`,
     ];
-    const out = await callJson<ProgressAnswer>({
+    const out = await callJson<ProgressAnswer & { said_when?: boolean }>({
       system: opts.system ?? PROGRESS_SYSTEM,
       user: lines.filter((l) => l !== null).join("\n"),
       schema: PROGRESS_SCHEMA,
@@ -1070,9 +1087,11 @@ export async function readProgress(
   const status = !done && typeof data.status === "string" && data.status.trim()
     ? clip(data.status.trim().replace(/[.。]+$/u, ""), 120)
     : null;
-  const next = !done && typeof data.next_local === "string" && LOCAL_RE.test(data.next_local) && data.next_local > now.local
+  const picked = !done && typeof data.next_local === "string" && LOCAL_RE.test(data.next_local) && data.next_local > now.local
     ? data.next_local
     : null;
+  // Claude's own pick keeps out of the quiet hours (the first notification at a new time ignores them).
+  const next = picked && !data.said_when ? outOfQuiet(picked, opts.quiet) : picked;
   return { done, status, next_local: next, usage };
 }
 

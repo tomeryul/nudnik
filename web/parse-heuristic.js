@@ -247,5 +247,5 @@ export function heuristicProgress(text, reminder, nowLocal) {
   if (next && next <= now) next = new Date(next.getTime() + 864e5);
   const left = /נשאר(?:ה|ו)?\s+(?:לי\s+)?(?:רק\s+)?([^,.]+)/.exec(t);
   const status = left ? `נשאר ${left[1].trim()}`.slice(0, 60) : t.split(/[,.]/)[0].slice(0, 60);
-  return { done: false, status, next_local: next ? toLocal(next) : null };
+  return { done: false, status, said_when: Boolean(next) && !/מחכה/.test(t), next_local: next ? toLocal(next) : null };
 }

@@ -20,7 +20,7 @@ const check = (ok: boolean, msg: string, got?: unknown) => {
 
 // ---- a fake Claude: a progress call gets the next scripted answer (and its prompt is kept);
 // any other call gets an empty, valid object for its schema.
-const answers: ({ done: boolean; status: string | null; next_local: string | null } | "fail")[] = [];
+const answers: ({ done: boolean; status: string | null; next_local: string | null; said_when?: boolean } | "fail")[] = [];
 const prompts: { system: string; user: string; effort: string }[] = [];
 const empty = (schema: any): unknown => {
   if (schema?.anyOf) return null;
@@ -71,6 +71,7 @@ Deno.env.delete("CLAUDE_MODEL");
 Deno.env.delete("CLAUDE_PROGRESS_EFFORT");
 const { handle, nagBody, defaultNext } = await import("../supabase/functions/nudnik/app.ts");
 const { closedMessage } = await import("../supabase/functions/nudnik/telegram.ts");
+const { outOfQuiet } = await import("../supabase/functions/nudnik/ai.ts");
 const { localDateTimeStr, zonedToUtc } = await import("../supabase/functions/nudnik/time.ts");
 
 const tz = "Asia/Jerusalem";
@@ -105,6 +106,12 @@ check(local(defaultNext(new Date("2026-12-04T19:40:00Z"), tz, { enabled: true, f
   "default next that falls in the quiet hours waits for the morning");
 check(iso(defaultNext(new Date("2026-12-04T19:40:00Z"), tz, { enabled: false, from: "22:30", to: "07:30" })) === "2026-12-04T21:40:00.000Z",
   "…unless quiet hours are off");
+const Q = { from: "22:30", to: "07:30" };
+check(outOfQuiet("2026-12-04T22:40", Q) === "2026-12-05T07:30", "a pick late at night moves to the morning");
+check(outOfQuiet("2026-12-05T06:00", Q) === "2026-12-05T07:30", "a pick before the quiet hours end moves to when they end");
+check(outOfQuiet("2026-12-04T19:00", Q) === "2026-12-04T19:00" && outOfQuiet("2026-12-04T22:40", null) === "2026-12-04T22:40",
+  "outside the quiet hours (or with none) it stays");
+check(outOfQuiet("2026-12-04T14:00", { from: "13:00", to: "16:00" }) === "2026-12-04T16:00", "a daytime quiet window works too");
 const id0 = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const pm = closedMessage("לסיים <דוח>", "💼", { until: new Date("2026-12-04T17:00:00Z"), tz, progress: "נשאר הסיכום" }, at, id0);
 check(pm.text === "📝 <b>💼 לסיים &lt;דוח&gt;</b>\nנשאר הסיכום\n<i>⏰ אזכיר היום ב-19:00</i>", "Telegram message after an update", pm.text);
@@ -142,8 +149,8 @@ check(row.progress_log.length === 1 && row.progress_log[0].said === "עשיתי 
 let p = prompts.at(-1)!;
 check(p.user.includes('Reminder: "לסיים את הדוח לרו״ח"') && p.user.includes("(passed)") && p.user.includes("Notes: בתיק הכחול"),
   "Claude sees the reminder, that its time passed, and its notes", p.user);
-check(p.user.includes("Quiet hours: none") && p.user.includes("עשיתי חצי, נשאר רק הסיכום") && !p.user.includes("Earlier updates"),
-  "…the quiet hours and the words, and no earlier updates yet", p.user);
+check(p.user.includes("עשיתי חצי, נשאר רק הסיכום") && !p.user.includes("Earlier updates"),
+  "…the words, and no earlier updates yet", p.user);
 check(p.effort === "medium", "medium effort by default", p.effort);
 check((p.user.match(/^- \d{4}-\d{2}-\d{2} /gm) ?? []).length === 9, "a week and a bit of calendar, not two", p.user);
 const usage = await sql`select kind, input_tokens, output_tokens from nudnik.ai_usage where user_id = ${userId}`;
@@ -214,11 +221,19 @@ check(res.data.kept === true && iso(res.data.reminder.due_at) === iso(test.due_a
 check(/^📝 הרישיון מוכן\n⏰ אזכיר מחר ב-/.test(res.data.reply), "…and the answer says when it comes", res.data.reply);
 check(prompts.at(-1)!.user.includes("(still ahead)"), "Claude is told its time is ahead", prompts.at(-1)!.user);
 
-// 7. The quiet hours reach Claude when they're on.
+// 7. A time Claude picked keeps out of the quiet hours; a time the user asked for stays.
 await api("/settings", "PUT", { settings: { quiet: { enabled: true, from: "23:00", to: "06:45" } } });
-answers.push({ done: false, status: null, next_local: null });
-await api(`/reminders/${test.id}/progress`, "POST", { text: "עוד לא" });
-check(prompts.at(-1)!.user.includes("Quiet hours: 23:00–06:45"), "quiet hours are in the prompt", prompts.at(-1)!.user);
+const day = laterLocal(24).slice(0, 10);
+const night = `${day}T23:30`;
+const morning = local(new Date(zonedToUtc(`${day}T12:00`, tz).getTime() + 86_400_000)).slice(0, 10) + "T06:45";
+const late = await make({ title: "לסדר את הארון", due_at: iso(minutes(-10)) });
+answers.push({ done: false, status: null, next_local: night, said_when: false });
+res = await api(`/reminders/${late.id}/progress`, "POST", { text: "כמעט" });
+check(local(new Date(res.data.reminder.due_at)) === morning, "Claude's pick in the quiet hours waits for the morning", res.data.reminder.due_at);
+answers.push({ done: false, status: null, next_local: night, said_when: true });
+res = await api(`/reminders/${late.id}/progress`, "POST", { text: "תזכיר לי מחר ב-23:30" });
+check(local(new Date(res.data.reminder.due_at)) === night, "a time the user asked for stays, even in the quiet hours", res.data.reminder.due_at);
+check(!prompts.at(-1)!.user.includes("Quiet"), "the quiet hours are not sent to Claude (the code handles them)");
 await api("/settings", "PUT", { settings: { quiet: { enabled: false } } });
 
 // ---------------------------------------------------------------- Telegram: a reply to the reminder's message
