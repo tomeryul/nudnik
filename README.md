@@ -13,6 +13,7 @@
   כינויים קצרים (c1, r1) במקום מזהים ארוכים, ושעה שכבר עברה היום עוברת למחר.
 - **הנודניק**: `pg_cron` קורא ל-`/tick` כל דקה. כשמגיע הזמן נשלחת התראה, ואז שוב כל 10 דקות (ניתן לשינוי לכל תזכורת)
   עד שמסמנים בוצע. בשעות השקט (ברירת מחדל 22:30–07:30) ההצקות החוזרות מחכות לבוקר, ובבוקר מגיע סיכום יומי.
+- **הסלמה**: פתק שמתעלמים ממנו מגיע גם מבוט טלגרם, עם כפתורי ✓ בוצע ודחייה, ובסוף גם שיחה בטלגרם (פירוט למטה).
 
 ## מבנה
 
@@ -24,8 +25,8 @@ web/                      האפליקציה (HTML/CSS/JS בלי build)
   mock-api.js             מצב הדגמה מקומי (?demo)
   parse-heuristic.js      פענוח בסיסי בלי Claude (למצב הדגמה ולפיתוח)
 supabase/
-  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים
-  functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), push.ts, time.ts, db.ts
+  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם
+  functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), telegram.ts, call.ts, push.ts, time.ts, db.ts
 dev/                      שרת פיתוח מקומי (Deno + Postgres)
 tests/                    בדיקות זמן ובדיקת Web Push מקצה לקצה
 tools/make-icons.mjs      יצירת האייקונים
@@ -68,6 +69,34 @@ tools/make-icons.mjs      יצירת האייקונים
 - `PATCH /reminders/:id` עם `heads_up`: אחד מה-leads, `"auto"` (ש-Claude יחליט מחר) או `"off"`. כשהשעה של התזכורת זזה, ההתראה המוקדמת זזה איתה באותו מרחק,
   ואם הוא כבר לא אפשרי היא חוזרת לבדיקה.
 - בהגדרות יש מתג "תזכורת מוקדמת" (`settings.heads_up.enabled`) שעוצר גם את הבדיקה וגם את השליחה.
+
+## הסלמה לטלגרם
+
+באייפון, התראת ווב לא מציגה כפתורים ולא מצלצלת במצב שקט או בריכוז. לכן פתק שמתעלמים ממנו נשלח גם מבוט טלגרם
+של בעל החשבון, וההודעה שם מגיעה עם ✓ בוצע, "עוד 10 דק׳", "עוד שעה" ו"מחר ב-09:00", שפועלים ישר על השרת.
+
+- **הגדרה מהאפליקציה** (הגדרות ← כשמתעלמים ← טלגרם): יוצרים בוט אצל @BotFather ומדביקים את הטוקן.
+  השרת בודק אותו (`getMe`), מכוון את ה-webhook של הבוט ל-`/telegram/webhook` עם סוד אקראי, ושומר את הטוקן והסוד ב-`nudnik.config`
+  (כמו מפתחות ה-VAPID). אחר כך "פתיחה בטלגרם" פותח `t.me/<bot>?start=<קוד>` עם קוד חד פעמי לחצי שעה (נשמר רק ה-SHA-256 שלו),
+  ולחיצה על Start מחברת את הצ׳אט לחשבון (`nudnik.telegram_links`). רק מי שחיבר את הבוט יכול להחליף או להסיר אותו.
+- **מתי** (`settings.escalate`): `ignored_nags` סופר התראות מאז הפעם האחרונה שסימנו בוצע, דחו או שינו זמן. כשהוא מגיע ל-`after`
+  (ברירת מחדל 2), כל הצקה נשלחת גם לטלגרם. `only_high` מגביל לפתקים דחופים (‼︎). שעות השקט חלות גם כאן.
+- **הודעה אחת חיה לכל פתק**: לפני הודעה חדשה הקודמת נמחקת (או מאבדת את הכפתורים אם עברו 48 שעות), אז כל הסלמה מצלצלת והצ׳אט נשאר נקי.
+  כשמסמנים או דוחים, בטלגרם או באפליקציה, ההודעה מתעדכנת ל"בוצע" או "נדחה ל…" בלי כפתורים.
+- **גם ערוץ קלט**: טקסט, הודעה מועברת או צילום מסך שנשלחים לבוט נשמרים כפתק (כמו בקיצור הדרך, `source = 'telegram'`).
+  `/list` מראה מה באיחור או להיום, כל פתק עם הכפתורים שלו.
+- משתמש שחסם את הבוט מנותק אוטומטית. בבדיקות, `NUDNIK_TELEGRAM_API` מפנה לשרת טלגרם מזויף (`tests/telegram_test.ts`),
+  ו-`NUDNIK_PUBLIC_URL` קובע את כתובת ה-webhook (ברירת מחדל: `SUPABASE_URL` + `/functions/v1/nudnik`).
+
+### שיחה בטלגרם (CallMeBot)
+
+השלב האחרון: אם גם אחרי `settings.escalate.call.after` התראות (ברירת מחדל 4) לא הגיבו, [CallMeBot](https://www.callmebot.com/telegram-call-api/)
+(שירות חינמי לשימוש אישי) מתקשר בטלגרם ל-`call.user` (‎@username‎ או מספר טלפון) ומקריא את הכותרת פעמיים בעברית (`he-IL-Standard-A`).
+- אישור חד פעמי: שולחים `/start` ל-@CallMeBot_txtbot. אין מפתחות בשרת.
+- השיחה חד כיוונית: בוצע ודחייה נשארים בכפתורים של הודעת הטלגרם ובאפליקציה. אם לא עונים, CallMeBot שולח הודעה (`cc=missed`).
+- שיחה אחת לכל סבב של התעלמות (`reminders.called_at`, מתאפס כשמסמנים, דוחים או משנים זמן), ועד `NUDNIK_CALLS_PER_DAY` ביום (ברירת מחדל 6).
+- CallMeBot מקבל רק את כותרת הפתק. לפי CallMeBot, באייפון השיחה מצלצלת אבל טלגרם לפעמים לא משמיע את הקול.
+- בבדיקות `NUDNIK_CALLMEBOT_API` מפנה לשרת מזויף (`tests/call_test.ts`). `NUDNIK_CALL_VOICE` מחליף את הקול.
 
 ## חשבון ומכשירים
 
@@ -150,7 +179,7 @@ tools/make-icons.mjs      יצירת האייקונים
 ```sh
 createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema.sql -f supabase/migrations/0003_nudnik_share.sql \
   -f supabase/migrations/0004_nudnik_heads_up.sql -f supabase/migrations/0005_nudnik_repeat_places.sql \
-  -f supabase/migrations/0006_nudnik_partners.sql
+  -f supabase/migrations/0006_nudnik_partners.sql -f supabase/migrations/0007_nudnik_escalation.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 deno test -A tests/     # בדיקות
 NUDNIK_ALLOW_ANY_PUSH_ENDPOINT=1 ./dev/run.sh & deno run -A tests/partner_test.ts   # נודניק לשניים עם שני טלפונים מדומים (מוחק את המשתמשים בבסיס המקומי)

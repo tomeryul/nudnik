@@ -814,6 +814,17 @@ a.row:active, button.row:active { background: var(--fill); }
 .row-chevron { display: grid; place-items: center; color: var(--ink-3); font-size: 15px; flex: none; }
 .en { white-space: nowrap; }
 
+/* ------------------------------------------------------------ Telegram setup sheet */
+a.btn { text-decoration: none; }
+.tg-token { display: grid; gap: 12px; }
+.tg-token .list-footer { margin-block-start: -4px; }
+.tg-ready { margin-inline: 6px; }
+.tg-input {
+  flex: 0 1 55%; min-inline-size: 0; border: 0; background: transparent; color: var(--ink-2);
+  font: inherit; font-size: 16px; text-align: left; direction: ltr; padding: 0; outline: none;
+}
+.tg-input::placeholder { color: var(--ink-3); }
+
 /* ------------------------------------------------------------ נודניק לשניים */
 .who-tag { display: inline-flex; align-items: center; gap: 3px; color: var(--c-pink); font-weight: 700; white-space: nowrap; }
 .who-tag svg { font-size: 12px; }
