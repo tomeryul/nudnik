@@ -25,7 +25,7 @@ web/                      האפליקציה (HTML/CSS/JS בלי build)
   mock-api.js             מצב הדגמה מקומי (?demo)
   parse-heuristic.js      פענוח בסיסי בלי Claude (למצב הדגמה ולפיתוח)
 supabase/
-  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם, 0008 ספירת טוקנים
+  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם, 0008 ספירת טוקנים, 0009 מה התקדם
   functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), telegram.ts, call.ts, push.ts, time.ts, db.ts
 dev/                      שרת פיתוח מקומי (Deno + Postgres)
 tests/                    בדיקות זמן ובדיקת Web Push מקצה לקצה
@@ -42,6 +42,7 @@ tools/make-icons.mjs      יצירת האייקונים
 | `CLAUDE_PARSE_EFFORT` / `CLAUDE_ORGANIZE_EFFORT` | לא | ברירות מחדל `medium` / `medium` |
 | `CLAUDE_CHAT_EFFORT` | לא | מאמץ לשיחה שלמה, ברירת מחדל `low` (מוצא אותן משימות כמו `medium` בערך בחצי מהזמן) |
 | `CLAUDE_CHAT_THINKING` | לא | `off` מכבה את החשיבה בשיחות: פי 3 מהר יותר, אבל התוצאות לא יציבות |
+| `CLAUDE_PROGRESS_EFFORT` | לא | מאמץ לעדכון "מה התקדם?", ברירת מחדל `low` (צדק כמו `medium` על 22 עדכונים, פי 2 מהר יותר) |
 | `CLAUDE_HEADS_UP_EFFORT` | לא | מאמץ לבדיקה היומית של התזכורות המוקדמות, ברירת מחדל `medium` (ב-`low` היא מפספסת מה שתזכורת אחרת כבר מכסה) |
 | `NUDNIK_AI_DAILY_LIMIT` | לא | תקרת קריאות ל-Claude ביום, ברירת מחדל 300 |
 
@@ -95,6 +96,23 @@ tools/make-icons.mjs      יצירת האייקונים
 - `PATCH /reminders/:id` עם `heads_up`: אחד מה-leads, `"auto"` (ש-Claude יחליט מחר) או `"off"`. כשהשעה של התזכורת זזה, ההתראה המוקדמת זזה איתה באותו מרחק,
   ואם הוא כבר לא אפשרי היא חוזרת לבדיקה.
 - בהגדרות יש מתג "תזכורת מוקדמת" (`settings.heads_up.enabled`) שעוצר גם את הבדיקה וגם את השליחה.
+
+## מה התקדם? (עדכון מתוך ההתראה)
+
+באייפון, להתראה של אפליקציה ממסך הבית אין כפתורים ואין שדה תשובה (גם בלחיצה ארוכה), אז לחיצה על התראה של תזכורת
+(או של תזכורת מוקדמת) פותחת ישר את "מה התקדם?": כותבים או מכתיבים במקלדת ("עשיתי חצי, נשאר רק הסיכום. אמשיך בערב"),
+ו-Claude מסמן בוצע, או כותב שורה קצרה של איפה זה עומד וקובע מתי להזכיר שוב. את השעה אפשר לשנות מיד במסך התוצאה.
+- `POST /reminders/:id/progress` `{text}`: קריאה קטנה אחת ל-Claude על תזכורת אחת (`readProgress` ב-`ai.ts`): שבוע של לוח, הכותרת, ההערות,
+  ושלושת העדכונים האחרונים. בערך 1,900 טוקנים נכנסים ו-50 יוצאים (כ-0.02 סנט לעדכון), בערך שנייה.
+- התשובה: `done`, `status` (שורה במצב, לא במשפט של המשתמש), `said_when` (האם נאמר מתי) ו-`next_local`.
+  שעה ש-Claude בחר בעצמו לא נופלת בשעות השקט (`outOfQuiet` מעביר אותה לסוף השקט); שעה שהמשתמש ביקש נשארת.
+- תזכורת חד-פעמית עוברת לשעה החדשה, תזכורת חוזרת נדחית (`snooze_until`) כדי שהסדרה תשמור על הימים שלה,
+  ותזכורת שהזמן שלה עוד לפנינו נשארת כשהעדכון לא משנה אותו. בלי שעה ובלי Claude: בעוד שעתיים (`defaultNext`).
+- נשמר ב-`reminders.progress` (השורה), `progress_at` ו-`progress_log` (8 העדכונים האחרונים). ההתראות הבאות מוסיפות `📝 <השורה>`,
+  וכך גם ההודעה בטלגרם. בלי Claude (תקלה או תקרה יומית) המילים נשמרות כמו שהן.
+- **בטלגרם**: תשובה להודעה של תזכורת (גם מההתראה של טלגרם באייפון, שם יש שדה תשובה) עוברת אותו דבר.
+  ההודעה מתעדכנת לשורה החדשה עם ✓, ונשארת ההודעה של התזכורת, אז אפשר לענות לה שוב.
+- `tests/progress_test.ts` בודק את כל זה מול Claude וטלגרם מדומים. בדיקת ההוראות מול המודל האמיתי: `/ai-check` עם `"mode": "progress"`.
 
 ## הסלמה לטלגרם
 
@@ -205,7 +223,8 @@ tools/make-icons.mjs      יצירת האייקונים
 ```sh
 createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema.sql -f supabase/migrations/0003_nudnik_share.sql \
   -f supabase/migrations/0004_nudnik_heads_up.sql -f supabase/migrations/0005_nudnik_repeat_places.sql \
-  -f supabase/migrations/0006_nudnik_partners.sql -f supabase/migrations/0007_nudnik_escalation.sql
+  -f supabase/migrations/0006_nudnik_partners.sql -f supabase/migrations/0007_nudnik_escalation.sql \
+  -f supabase/migrations/0008_nudnik_ai_usage.sql -f supabase/migrations/0009_nudnik_progress.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 deno test -A tests/     # בדיקות
 NUDNIK_ALLOW_ANY_PUSH_ENDPOINT=1 ./dev/run.sh & deno run -A tests/partner_test.ts   # נודניק לשניים עם שני טלפונים מדומים (מוחק את המשתמשים בבסיס המקומי)
@@ -222,6 +241,7 @@ NUDNIK_ALLOW_ANY_PUSH_ENDPOINT=1 ./dev/run.sh & deno run -A tests/partner_test.t
 לשיחה שלמה: `"chat": true`, ואופציונלית `chat_system` (נוסח חדש של הוראות השיחה) ו-`"thinking": false`. התשובה מגיעה בזרם, כמו באפליקציה.
 לתזכורת מוקדמת: `{"mode": "heads_up", "now_local": "2026-12-03T06:05", "reminders": [{"id", "title", "notes", "category", "due_local"}], "context": [{"title", "due_local"}]}`,
 גם כאן עם `system` ו-`effort` אופציונליים. התשובה היא `decisions`: לכל תזכורת `lead` (או `null`), `note` ו-`reason`.
+ל"מה התקדם?": `{"mode": "progress", "text": "עשיתי חצי", "now_local": "...", "reminder": {"title", "notes", "due_local", "repeat", "log": [{"at_local", "said", "status"}]}, "quiet": {"from", "to"}}`.
 בפתק, `"needs": "all"` שולח את כל החוקים האופציונליים (חזרה, חגים, מקום, נדנוד) גם כשהפתק לא מזכיר אותם, להשוואה,
 ו-`"thinking": false` מריץ בלי חשיבה (גם `CLAUDE_PARSE_THINKING=off` בפונקציה). במצב `command` התשובה כוללת גם `mentioned`:
 כמה מהתזכורות שנשלחו חולקות מילה עם ההודעה (באפליקציה, 0 פירושו שהקורא לא נקרא בכלל).
