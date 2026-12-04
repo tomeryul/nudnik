@@ -252,7 +252,15 @@ let pageAt = null;
 export function openSheet(dialog) {
   if (!document.querySelector("dialog.sheet[open]")) pageAt = { y: scrollY, view: document.querySelector(".view.active") };
   document.querySelectorAll("dialog.sheet[open]").forEach((d) => d !== dialog && d.close());
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    dialog.showModal();
+    // showModal() focuses the first button, the ✕, and a sheet opened from a
+    // notification then shows it ringed. The sheet itself takes the focus instead.
+    if (document.activeElement?.closest?.(".sheet-head")) {
+      dialog.tabIndex = -1;
+      dialog.focus({ preventScroll: true });
+    }
+  }
   document.documentElement.style.overflow = "hidden";
 }
 export function closeSheet(dialog) {
@@ -263,6 +271,8 @@ export function closeSheet(dialog) {
     scrollTo(0, pageAt.y);
   }
   pageAt = null;
+  // The page under the sheet wasn't redrawn while it was open (times, what's overdue).
+  setTimeout(() => dispatchEvent(new Event("sheets-closed")), 0);
 }
 
 /**
@@ -335,6 +345,29 @@ export function pickerInput(props, { onPick, onDone }) {
   input.addEventListener("change", pick);
   input.addEventListener("blur", settle);
   return input;
+}
+
+/**
+ * A textarea that grows with its text instead of hiding the end of it. `oneLine`
+ * (a title): Return closes the keyboard, and a pasted line break becomes a space.
+ */
+export function growing(ta, { oneLine = false } = {}) {
+  const fit = () => {
+    if (!ta.isConnected || !ta.offsetParent) return; // not on screen yet: nothing to measure
+    ta.style.blockSize = "auto";
+    ta.style.blockSize = `${ta.scrollHeight}px`;
+  };
+  ta.addEventListener("input", () => {
+    if (oneLine && /\n/.test(ta.value)) ta.value = ta.value.replace(/\s*\n+\s*/g, " ");
+    fit();
+  });
+  if (oneLine) {
+    ta.rows = 1;
+    ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); ta.blur(); } });
+  }
+  requestAnimationFrame(fit);
+  document.fonts?.ready.then(fit); // the handwriting font may come in later, wider
+  return ta;
 }
 
 /** Wrap a native <select> or <input> in an iOS-style value label it fully covers. */
