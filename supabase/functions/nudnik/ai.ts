@@ -166,11 +166,15 @@ const NAG_CUE = new RegExp(
   "u",
 );
 
-/** Which optional rules a note may need, read from its words. A picture may hold anything but a place. */
+/**
+ * Which optional rules a note may need, read from its words. A shared picture can't
+ * be read here, so it also gets the repeat rules (a weekly class, a monthly bill);
+ * the holiday list (about 1,000 tokens with its rules) only when its text names one.
+ */
 export function noteNeeds(text: string, image = false): NoteNeeds {
   return {
     repeat: image || REPEAT_CUE.test(text),
-    hebrew: image || HEBREW_CUE.test(text),
+    hebrew: HEBREW_CUE.test(text),
     place: PLACE_CUE.test(text),
     nag: NAG_CUE.test(text),
   };
@@ -311,7 +315,7 @@ Categories are the folders the user browses.
 Exactly 4 notification lines, sent one after another while the user ignores the reminder: (1) a friendly nudge, (2) a gentle reminder, (3) cheeky and persistent, (4) a funny, over-the-top nudnik who won't give up.
 - In the note's language, at most 70 characters, about this specific task (who, what, why it matters), at most one emoji each, not just the title again. Warm and playful, never rude, guilt-tripping or passive-aggressive.
 - The app doesn't know the user's gender, so never address the user with a gendered verb or pronoun: no "אתה" / "את", no "תתקשר", "תסיים", "שתאשר", "תעשה", "בוא נ…". Use the infinitive ("רק להתקשר ולסמן בוצע"), the impersonal plural ("מתקשרים?", "סוגרים את זה?"), the task as the subject ("אמא מחכה לטלפון", "החשבון לא ישלם את עצמו") or the nudnik about itself ("אמשיך להזכיר", "אני פה").
-- Fresh lines for every reminder, from its own details; vary them and don't reuse this example, for "להתקשר לאמא": "אמא תשמח לשמוע קול. מתקשרים? 📞" / "עדיין לא דיברנו עם אמא, וזה שתי דקות" / "אמשיך להזכיר עד שאמא תקבל טלפון 😅" / "אמא, טלפון, בוצע. שלוש מילים ואני נעלם"
+- Fresh lines for every reminder, from its own details; vary them and don't reuse this example, for "להחזיר את הספר לספרייה": "הספר מתגעגע למדף בספרייה 📚" / "עדיין לא החזרנו את הספר, וזה בדרך" / "אמשיך להזכיר עד שהספר יחזור למדף 😅" / "ספר, ספרייה, בוצע. שלוש מילים ואני נעלם"
 
 # Worked examples (the reasoning only: always fill every field, with 4 nag_lines each)
 
@@ -731,7 +735,7 @@ export async function parseNote(
     return { reminders, usage: null };
   }
   const cats = categoryHandles(categories);
-  // Only the rules and fields this note may need (a picture: all but place and nag).
+  // Only the rules and fields this note may need (see noteNeeds).
   const needs = opts.needs ?? noteNeeds(text, Boolean(opts.image));
   const head = `${describeNow(now, { holidays: needs.hebrew })}\n\nThe user's existing categories:\n${cats.text}\n\n`;
   const shared = opts.shared || Boolean(opts.image);
@@ -826,10 +830,18 @@ function wordStems(text: string): Set<string> {
   return out;
 }
 
-/** The reminders a message may be about: those that share a word with it. */
+/**
+ * The reminders a message may be about: those that share a word with it. A title's
+ * opening infinitive ("להתקשר", "לקנות") doesn't count: a new note starts with one
+ * too ("להתקשר לאחותי"), while a message about a reminder names its object
+ * ("דיברתי עם אמא", "סיימתי את הכביסה").
+ */
 export function remindersMentioned<T extends { title: string }>(text: string, reminders: T[]): T[] {
   const said = wordStems(text);
-  return reminders.filter((r) => [...wordStems(r.title)].some((s) => said.has(s)));
+  return reminders.filter((r) => {
+    const title = r.title.trim().replace(/^ל[\u05d0-\u05ea]{3,}\s+(?=\S)/u, "");
+    return [...wordStems(title)].some((s) => said.has(s));
+  });
 }
 
 const COMMAND_SCHEMA = {
