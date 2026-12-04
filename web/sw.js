@@ -1,5 +1,5 @@
 // נודניק service worker: offline shell, push notifications, app badge.
-const VERSION = "nudnik-v17";
+const VERSION = "nudnik-v18";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./theme.js", "./config.js", "./app.js", "./ui.js", "./api.js",
   "./mock-api.js", "./parse-heuristic.js", "./voice.js", "./push.js",
@@ -21,13 +21,22 @@ self.addEventListener("activate", (event) => {
 });
 
 // Same-origin GETs: network first (so updates land fast), cache as fallback.
+// The page and its code ask the server every time (a cheap 304 when unchanged):
+// GitHub Pages lets the browser keep files 10 minutes, and a reload right after
+// an update would otherwise get the old code back.
+const CODE = /(?:\/|\.html|\.js|\.css|\.webmanifest)$/;
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   const url = new URL(req.url);
   if (req.method !== "GET" || url.origin !== self.location.origin || url.pathname.includes("/functions/")) return;
+  const fresh = req.mode === "navigate" || CODE.test(url.pathname);
   event.respondWith((async () => {
     try {
-      const res = await fetch(req);
+      // A navigation is fetched by its URL (some browsers refuse to copy a navigate request with
+      // options), and a redirect goes back to the browser as it is, as before.
+      const res = await (!fresh ? fetch(req)
+        : req.mode === "navigate" ? fetch(req.url, { cache: "no-cache", redirect: "manual", credentials: "same-origin" })
+        : fetch(req, { cache: "no-cache" }));
       if (res.ok) {
         const copy = res.clone();
         caches.open(VERSION).then((c) => c.put(req, copy)).catch(() => {});
