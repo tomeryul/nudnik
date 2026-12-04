@@ -174,6 +174,22 @@ await tick();
 check(dekel.inbox[0]?.body === "⏰ הגיע הזמן · ביחד עם תומר" && tomer.inbox[0]?.body === "⏰ הגיע הזמן · ביחד עם דקל",
   "a task for both nags both", [dekel.inbox[0]?.body, tomer.inbox[0]?.body]);
 
+// Early heads-ups follow the doer too.
+const soon = new Date(Date.now() + 26 * 3600_000).toISOString();
+const [gift] = (await ok(tomer, "/reminders", "POST", { items: [{ title: "לקנות מתנה לסבתא", due_at: soon, who: "partner" }] })).reminders;
+const headsUp = sql`heads_up_state = 'set', heads_up_lead = '1', heads_up_at = now() - interval '1 second', heads_up_note = 'לבחור משהו'`;
+await sql`update nudnik.reminders set ${headsUp} where id = ${gift.id}`;
+await sql`update nudnik.reminders set ${headsUp}, due_at = ${soon}, next_nag_at = ${soon} where id = ${bank.id}`;
+await settle();
+dekel.inbox.length = 0;
+tomer.inbox.length = 0;
+await tick();
+const hu = (p: typeof tomer) => p.inbox.filter((m) => m.kind === "heads_up").map((m) => `${m.title} | ${m.body}`).sort();
+check(hu(dekel).length === 2 && hu(dekel).some((b) => b.startsWith("לקנות מתנה לסבתא | 🔔") && b.includes(" · מתומר · לבחור משהו")),
+  "dekel gets the heads-up for the gift tomer handed over, and for the bank", hu(dekel));
+check(hu(tomer).length === 1 && hu(tomer)[0].startsWith("להתקשר לבנק") && hu(tomer)[0].includes("ביחד עם דקל"),
+  "tomer gets only the one for both", hu(tomer));
+
 // The parser (fake AI locally) hands "תזכיר לדקל…" to the partner.
 const parsed = await ok(tomer, "/parse", "POST", { text: "תזכיר לדקל לקנות פרחים מחר בבוקר" });
 check(parsed.items[0]?.who === "partner", "a note for dekel goes to dekel", parsed.items);
