@@ -10,7 +10,8 @@
 //   POST /push/subscribe|unsubscribe|test
 //   PUT  /settings
 //   POST /transcribe             audio -> text (needs OPENAI_API_KEY or GROQ_API_KEY)
-//   POST /tick                   cron: send due nags + morning summaries
+//   POST /tick                   cron: send due nags, early heads-ups and morning summaries,
+//                                and once a day let Claude pick which tasks get a heads-up
 //   POST /ai-check               diagnostics: run the parser/organizer on sample input (cron secret)
 //   POST /share                  iPhone Shortcut (share sheet / Siri): read, sort and save at once
 //   POST/DELETE /share-code      make or switch off the Shortcut's connection code
@@ -20,9 +21,10 @@
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, type Sql } from "./db.ts";
 import {
-  AiError, aiConfigured, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, type ImageType, isAssignee, isEffort, MODEL,
-  NAG_CHOICES, noteForModel, type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT, type ParsedReminder, parseNote,
-  type OrganizePlan, type PartnerNames, type SharedImage,
+  AiError, aiConfigured, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, HEADS_UP_EFFORT, type HeadsUpItem,
+  type ImageType, isAssignee, isEffort, isLead, type Lead, leadLocal, leadsThatFit, MODEL, NAG_CHOICES, noteForModel,
+  type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT, type ParsedReminder, parseNote, type PartnerNames,
+  planHeadsUps, type OrganizePlan, type SharedImage,
 } from "./ai.ts";
 import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
@@ -106,12 +108,14 @@ interface Settings {
   nag_every_min: number;
   quiet: { enabled: boolean; from: string; to: string };
   summary: { enabled: boolean; at: string };
+  heads_up: { enabled: boolean }; // the daily check that adds early heads-ups
 }
 
 const DEFAULT_SETTINGS: Settings = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
+  heads_up: { enabled: true },
 };
 
 function mergeSettings(raw: unknown): Settings {
@@ -126,6 +130,9 @@ function mergeSettings(raw: unknown): Settings {
     summary: {
       enabled: typeof s.summary?.enabled === "boolean" ? s.summary.enabled : DEFAULT_SETTINGS.summary.enabled,
       at: isHm(s.summary?.at) ? s.summary.at : DEFAULT_SETTINGS.summary.at,
+    },
+    heads_up: {
+      enabled: typeof s.heads_up?.enabled === "boolean" ? s.heads_up.enabled : DEFAULT_SETTINGS.heads_up.enabled,
     },
   };
 }
@@ -183,7 +190,8 @@ const REMINDER_COLS = (sql: Sql, viewer: string) =>
       nag_every_min, nag_count, last_nagged_at, next_nag_at, done_at, source, created_at, updated_at,
       user_id = ${viewer} as mine,
       case when together then 'both' when coalesce(assignee_id, user_id) = ${viewer} then 'me' else 'partner' end as who,
-      case when done_by is null then null when done_by = ${viewer} then 'me' else 'partner' end as done_by`;
+      case when done_by is null then null when done_by = ${viewer} then 'me' else 'partner' end as done_by,
+      heads_up_at, heads_up_lead, heads_up_note, heads_up_state`;
 
 /** Reminders `viewer` sees: the ones they made, and the ones their partner handed them or made for both. */
 const VISIBLE_TO = (sql: Sql, viewer: string) => sql`(user_id = ${viewer} or assignee_id = ${viewer})`;
@@ -486,6 +494,27 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
     set.nag_count = 0;
     set.last_nagged_at = null;
   }
+  const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
+  if (b.heads_up !== undefined) {
+    // The user picks how early, removes it (then the daily check leaves this reminder
+    // alone), or hands it back to the daily check ("auto").
+    if (b.heads_up === null || b.heads_up === "off") {
+      Object.assign(set, { heads_up_state: "off", heads_up_at: null });
+    } else if (b.heads_up === "auto") {
+      Object.assign(set, { heads_up_state: null, heads_up_at: null, heads_up_note: null });
+    } else if (isLead(b.heads_up)) {
+      const at = headsUpAt(due, b.heads_up, user.tz, now);
+      if (!at) throw new HttpError(400, "bad_request", "too late for this heads-up");
+      Object.assign(set, { heads_up_state: "set", heads_up_lead: b.heads_up, heads_up_at: at });
+    } else throw new HttpError(400, "bad_request", "unknown heads_up");
+  } else if (set.due_at !== undefined && cur.heads_up_state !== "off") {
+    // The time moved, and the heads-up moves with it. One that no longer fits, or a
+    // reminder that had none, is looked at again by the next daily check.
+    const keep = ["set", "sent"].includes(cur.heads_up_state) && isLead(cur.heads_up_lead)
+      ? headsUpAt(due, cur.heads_up_lead, user.tz, now)
+      : null;
+    Object.assign(set, keep ? { heads_up_state: "set", heads_up_at: keep } : { heads_up_state: null, heads_up_at: null });
+  }
   if (b.done === true && !cur.done_at) {
     set.done_at = now;
     set.next_nag_at = null;
@@ -561,6 +590,13 @@ function reassign(
   if (who === "both") return { assignee_id: other, together: true };
   const doer = who === "me" ? user.id : user.id === owner ? other : owner;
   return doer === owner ? { assignee_id: null, together: false } : { assignee_id: doer, together: false };
+}
+
+/** When a heads-up with this lead goes out for a reminder due at `due`, or null when that time has passed. */
+function headsUpAt(due: Date | null, lead: Lead, tz: string, now: Date): Date | null {
+  if (!due) return null;
+  const at = zonedToUtc(leadLocal(localDateTimeStr(due, tz), lead), tz);
+  return at > now ? at : null;
 }
 
 async function routeDeleteReminder(sql: Sql, user: User, id: string) {
@@ -745,6 +781,7 @@ async function routeSettings(sql: Sql, req: Request, user: User) {
     ...incoming,
     quiet: { ...user.settings.quiet, ...(incoming.quiet ?? {}) },
     summary: { ...user.settings.summary, ...(incoming.summary ?? {}) },
+    heads_up: { ...user.settings.heads_up, ...(incoming.heads_up ?? {}) },
   });
   const tz = isValidTz(b.tz) ? b.tz : user.tz;
   const name = b.name !== undefined ? personName(b.name) ?? user.name : user.name;
@@ -1248,8 +1285,169 @@ export async function runTick(sql: Sql) {
     }
   }
 
+  const headsUps = await sendHeadsUps(sql, now);
   const summaries = await sendSummaries(sql, now);
-  return { nags: due.length, pushes: sent, summaries };
+  // The daily check calls Claude, which can take longer than the cron waits for an answer.
+  const check = dailyHeadsUpCheck(sql, now).catch((e) => {
+    console.error("heads-up check failed:", e);
+    return { error: e instanceof Error ? e.message : String(e) };
+  });
+  const runtime = (globalThis as any).EdgeRuntime;
+  if (runtime?.waitUntil) {
+    runtime.waitUntil(check);
+    return { nags: due.length, pushes: sent, heads_ups: headsUps, summaries, heads_up_check: "background" };
+  }
+  return { nags: due.length, pushes: sent, heads_ups: headsUps, summaries, heads_up_check: await check };
+}
+
+// ---------------------------------------------------------------- early heads-ups
+
+/** Sends the heads-ups whose time came: one quiet notification each, never a nag. */
+async function sendHeadsUps(sql: Sql, now: Date) {
+  const ready: any[] = await sql.begin(async (tx: any) => {
+    const rows = await tx`
+      select r.id, r.user_id, r.assignee_id, r.together, r.title, r.heads_up_note, r.due_at, c.emoji, u.tz, u.settings,
+             o.settings as owner_settings, o.name as owner_name, a.name as assignee_name
+      from nudnik.reminders r
+      join nudnik.users u on u.id = coalesce(r.assignee_id, r.user_id) -- whoever does it (see runTick)
+      join nudnik.users o on o.id = r.user_id
+      left join nudnik.users a on a.id = r.assignee_id
+      left join nudnik.categories c on c.id = r.category_id
+      where r.done_at is null and r.heads_up_state = 'set' and r.heads_up_at <= now()
+        and coalesce((u.settings -> 'heads_up' ->> 'enabled')::boolean, true)
+      order by r.heads_up_at
+      limit 100
+      for update of r skip locked`;
+    const out = [];
+    for (const r of rows) {
+      const due: Date | null = r.due_at;
+      const s = mergeSettings(r.settings);
+      const end = s.quiet.enabled ? quietWindowEnd(now, r.tz, s.quiet.from, s.quiet.to) : null;
+      // In the quiet hours it waits for the morning, if the morning still comes well before the reminder.
+      if (end && due && due.getTime() - end.getTime() >= HEADS_UP_MIN_GAP) {
+        await tx`update nudnik.reminders set heads_up_at = ${end} where id = ${r.id}`;
+        continue;
+      }
+      // Right before the reminder itself, a heads-up is only noise.
+      if (end || !due || due.getTime() - now.getTime() < HEADS_UP_MIN_GAP) {
+        await tx`update nudnik.reminders set heads_up_state = 'none', heads_up_at = null where id = ${r.id}`;
+        continue;
+      }
+      await tx`update nudnik.reminders set heads_up_state = 'sent' where id = ${r.id}`;
+      out.push(r);
+    }
+    return out;
+  });
+  for (const r of ready) {
+    const when = whenText(localDateTimeStr(r.due_at, r.tz), nowInfo(r.tz, now));
+    // Like the nags it heads, it goes to whoever does it: for "both", to the owner too,
+    // unless the owner switched heads-ups off.
+    const to: string[] = r.together
+      ? [r.assignee_id, ...(mergeSettings(r.owner_settings).heads_up.enabled ? [r.user_id] : [])]
+      : [r.assignee_id ?? r.user_id];
+    for (const uid of to) {
+      const from = !r.assignee_id ? null
+        : r.together ? withName(uid === r.user_id ? r.assignee_name : r.owner_name)
+        : fromName(r.owner_name);
+      await pushToUser(sql, uid, {
+        kind: "heads_up",
+        title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
+        body: [`🔔 ${when}`, from, r.heads_up_note].filter(Boolean).join(" · "),
+        tag: `h-${r.id}`,
+        url: `./?r=${r.id}`,
+        id: r.id,
+      }, `h${r.id.replaceAll("-", "")}`.slice(0, 32));
+    }
+  }
+  return ready.length;
+}
+
+const HEADS_UP_MIN_GAP = 2 * 60 * 60_000; // a heads-up comes at least 2 hours before the reminder
+const HEADS_UP_FROM = 6 * 60; // the daily check runs from 06:00 local, before the morning summary
+const HEADS_UP_DAYS = 16; // how far ahead it looks: the longest lead is 14 days
+
+/**
+ * Once a day per user, from 06:00 local: Claude reads the reminders of the next two
+ * weeks that it hasn't looked at yet and gives the ones that need getting ready a
+ * heads-up. One user per tick, since a Claude call takes a while.
+ */
+async function dailyHeadsUpCheck(sql: Sql, now: Date) {
+  if (!aiConfigured()) return null;
+  const users = await sql`
+    select u.id, u.tz, u.settings, u.ai_day::text, u.ai_calls, u.heads_up_on::text as ran_on
+    from nudnik.users u
+    where exists (select 1 from nudnik.push_subscriptions p where p.user_id = u.id)
+      and exists (
+        select 1 from nudnik.reminders r
+        where coalesce(r.assignee_id, r.user_id) = u.id and r.done_at is null and r.heads_up_state is null
+          and r.due_at > now() and r.due_at < now() + make_interval(days => ${HEADS_UP_DAYS}))`;
+  for (const u of users) {
+    const settings = mergeSettings(u.settings);
+    if (!settings.heads_up.enabled) continue;
+    const today = localDateStr(now, u.tz);
+    if (u.ran_on === today || localMinutes(now, u.tz) < HEADS_UP_FROM) continue;
+    const claimed = await sql`
+      update nudnik.users set heads_up_on = ${today}
+      where id = ${u.id} and heads_up_on is distinct from ${today}::date
+      returning id`;
+    if (!claimed.length) continue;
+    return await checkHeadsUps(sql, { ...(u as any), settings }, now);
+  }
+  return null;
+}
+
+async function checkHeadsUps(sql: Sql, user: User, now: Date) {
+  const rows = await sql`
+    select r.id, r.title, r.notes, r.due_at, r.heads_up_state, c.name as cat_name, c.emoji as cat_emoji
+    from nudnik.reminders r
+    left join nudnik.categories c on c.id = r.category_id
+    -- Each reminder is planned once, by whoever does it (for "both", the partner it was handed to).
+    where coalesce(r.assignee_id, r.user_id) = ${user.id} and r.done_at is null
+      and r.due_at > now() and r.due_at < now() + make_interval(days => ${HEADS_UP_DAYS})
+    order by r.due_at
+    limit 100`;
+  const info = nowInfo(user.tz, now);
+  const items: HeadsUpItem[] = [];
+  const tooLate: string[] = [];
+  for (const r of rows) {
+    if (r.heads_up_state !== null) continue;
+    const dueLocal = localDateTimeStr(r.due_at, user.tz);
+    if (!leadsThatFit(dueLocal, info.local).length) tooLate.push(r.id);
+    else if (items.length < 40) {
+      items.push({
+        id: r.id,
+        title: r.title,
+        notes: r.notes,
+        category: r.cat_name ? `${r.cat_emoji ? r.cat_emoji + " " : ""}${r.cat_name}` : null,
+        due_local: dueLocal,
+      });
+    }
+  }
+  if (tooLate.length) {
+    await sql`update nudnik.reminders set heads_up_state = 'none' where id in ${sql(tooLate)} and heads_up_state is null`;
+  }
+  if (!items.length) return { user: user.id.slice(0, 8), checked: 0, set: 0 };
+  await countAiCall(sql, user);
+  const context = rows
+    .filter((r) => r.heads_up_state !== null)
+    .map((r) => ({ title: r.title, due_local: localDateTimeStr(r.due_at, user.tz) }));
+  const { decisions } = await planHeadsUps(items, info, context);
+  const byId = new Map(items.map((it) => [it.id, it]));
+  let set = 0;
+  for (const d of decisions) {
+    const it = byId.get(d.id)!;
+    if (d.lead) {
+      const at = zonedToUtc(leadLocal(it.due_local, d.lead), user.tz);
+      await sql`
+        update nudnik.reminders
+        set heads_up_state = 'set', heads_up_lead = ${d.lead}, heads_up_at = ${at}, heads_up_note = ${d.note}
+        where id = ${d.id} and heads_up_state is null and done_at is null`;
+      set++;
+    } else {
+      await sql`update nudnik.reminders set heads_up_state = 'none' where id = ${d.id} and heads_up_state is null`;
+    }
+  }
+  return { user: user.id.slice(0, 8), checked: items.length, set };
 }
 
 async function sendSummaries(sql: Sql, now: Date) {
@@ -1316,7 +1514,28 @@ async function routeAiCheck(sql: Sql, req: Request) {
     emoji: str(c?.emoji, 16),
   }));
   const started = Date.now();
-  const meta = { model: MODEL, defaults: { parse: PARSE_EFFORT, chat: CHAT_EFFORT, chat_thinking: CHAT_THINKING, organize: ORGANIZE_EFFORT } };
+  const meta = {
+    model: MODEL,
+    defaults: { parse: PARSE_EFFORT, chat: CHAT_EFFORT, chat_thinking: CHAT_THINKING, organize: ORGANIZE_EFFORT, heads_up: HEADS_UP_EFFORT },
+  };
+  if (b.mode === "heads_up") {
+    const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
+    const items = (Array.isArray(b.reminders) ? b.reminders : []).slice(0, 60)
+      .filter((r: any) => isLocalDateTime(r?.due_local))
+      .map((r: any, i: number) => ({
+        id: str(r?.id, 64) ?? `rem-${i + 1}`,
+        title: str(r?.title, 300) ?? "",
+        notes: str(r?.notes, 2000),
+        category: str(r?.category, 60),
+        due_local: r.due_local,
+      }));
+    const context = (Array.isArray(b.context) ? b.context : []).slice(0, 40).map((r: any) => ({
+      title: str(r?.title, 300) ?? "",
+      due_local: isLocalDateTime(r?.due_local) ? r.due_local : null,
+    }));
+    const out = await planHeadsUps(items, now, context, { effort, system });
+    return json({ ...meta, now: now.local, ms: Date.now() - started, ...out });
+  }
   if (b.mode === "organize") {
     const reminders = (Array.isArray(b.reminders) ? b.reminders : []).slice(0, 150).map((r: any, i: number) => ({
       id: str(r?.id, 64) ?? `rem-${i + 1}`,
