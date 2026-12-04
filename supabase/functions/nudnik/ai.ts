@@ -56,8 +56,54 @@ function anthropic(): Anthropic {
 }
 
 export interface AiUsage {
-  input_tokens: number;
-  output_tokens: number;
+  input_tokens: number; // the prompt, without what was read from or written to the cache
+  output_tokens: number; // the answer, thinking included
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+}
+
+/**
+ * Gets the tokens of every call to Claude, also one whose answer is then thrown
+ * away (cut off, refused, not JSON): those tokens are paid for too. app.ts writes
+ * them to nudnik.ai_usage, and Settings shows the totals.
+ */
+export type Meter = (model: string, usage: AiUsage) => Promise<void> | void;
+
+interface PriceCard {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number; // 5-minute cache
+}
+/**
+ * List prices in $ per million tokens (platform.claude.com/docs/en/about-claude/pricing,
+ * December 2026). Claude Haiku 5.5 has a second card for a prompt over 100,000 tokens,
+ * cache reads and writes included; each call is priced on its own.
+ */
+const PRICES: Record<string, { card: PriceCard; long?: { over: number; card: PriceCard } }> = {
+  "claude-haiku-5-5": {
+    card: { input: 0.10, output: 0.50, cache_read: 0.01, cache_write: 0.125 },
+    long: { over: 100_000, card: { input: 0.50, output: 2.50, cache_read: 0.05, cache_write: 0.625 } },
+  },
+  "claude-sonnet-5-5": { card: { input: 2, output: 10, cache_read: 0.10, cache_write: 2.50 } },
+  "claude-opus-5-5": { card: { input: 4, output: 20, cache_read: 0.20, cache_write: 5 } },
+};
+const pricesOf = (model: string) =>
+  PRICES[model] ?? Object.entries(PRICES).find(([id]) => model.startsWith(`${id}-`))?.[1] ?? null;
+
+/** The everyday price card of a model ($ per million tokens), or null when it isn't listed here. */
+export function priceCard(model: string): PriceCard | null {
+  return pricesOf(model)?.card ?? null;
+}
+
+/** What one call cost at list price, in dollars. Null for a model without a known price. */
+export function costUsd(model: string, u: AiUsage): number | null {
+  const p = pricesOf(model);
+  if (!p) return null;
+  const read = u.cache_read_input_tokens ?? 0;
+  const write = u.cache_creation_input_tokens ?? 0;
+  const c = p.long && u.input_tokens + read + write > p.long.over ? p.long.card : p.card;
+  return (u.input_tokens * c.input + read * c.cache_read + write * c.cache_write + u.output_tokens * c.output) / 1e6;
 }
 
 const nullable = (schema: Record<string, unknown>) => ({ anyOf: [schema, { type: "null" }] });
@@ -525,6 +571,7 @@ async function callJson<T>(opts: {
   effort: Effort;
   maxTokens: number;
   thinking?: boolean; // false: no hidden thinking (default: the model's own adaptive thinking)
+  meter?: Meter;
 }): Promise<{ data: T; usage: AiUsage }> {
   let res;
   try {
@@ -547,13 +594,26 @@ async function callJson<T>(opts: {
     if (e instanceof Anthropic.APIError) throw new AiError("ai_error", `${e.status ?? ""} ${e.message}`);
     throw new AiError("ai_error", String(e));
   }
+  const usage: AiUsage = {
+    input_tokens: res.usage?.input_tokens ?? 0,
+    output_tokens: res.usage?.output_tokens ?? 0,
+    cache_read_input_tokens: res.usage?.cache_read_input_tokens ?? 0,
+    cache_creation_input_tokens: res.usage?.cache_creation_input_tokens ?? 0,
+  };
+  if (opts.meter) {
+    // Counted before the answer is checked: a cut-off or refused answer was paid for too.
+    try {
+      await opts.meter(res.model || MODEL, usage);
+    } catch (e) {
+      console.error("usage: not recorded", e);
+    }
+  }
   if (res.stop_reason === "refusal") throw new AiError("ai_refused");
   if (res.stop_reason === "max_tokens") throw new AiError("ai_truncated");
   const text = res.content
     .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
     .map((b) => b.text)
     .join("");
-  const usage = { input_tokens: res.usage?.input_tokens ?? 0, output_tokens: res.usage?.output_tokens ?? 0 };
   try {
     return { data: JSON.parse(text) as T, usage };
   } catch {
@@ -607,6 +667,7 @@ export async function parseNote(
     thinking?: boolean; // chats only: override CLAUDE_CHAT_THINKING
     partner?: PartnerNames; // the user shares נודניק with a partner: each reminder gets an assignee
     partnerSystem?: string; // try a change to the partner instructions before deploying it
+    meter?: Meter;
   } = {},
 ): Promise<{ reminders: ParsedReminder[]; usage: AiUsage | null; candidates?: ChatCandidate[] }> {
   if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
@@ -645,6 +706,7 @@ export async function parseNote(
     effort: opts.effort ?? (opts.chat ? CHAT_EFFORT : PARSE_EFFORT),
     maxTokens: opts.chat ? 32000 : 12000,
     thinking: opts.chat ? opts.thinking ?? CHAT_THINKING : undefined,
+    meter: opts.meter,
   });
   const reminders = (data.reminders ?? []).map(({ category, assignee, ...r }) => ({
     ...r,
@@ -742,7 +804,7 @@ export async function readCommands(
   text: string,
   now: NowInfo,
   reminders: ExistingReminder[],
-  opts: { effort?: Effort; system?: string } = {},
+  opts: { effort?: Effort; system?: string; meter?: Meter } = {},
 ): Promise<{ actions: CommandAction[]; new_note: string | null; usage: AiUsage | null }> {
   if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
     const m = await fakeModule();
@@ -765,6 +827,7 @@ export async function readCommands(
     schema: COMMAND_SCHEMA,
     effort: opts.effort ?? PARSE_EFFORT,
     maxTokens: 4000,
+    meter: opts.meter,
   });
   const seen = new Set<string>();
   const actions: CommandAction[] = [];
@@ -846,7 +909,7 @@ interface RawOrganize {
 export async function organize(
   reminders: { id: string; title: string; notes: string | null; category: string | null }[],
   categories: ExistingCategory[],
-  opts: { effort?: Effort; system?: string } = {},
+  opts: { effort?: Effort; system?: string; meter?: Meter } = {},
 ): Promise<{ plan: OrganizePlan; usage: AiUsage | null }> {
   if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
     const m = await fakeModule();
@@ -866,6 +929,7 @@ export async function organize(
     schema: ORGANIZE_SCHEMA,
     effort: opts.effort ?? ORGANIZE_EFFORT,
     maxTokens: 16000,
+    meter: opts.meter,
   });
   const plan: OrganizePlan = { categories: [], assignments: [] };
   const placed = new Set<string>();
@@ -1014,7 +1078,7 @@ export async function planHeadsUps(
   items: HeadsUpItem[],
   now: NowInfo,
   context: { title: string; due_local: string | null }[] = [],
-  opts: { effort?: Effort; system?: string } = {},
+  opts: { effort?: Effort; system?: string; meter?: Meter } = {},
 ): Promise<{ decisions: HeadsUpDecision[]; usage: AiUsage | null }> {
   const fits = new Map(items.map((it) => [it.id, leadsThatFit(it.due_local, now.local)]));
   const open = items.filter((it) => fits.get(it.id)!.length > 0);
@@ -1045,6 +1109,7 @@ export async function planHeadsUps(
     schema: HEADS_UP_SCHEMA,
     effort: opts.effort ?? HEADS_UP_EFFORT,
     maxTokens: 16000,
+    meter: opts.meter,
   });
   const raw = (data.reminders ?? []).map((r) => ({ ...r, id: byHandle.get(String(r.handle).trim()) }));
   return { decisions: cleanHeadsUps(raw, open, fits), usage };

@@ -7,6 +7,7 @@
 //   PATCH/DELETE /reminders/:id  edit, complete, snooze, delete
 //   POST/PATCH/DELETE /categories[/:id]
 //   POST /organize, /organize/apply   Claude regroups everything
+//   GET  /usage                  Claude tokens used: today, this month, all; this account and the whole app
 //   POST /push/subscribe|unsubscribe|test
 //   PUT  /settings
 //   POST /transcribe             audio -> text (needs OPENAI_API_KEY or GROQ_API_KEY)
@@ -29,11 +30,11 @@
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, type Sql } from "./db.ts";
 import {
-  AiError, aiConfigured, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, type CommandAction, type ExistingReminder,
+  AiError, aiConfigured, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, type CommandAction, costUsd, type ExistingReminder,
   HEADS_UP_EFFORT, type HeadsUpItem, type ImageType, isAssignee, isEffort, isLead, type Lead, leadLocal, leadsThatFit,
-  looksLikeCommand, MODEL, NAG_CHOICES, noteForModel, type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT,
-  type ParsedReminder, parseNote, type PartnerNames, planHeadsUps, type OrganizePlan, type Place, PLACES, readCommands,
-  type SharedImage,
+  looksLikeCommand, type Meter, MODEL, NAG_CHOICES, noteForModel, type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT,
+  type ParsedReminder, parseNote, type PartnerNames, planHeadsUps, type OrganizePlan, type Place, PLACES, priceCard,
+  readCommands, type SharedImage,
 } from "./ai.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
 import { asRepeat, latestDue, makeRepeat, nextLocal, type Repeat } from "./repeat.ts";
@@ -294,6 +295,93 @@ async function countAiCall(sql: Sql, user: User) {
   if (row.ai_calls > limit) throw new HttpError(429, "ai_daily_limit");
 }
 
+// ---------------------------------------------------------------- tokens used
+
+/** What Claude was asked to do, as Settings groups the tokens. */
+const AI_KINDS = ["note", "chat", "command", "organize", "heads_up", "check"] as const;
+type AiKind = typeof AI_KINDS[number];
+
+/** Writes the tokens of each call to Claude to nudnik.ai_usage. userId null: a prompt test (/ai-check). */
+function meter(sql: Sql, userId: string | null, kind: AiKind): Meter {
+  return async (model, u) => {
+    await sql`
+      insert into nudnik.ai_usage ${sql({
+        user_id: userId,
+        kind,
+        model,
+        input_tokens: u.input_tokens,
+        cache_read_tokens: u.cache_read_input_tokens ?? 0,
+        cache_write_tokens: u.cache_creation_input_tokens ?? 0,
+        output_tokens: u.output_tokens,
+        cost_usd: costUsd(model, u),
+      } as any)}`;
+  };
+}
+
+interface Tally {
+  calls: number;
+  input: number; // tokens Claude read (cache reads and writes included)
+  output: number; // tokens Claude wrote, thinking included
+  cost: number; // dollars, at list price
+}
+const noTally = (): Tally => ({ calls: 0, input: 0, output: 0, cost: 0 });
+
+/**
+ * Claude tokens used: today, this month (on the user's own calendar) and since
+ * counting started, for this account, by kind this month, and for the whole app
+ * (a partner's account and prompt tests too: it is one API key and one bill).
+ */
+async function routeUsage(sql: Sql, user: User) {
+  const today = localDateStr(new Date(), user.tz);
+  const dayStart = zonedToUtc(`${today}T00:00`, user.tz);
+  const monthStart = zonedToUtc(`${today.slice(0, 8)}01T00:00`, user.tz);
+  const rows = await sql`
+    select kind,
+      coalesce(user_id = ${user.id}, false) as mine,
+      at >= ${dayStart} as today,
+      at >= ${monthStart} as month,
+      count(*)::int as calls,
+      sum(input_tokens + cache_read_tokens + cache_write_tokens)::float8 as input,
+      sum(output_tokens)::float8 as output,
+      coalesce(sum(cost_usd), 0)::float8 as cost,
+      min(at) as first
+    from nudnik.ai_usage
+    group by 1, 2, 3, 4`;
+  const sum = (keep: (r: Record<string, any>) => boolean): Tally => {
+    const t = noTally();
+    for (const r of rows) {
+      if (!keep(r)) continue;
+      t.calls += r.calls;
+      t.input += r.input;
+      t.output += r.output;
+      t.cost += r.cost;
+    }
+    return t;
+  };
+  const first = (keep: (r: Record<string, any>) => boolean) => {
+    const at = rows.filter(keep).map((r) => new Date(r.first).getTime());
+    return at.length ? new Date(Math.min(...at)).toISOString() : null;
+  };
+  const mine = (r: Record<string, any>) => r.mine;
+  return json({
+    model: MODEL,
+    price: priceCard(MODEL), // $ per million tokens, for the footnote
+    since: first(mine),
+    today: sum((r) => mine(r) && r.today),
+    month: sum((r) => mine(r) && r.month),
+    total: sum(mine),
+    kinds: AI_KINDS.map((kind) => ({ kind, ...sum((r) => mine(r) && r.month && r.kind === kind) }))
+      .filter((k) => k.calls > 0),
+    app: {
+      since: first(() => true),
+      today: sum((r) => r.today),
+      month: sum((r) => r.month),
+      total: sum(() => true),
+      tests: sum((r) => r.kind === "check" && r.month), // prompt tests this month
+    },
+  });
+}
+
 const holidayCache = new Map<string, string[]>();
 function nowInfo(tz: string, now = new Date()): NowInfo {
   const p = partsInTz(now, tz);
@@ -454,7 +542,7 @@ async function routeParse(sql: Sql, req: Request, user: User) {
         rest,
         now,
         categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
-        { chat: note.chat, partner },
+        { chat: note.chat, partner, meter: meter(sql, user.id, note.chat ? "chat" : "note") },
       )
       : { reminders: [] };
     return {
@@ -514,7 +602,7 @@ async function commandsIn(
   if (!looksLikeCommand(text)) return { actions: [], rest: text };
   const open = await openForCommands(sql, user);
   if (!open.length) return { actions: [], rest: text };
-  const { actions, new_note } = await readCommands(text, now, open);
+  const { actions, new_note } = await readCommands(text, now, open, { meter: meter(sql, user.id, "command") });
   const byId = new Map(open.map((r) => [r.id, r]));
   return {
     actions: actions.map((a) => ({
@@ -993,6 +1081,7 @@ async function routeOrganize(sql: Sql, user: User) {
       category: r.category_id ? byId.get(r.category_id)?.name ?? null : null,
     })),
     categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
+    { meter: meter(sql, user.id, "organize") },
   );
   return json({ plan: cleanPlan(plan, new Set(reminders.map((r) => r.id)), new Set(byId.keys())) });
 }
@@ -1503,7 +1592,7 @@ async function readAndSave(
       text,
       now,
       categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
-      { shared: true, image: share.image ?? undefined, chat: note.chat, partner },
+      { shared: true, image: share.image ?? undefined, chat: note.chat, partner, meter: meter(sql, user.id, note.chat ? "chat" : "note") },
     );
     items = cleanParsed(reminders, new Set(categories.map((c) => c.id)), user.tz, user, note.chat ? 40 : 20);
   } catch (e) {
@@ -2091,7 +2180,7 @@ async function checkHeadsUps(sql: Sql, user: User, now: Date) {
   const context = rows
     .filter((r) => r.heads_up_state !== null)
     .map((r) => ({ title: r.title, due_local: localDateTimeStr(r.due_at, user.tz) }));
-  const { decisions } = await planHeadsUps(items, info, context);
+  const { decisions } = await planHeadsUps(items, info, context, { meter: meter(sql, user.id, "heads_up") });
   const byId = new Map(items.map((it) => [it.id, it]));
   let set = 0;
   for (const d of decisions) {
@@ -2239,7 +2328,7 @@ async function routeAiCheck(sql: Sql, req: Request) {
       place: str(r?.place, 20),
     }));
     const text = str(b.text, 600) ?? "";
-    const out = await readCommands(text, now, reminders, { effort, system });
+    const out = await readCommands(text, now, reminders, { effort, system, meter: meter(sql, null, "check") });
     return json({ ...meta, now: now.local, hinted: looksLikeCommand(text), ms: Date.now() - started, ...out });
   }
   if (b.mode === "heads_up") {
@@ -2257,7 +2346,7 @@ async function routeAiCheck(sql: Sql, req: Request) {
       title: str(r?.title, 300) ?? "",
       due_local: isLocalDateTime(r?.due_local) ? r.due_local : null,
     }));
-    const out = await planHeadsUps(items, now, context, { effort, system });
+    const out = await planHeadsUps(items, now, context, { effort, system, meter: meter(sql, null, "check") });
     return json({ ...meta, now: now.local, ms: Date.now() - started, ...out });
   }
   if (b.mode === "organize") {
@@ -2267,7 +2356,7 @@ async function routeAiCheck(sql: Sql, req: Request) {
       notes: str(r?.notes, 2000),
       category: str(r?.category, 40),
     }));
-    const out = await organize(reminders, categories, { effort, system });
+    const out = await organize(reminders, categories, { effort, system, meter: meter(sql, null, "check") });
     return json({ ...meta, ms: Date.now() - started, ...out });
   }
   const note = noteForModel(str(b.text, MAX_INPUT) ?? "");
@@ -2286,6 +2375,7 @@ async function routeAiCheck(sql: Sql, req: Request) {
   const run = async () => {
     const out = await parseNote(text, now, categories, {
       effort, system, shared: b.shared === true, image, chat, chatSystem, thinking, partner, partnerSystem,
+      meter: meter(sql, null, "check"),
     });
     return { ...meta, now: now.local, chat, cut: note.cut, ms: Date.now() - started, ...out };
   };
@@ -2578,6 +2668,7 @@ export async function handle(req: Request): Promise<Response> {
       }
     }
     if (path === "/organize" && m === "POST") return await routeOrganize(sql, user);
+    if (path === "/usage" && m === "GET") return await routeUsage(sql, user);
     if (path === "/organize/apply" && m === "POST") return await routeOrganizeApply(sql, req, user);
     if (path === "/push/subscribe" && m === "POST") return await routeSubscribe(sql, req, user);
     if (path === "/push/unsubscribe" && m === "POST") return await routeUnsubscribe(sql, req, user);

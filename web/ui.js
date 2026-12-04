@@ -71,6 +71,7 @@ const ICONS = {
   handBack: S(`<path d="M9.5 5L4.5 10l5 5" stroke-width="2.2"/><path d="M4.8 10H14a5.5 5.5 0 0 1 0 11h-3" stroke-width="2.2"/>`, "flip-rtl"),
   pin: S(`<path d="M12 21s-6.4-5.9-6.4-11.1a6.4 6.4 0 0 1 12.8 0C18.4 15.1 12 21 12 21z" stroke-width="2"/><circle cx="12" cy="9.9" r="2.3" fill="currentColor" stroke="none"/>`),
   flame: S(`<path d="M12 21.2c-3.5 0-6-2.5-6-5.8 0-3.3 2.3-5 3.5-7.7.5 1.7 1.3 2.7 2.5 3.3.1-3.2 1.2-6 3.1-8 .4 3.3 3 5.5 3 9.8 0 4.7-2.7 8.4-6.1 8.4z" fill="currentColor" stroke="none"/>`),
+  chart: S(`<path d="M5.5 19.5v-5M10 19.5V9.5M14.5 19.5v-7M19 19.5V5" stroke-width="2.8"/>`),
   key: S(`<circle cx="8" cy="15" r="4.2" stroke-width="2"/><path d="M11 12l8.5-8.5M16.5 6.5l2.5 2.5M14.5 8.5l2 2" stroke-width="2"/>`),
   // a hand-drawn tick, used for "done" on paper
   scribble: S(`<path d="M3.8 13.2c1.6.9 3 2.6 4.3 5.3C10.6 11.6 14.8 6.4 20.6 3.6" stroke-width="2.4"/>`),
@@ -253,6 +254,78 @@ export function openSheet(dialog) {
 export function closeSheet(dialog) {
   if (dialog.open) dialog.close();
   if (!document.querySelector("dialog.sheet[open]")) document.documentElement.style.overflow = "";
+}
+
+/**
+ * Replaces a sheet's content. Re-rendering the same screen (same `key`, sheet still
+ * open) keeps the list where it was scrolled to instead of jumping back to the top.
+ */
+export function fillSheet(dialog, key, ...children) {
+  const same = dialog.open && dialog.dataset.screen === String(key);
+  const top = same ? dialog.querySelector(".sheet-body")?.scrollTop || 0 : 0;
+  dialog.dataset.screen = String(key);
+  dialog.replaceChildren(...children);
+  const body = top && dialog.querySelector(".sheet-body");
+  if (body) body.scrollTop = top;
+}
+
+// ------------------------------------------------------------ native pickers
+/** True while a text field has the keyboard or a native picker/menu is open: re-rendering then closes it. */
+export function isEditing() {
+  return Boolean(document.activeElement?.matches?.(
+    "input:not([type=checkbox], [type=radio], [type=button], [type=submit]), textarea, select"));
+}
+
+let pressing = false;
+for (const [type, down] of [["pointerdown", true], ["pointerup", false], ["pointercancel", false]]) {
+  addEventListener(type, () => { pressing = down; }, true);
+}
+/**
+ * Runs `fn` once the tap in progress is over and nothing is being edited. A tap
+ * blurs the focused field before its click lands: re-rendering in between would
+ * swap the tapped button for a new one, and the tap would do nothing.
+ */
+export function whenSettled(fn) {
+  let timer = 0, waits = 0;
+  const onClick = () => { clearTimeout(timer); timer = setTimeout(go, 0); };
+  const go = () => {
+    if (pressing && waits++ < 30) { timer = setTimeout(go, 100); return; }
+    removeEventListener("click", onClick, true);
+    const field = document.activeElement;
+    if (isEditing()) field.addEventListener("blur", () => whenSettled(fn), { once: true });
+    else fn();
+  };
+  addEventListener("click", onClick, true);
+  timer = setTimeout(go, 300);
+}
+
+/**
+ * A native date/time input whose value other parts of the screen depend on.
+ *
+ * iPhone Safari fires input/change while its picker is still open: every time the
+ * wheel stops, and on an empty field as soon as it opens (it fills in "now").
+ * Rebuilding the screen at that moment pulls the input out of the page and iOS
+ * closes the picker in the middle of scrolling. So a pick only goes to `onPick`,
+ * which keeps the value and updates its label in place (returning false ignores
+ * it), and `onDone`, the full re-render, waits until the picker has closed.
+ */
+export function pickerInput(props, { onPick, onDone }) {
+  const input = h("input", { class: "overlay-input", ...props });
+  let picked = false;
+  const settle = () => {
+    if (!picked) return;
+    picked = false;
+    if (onDone) whenSettled(onDone);
+  };
+  const pick = () => {
+    if (onPick(input.value) === false) return;
+    picked = true;
+    if (document.activeElement !== input) settle();
+  };
+  input.addEventListener("input", pick);
+  input.addEventListener("change", pick);
+  input.addEventListener("blur", settle);
+  return input;
 }
 
 /** Wrap a native <select> or <input> in an iOS-style value label it fully covers. */

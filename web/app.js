@@ -1,8 +1,9 @@
 // נודניק — main app: state, views, sheets.
 import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, newKey, placeUrl, setKey, shareUrl } from "./api.js";
 import {
-  closeSheet, copyText, dayDiff, formatAgo, formatDue, formatTime, formatToday, h, icon, isIOS,
-  isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, presetTime, toast, toLocalInput,
+  closeSheet, copyText, dayDiff, fillSheet, formatAgo, formatDue, formatTime, formatToday, h, icon, isEditing, isIOS,
+  isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, toast,
+  toLocalInput,
 } from "./ui.js";
 import { VoiceInput, voiceAvailable } from "./voice.js";
 import { enablePush, pushStatus, registerServiceWorker, setBadge, syncPush } from "./push.js";
@@ -50,6 +51,7 @@ const S = {
   invite: null, // an invitation still open: { name, created_at, expires_at }
   pendingInvite: null, // a code from an invitation link (?invite=…), waiting to be used
   placeEvent: null, // the last place automation that reached the server: { place, at }
+  usage: null, // Claude tokens used (GET /usage), loaded when Settings opens
 };
 const scrollPos = {};
 
@@ -810,16 +812,24 @@ function switchRow(label, checked, onChange, iconEl) {
   input.addEventListener("change", () => onChange(input.checked));
   return h("label", { class: "row" }, iconEl, h("span", { class: "row-title" }, label), input);
 }
-function timeRow(label, value, onChange) {
-  const input = h("input", { type: "time", value, class: "overlay-input", "aria-label": label });
-  input.addEventListener("change", () => input.value && onChange(input.value));
+/** An hour setting. `toPatch` turns "HH:MM" into the settings change; the page re-renders once the picker closes. */
+function timeRow(label, value, toPatch) {
+  const shown = h("span", {}, value);
+  const input = pickerInput({ type: "time", value, "aria-label": label }, {
+    onPick: (v) => {
+      if (!v) return false;
+      shown.textContent = v;
+      changeSettings(toPatch(v), { rerender: false });
+    },
+    onDone: render,
+  });
   return h("label", { class: "row" }, h("span", { class: "row-title" }, label),
-    h("span", { class: "time-pill" }, value, input));
+    h("span", { class: "time-pill" }, shown, input));
 }
 const settingIcon = (name, color) => h("span", { class: "row-icon", style: { background: color } }, icon(name));
 
 let settingsTimer = 0;
-function changeSettings(patch) {
+function changeSettings(patch, { rerender = true } = {}) {
   const next = { ...S.settings, ...patch };
   for (const k of NESTED) next[k] = { ...S.settings[k], ...(patch[k] || {}) };
   next.escalate = {
@@ -827,7 +837,7 @@ function changeSettings(patch) {
     call: { ...DEFAULT_SETTINGS.escalate.call, ...S.settings.escalate?.call, ...(patch.escalate?.call || {}) },
   };
   S.settings = next;
-  render();
+  if (rerender) render();
   clearTimeout(settingsTimer);
   settingsTimer = setTimeout(async () => {
     try {
@@ -951,17 +961,17 @@ function renderSettings() {
         selectRow("להציק שוב", s.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "לא, פעם אחת מספיק" : nagLabel(n)]),
           (val) => changeSettings({ nag_every_min: Number(val) }), settingIcon("repeat", "var(--c-orange)")),
         switchRow("שעות שקט", s.quiet.enabled, (on) => changeSettings({ quiet: { enabled: on } }), settingIcon("moon", "var(--c-indigo)")),
-        s.quiet.enabled ? timeRow("מ־", s.quiet.from, (val) => changeSettings({ quiet: { from: val } })) : null,
-        s.quiet.enabled ? timeRow("עד", s.quiet.to, (val) => changeSettings({ quiet: { to: val } })) : null),
+        s.quiet.enabled ? timeRow("מ־", s.quiet.from, (val) => ({ quiet: { from: val } })) : null,
+        s.quiet.enabled ? timeRow("עד", s.quiet.to, (val) => ({ quiet: { to: val } })) : null),
       h("p", { class: "list-footer" }, "בשעות השקט ההצקות החוזרות מחכות לבוקר. תזכורת שנקבעה לשעה מסוימת עדיין תגיע בזמן.")),
 
     h("section", { class: "section" },
       h("h3", { class: "list-header" }, "בוקר וערב"),
       h("div", { class: "list" },
         switchRow("תוכנית בוקר", s.summary.enabled, (on) => changeSettings({ summary: { enabled: on } }), settingIcon("sun", "var(--c-yellow)")),
-        s.summary.enabled ? timeRow("בשעה", s.summary.at, (val) => changeSettings({ summary: { at: val } })) : null,
+        s.summary.enabled ? timeRow("בשעה", s.summary.at, (val) => ({ summary: { at: val } })) : null,
         switchRow("סיכום ערב", s.wrap.enabled, (on) => changeSettings({ wrap: { enabled: on } }), settingIcon("moon", "var(--c-purple)")),
-        s.wrap.enabled ? timeRow("בשעה", s.wrap.at, (val) => changeSettings({ wrap: { at: val } })) : null),
+        s.wrap.enabled ? timeRow("בשעה", s.wrap.at, (val) => ({ wrap: { at: val } })) : null),
       h("p", { class: "list-footer" },
         "בבוקר: מה שמחכה היום, ומה שעוד בלי מועד כדי לתת לו זמן. בערב: מה שנשאר פתוח, לסמן מה נעשה ולהעביר את השאר הלאה בהקשה.")),
 
@@ -987,6 +997,7 @@ function renderSettings() {
       h("div", { class: "list" },
         h("div", { class: "row" }, settingIcon("sparkles", "linear-gradient(135deg,#8B7CFF,#5A45E6)"),
           h("span", { class: "row-title" }, "מודל"), h("span", { class: "row-value" }, prettyModel(S.config?.model))),
+        isDemo ? null : usageRow(),
         h("button", { class: "row action", onclick: startOrganize }, "לסדר את כל המגירות מחדש")),
       h("p", { class: "list-footer" }, S.config?.ai === false
         ? "Claude עוד לא מחובר: צריך להוסיף את מפתח ה־API בהגדרות השרת."
@@ -1173,7 +1184,7 @@ function renderCompose() {
       h("p", { class: "ai-note" }, C.aiNote || "אפשר לשנות הכל לפני השמירה"),
     ].filter(Boolean));
   }
-  d.replaceChildren(head, body);
+  fillSheet(d, reviewing ? "review" : C.phase, head, body);
   syncComposeDone();
 }
 
@@ -1192,19 +1203,24 @@ function proposalRow(it, i) {
   const title = h("input", { class: "proposal-title hand", value: it.title, "aria-label": "כותרת", maxLength: 300 });
   title.addEventListener("input", () => { it.title = title.value; syncComposeDone(); });
 
-  const timeInput = h("input", { type: "datetime-local", class: "overlay-input", "aria-label": "מועד",
-    value: it.due_at ? toLocalInput(new Date(it.due_at)) : "" });
-  timeInput.addEventListener("change", () => {
-    it.due_at = timeInput.value ? new Date(timeInput.value).toISOString() : null;
-    if (it.due_at) it.place = null; // a time replaces a place
-    // The rule's day ("כל יום חמישי", "ב־5 לחודש") follows the new date; a several-day rule stays.
-    const key = repeatKey(it.repeat);
-    if (key && key !== "custom") it.repeat = repeatFromKey(key);
-    renderCompose();
+  const timeText = h("span", {}, it.due_at ? formatDue(it.due_at, now) : "הוספת זמן");
+  const timeInput = pickerInput({ type: "datetime-local", "aria-label": "מועד",
+    value: it.due_at ? toLocalInput(new Date(it.due_at)) : "" }, {
+    onPick: (v) => {
+      it.due_at = v ? new Date(v).toISOString() : null;
+      if (it.due_at) it.place = null; // a time replaces a place
+      // The rule's day ("כל יום חמישי", "ב־5 לחודש") follows the new date; a several-day rule stays.
+      const key = repeatKey(it.repeat);
+      if (key && key !== "custom") it.repeat = repeatFromKey(key);
+      timeText.textContent = it.due_at ? formatDue(it.due_at) : "הוספת זמן";
+      timeChip.classList.toggle("accent", !it.due_at);
+      timeChip.classList.toggle("warn", Boolean(it.due_at) && new Date(it.due_at) <= new Date());
+    },
+    onDone: () => C && renderCompose(),
   });
   const overdue = it.due_at && new Date(it.due_at) <= now;
   const timeChip = h("label", { class: `chip ${it.due_at ? "" : "accent"} ${overdue ? "warn" : ""}` },
-    icon("clock"), h("span", {}, it.due_at ? formatDue(it.due_at, now) : "הוספת זמן"), timeInput);
+    icon("clock"), timeText, timeInput);
 
   // Repeating: a chip with its rule, or a small ghost chip to add one.
   const repSel = h("select", { class: "overlay-input", "aria-label": "חזרה" },
@@ -1285,12 +1301,16 @@ function actionCard(a, i) {
   const r = S.reminders.find((x) => x.id === a.reminder_id);
   let when = null;
   if (a.action === "move") {
-    const input = h("input", { type: "datetime-local", class: "overlay-input", "aria-label": "המועד החדש",
-      value: a.due_at ? toLocalInput(new Date(a.due_at)) : "" });
-    input.addEventListener("change", () => {
-      if (input.value) { a.due_at = new Date(input.value).toISOString(); renderCompose(); }
+    const shown = h("span", {}, formatDue(a.due_at));
+    const input = pickerInput({ type: "datetime-local", "aria-label": "המועד החדש",
+      value: a.due_at ? toLocalInput(new Date(a.due_at)) : "" }, {
+      onPick: (v) => {
+        if (!v) return false;
+        a.due_at = new Date(v).toISOString();
+        shown.textContent = formatDue(a.due_at);
+      },
     });
-    when = h("label", { class: "chip" }, icon("clock"), h("span", {}, formatDue(a.due_at)), input);
+    when = h("label", { class: "chip" }, icon("clock"), shown, input);
   } else if (a.action === "done" && r?.repeat) {
     when = h("span", { class: "chip ghost-text" }, icon("repeat"), "יחזור בפעם הבאה");
   }
@@ -1606,15 +1626,18 @@ function renderDetail() {
   hero.insertBefore(h("div", { class: "hero-title" }, title), hero.querySelector(".hero-status"));
 
   const hasDue = Boolean(D.due_at);
-  const dueInput = h("input", { type: "datetime-local", class: "overlay-input", "aria-label": "תאריך ושעה",
-    value: D.due_at ? toLocalInput(new Date(D.due_at)) : "" });
-  dueInput.addEventListener("change", () => {
-    if (!dueInput.value) return;
-    D.due_at = new Date(dueInput.value).toISOString();
-    // A one-day rule follows the new date (the server re-anchors it); show it plainly until saved.
-    const key = repeatKey(D.repeat);
-    if (key && key !== "custom") D.repeat = repeatFromKey(key);
-    renderDetail();
+  const dueText = h("span", {}, formatDue(D.due_at, now));
+  const dueInput = pickerInput({ type: "datetime-local", "aria-label": "תאריך ושעה",
+    value: D.due_at ? toLocalInput(new Date(D.due_at)) : "" }, {
+    onPick: (v) => {
+      if (!v) return false;
+      D.due_at = new Date(v).toISOString();
+      // A one-day rule follows the new date (the server re-anchors it); show it plainly until saved.
+      const key = repeatKey(D.repeat);
+      if (key && key !== "custom") D.repeat = repeatFromKey(key);
+      dueText.textContent = formatDue(D.due_at);
+    },
+    onDone: () => D && renderDetail(),
   });
 
   const cats = [["", "בלי מגירה"], ...S.categories.map((c) => [c.id, `${c.emoji || ""} ${c.name}`.trim()])];
@@ -1630,7 +1653,7 @@ function renderDetail() {
           renderDetail();
         }, settingIcon("clock", "var(--c-red)")),
         hasDue ? h("label", { class: "row" }, h("span", { class: "row-title" }, "מתי"),
-          h("span", { class: "time-pill" }, formatDue(D.due_at, now), dueInput)) : null,
+          h("span", { class: "time-pill" }, dueText, dueInput)) : null,
         hasDue ? selectRow("חוזר", repeatKey(D.repeat), repeatOptions(D.repeat), (v) => {
           if (v !== "custom") D.repeat = repeatFromKey(v);
           renderDetail();
@@ -1664,7 +1687,7 @@ function renderDetail() {
             "מחיקת הפתק"))),
     h("p", { class: "meta-foot" }, [created, theirs ? `נכתב ${fromP()}` : null,
       { voice: "מהקלטה", share: "מקיצור הדרך באייפון", telegram: "מטלגרם" }[r.source]].filter(Boolean).join(" · ")));
-  d.replaceChildren(head, body);
+  fillSheet(d, D.id, head, body);
 }
 
 // ============================================================ organize sheet
@@ -2277,6 +2300,142 @@ function openKeySheet() {
   openSheet(d);
 }
 
+// ============================================================ Claude tokens used
+// Every call to Claude is counted on the server with its list price (GET /usage).
+// Settings shows this month's tokens; the sheet has today, the month, everything,
+// what they went on, and the whole app (a partner's account and prompt tests too).
+const numFmt = new Intl.NumberFormat("he-IL");
+const monthFmt = new Intl.DateTimeFormat("he-IL", { month: "long" });
+const sinceFmt = new Intl.DateTimeFormat("he-IL", { day: "numeric", month: "long" });
+/** 48,210 · 1.2 מיליון */
+const tokensText = (n) => (n >= 1e6 ? `${(n / 1e6).toLocaleString("he-IL", { maximumFractionDigits: 1 })} מיליון` : numFmt.format(Math.round(n)));
+/** Small amounts read better in cents: "0.4 סנט", "45 סנט", "$1.25". */
+function moneyText(usd) {
+  if (!usd) return "0 סנט";
+  const cents = usd * 100;
+  if (cents < 0.1) return "פחות מעשירית סנט";
+  if (cents < 10) return `${cents.toLocaleString("he-IL", { maximumFractionDigits: 1 })} סנט`;
+  if (cents < 100) return `${Math.round(cents)} סנט`;
+  return `‎$${usd.toFixed(2)}`;
+}
+const tallyTokens = (t) => (t ? t.input + t.output : 0);
+/** A list price: "$0.10", "$2". */
+const perMillion = (usd) => `\u200e$${usd < 1 ? usd.toFixed(2) : usd.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+const USAGE_KINDS = {
+  note: { label: "קריאת פתקים", icon: "pencil", color: "var(--c-blue)", count: (n) => (n === 1 ? "פתק אחד" : `${numFmt.format(n)} פתקים`) },
+  chat: { label: "משימות מתוך שיחות", icon: "people", color: "var(--c-green)", count: (n) => (n === 1 ? "שיחה אחת" : `${numFmt.format(n)} שיחות`) },
+  command: { label: "״סיימתי עם…״ ו״להזיז את…״", icon: "check", color: "var(--c-teal)", count: (n) => (n === 1 ? "פעם אחת" : `${numFmt.format(n)} פעמים`) },
+  organize: { label: "סידור המגירות", icon: "folder", color: "var(--c-orange)", count: (n) => (n === 1 ? "פעם אחת" : `${numFmt.format(n)} פעמים`) },
+  heads_up: {
+    label: "תזכורת מוקדמת", icon: "sparkles", color: "linear-gradient(135deg,#8B7CFF,#5A45E6)",
+    count: (n) => (n === 1 ? "בדיקה יומית אחת" : `${numFmt.format(n)} בדיקות יומיות`),
+  },
+};
+
+let usageAt = 0;
+let usageBusy = false;
+async function loadUsage(force = false) {
+  if (isDemo || usageBusy || (!force && Date.now() - usageAt < 30_000)) return;
+  usageBusy = true;
+  try {
+    S.usage = await api.usage();
+  } catch { /* keep the last numbers */ } finally {
+    usageBusy = false;
+    usageAt = Date.now(); // also after a failure, so Settings doesn't ask again on every render
+  }
+  if ($("#sheet-usage").open) renderUsageSheet();
+  else if (currentViewKey() === "settings" && !document.querySelector("dialog.sheet[open]") && !isEditing()) render();
+}
+
+function usageRow() {
+  loadUsage();
+  const u = S.usage;
+  return h("button", { class: "row", onclick: openUsageSheet }, settingIcon("chart", "var(--c-teal)"),
+    h("span", { class: "row-title" }, "טוקנים החודש"),
+    h("span", { class: "row-value" }, u ? tokensText(tallyTokens(u.month)) : "…"),
+    h("span", { class: "row-chevron" }, icon("chevron")));
+}
+
+function openUsageSheet() {
+  renderUsageSheet();
+  openSheet($("#sheet-usage"));
+  loadUsage(true);
+}
+function closeUsageSheet() {
+  closeSheet($("#sheet-usage"));
+  render();
+}
+
+/** A row with a title (and an optional second line) and tokens over cost on the other side. */
+function usageLine(title, t, { sub = null, iconEl = null } = {}) {
+  return h("div", { class: "row" }, iconEl,
+    h("span", { class: "row-title usage-title" }, h("span", {}, title), sub ? h("small", {}, sub) : null),
+    h("span", { class: "usage-val" }, h("b", {}, tokensText(tallyTokens(t))), h("small", {}, moneyText(t?.cost))));
+}
+
+function renderUsageSheet() {
+  const d = $("#sheet-usage");
+  const u = S.usage;
+  const month = monthFmt.format(new Date());
+  const head = h("div", { class: "sheet-head" },
+    h("div", { class: "sheet-grabber" }),
+    h("div", { class: "sheet-bar" },
+      h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeUsageSheet }, icon("xmark")),
+      h("h2", { id: "usage-title" }, "טוקנים של Claude"),
+      h("span", {})));
+  if (!u) {
+    fillSheet(d, "loading", head, h("div", { class: "sheet-body" }, h("p", { class: "ai-note" }, "סופר…")));
+    return;
+  }
+  const body = [
+    h("div", { class: "usage-note" },
+      h("div", { class: "usage-num hand", dir: "ltr" }, tokensText(tallyTokens(u.month))),
+      h("div", { class: "usage-cap hand" }, `טוקנים ב${month}`),
+      h("div", { class: "usage-cost" }, u.month.calls ? `בערך ${moneyText(u.month.cost)}` : "עוד לא נספר כלום")),
+    h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "החשבון שלי"),
+      h("div", { class: "list" },
+        usageLine("היום", u.today),
+        usageLine(`ב${month}`, u.month),
+        usageLine(u.since ? `מאז ${sinceFmt.format(new Date(u.since))}` : "מההתחלה", u.total))),
+  ];
+  if (u.kinds?.length) {
+    body.push(h("section", { class: "section" },
+      h("h3", { class: "list-header" }, `על מה זה הלך ב${month}`),
+      h("div", { class: "list" },
+        u.kinds.map((k) => {
+          const info = USAGE_KINDS[k.kind] || { label: k.kind, icon: "sparkles", color: "var(--c-gray)", count: (n) => `${n}` };
+          return usageLine(info.label, k, { sub: info.count(k.calls), iconEl: settingIcon(info.icon, info.color) });
+        }))));
+    body.push(h("section", { class: "section" },
+      h("div", { class: "list" },
+        h("div", { class: "row" }, h("span", { class: "row-title" }, "Claude קרא"), h("span", { class: "row-value" }, tokensText(u.month.input))),
+        h("div", { class: "row" }, h("span", { class: "row-title" }, "Claude כתב, כולל חשיבה"), h("span", { class: "row-value" }, tokensText(u.month.output)))),
+      h("p", { class: "list-footer" }, `ב${month}. כל טוקן ש־Claude כותב עולה פי 5 מטוקן שהוא קורא.`)));
+  }
+  const app = u.app;
+  if (app && app.total.calls > u.total.calls) {
+    const who = [S.partner ? `החשבון של ${partnerName()}` : "חשבונות נוספים", app.tests.calls ? "בדיקות של ההוראות ל־Claude" : null]
+      .filter(Boolean).join(" ו");
+    body.push(h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "כל נודניק"),
+      h("div", { class: "list" },
+        usageLine(`ב${month}`, app.month),
+        usageLine(app.since ? `מאז ${sinceFmt.format(new Date(app.since))}` : "מההתחלה", app.total)),
+      h("p", { class: "list-footer" }, `כולל ${who}. הכל יוצא מאותו מפתח API.`)));
+  }
+  const price = u.price
+    ? `המחיר משוער, לפי המחירון של ${prettyModel(u.model)}: ${perMillion(u.price.input)} למיליון טוקנים ש־Claude קורא ו־${perMillion(u.price.output)} למיליון שהוא כותב. `
+    : "";
+  body.push(h("p", { class: "list-footer usage-foot" },
+    price,
+    app?.since || u.since
+      ? `הספירה התחילה ב־${sinceFmt.format(new Date(app?.since || u.since))}, ומה שהיה לפני כן לא נספר. `
+      : "כל פתק ש־Claude קורא מעכשיו ייספר כאן. ",
+    "את החיוב המדויק רואים ב־Claude Console, יחד עם אפליקציות אחרות שמשתמשות באותו מפתח."));
+  fillSheet(d, "usage", head, h("div", { class: "sheet-body" }, ...body));
+}
+
 // ============================================================ escalation to Telegram
 // iPhone web push shows no buttons and can't ring through Silent or Focus. A
 // reminder that keeps being ignored also comes from the owner's Telegram bot,
@@ -2856,7 +3015,7 @@ async function refresh() {
     S.placeEvent = st.place_event ?? null;
     S.loaded = true;
     saveCache();
-    if (!document.querySelector("dialog.sheet[open]")) render();
+    if (!document.querySelector("dialog.sheet[open]") && !isEditing()) render();
     updateBadge();
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) { S.joined = false; showView(); return; }
@@ -2929,6 +3088,7 @@ async function boot() {
   makeSheet($("#sheet-partner"), { onRequestClose: closePartnerSheet });
   makeSheet($("#sheet-triage"), { onRequestClose: closeTriage });
   makeSheet($("#sheet-key"), { onRequestClose: () => { closeSheet($("#sheet-key")); render(); } });
+  makeSheet($("#sheet-usage"), { onRequestClose: closeUsageSheet });
 
   loadCache();
   readInviteParam();
@@ -2958,7 +3118,7 @@ async function boot() {
     ticks++;
     if (document.visibilityState !== "visible") return;
     if (ticks % 4 === 0) refresh();
-    else if (!document.querySelector("dialog.sheet[open]") && !document.querySelector(".rrow-content.dragging")) render();
+    else if (!document.querySelector("dialog.sheet[open]") && !document.querySelector(".rrow-content.dragging") && !isEditing()) render();
   }, 30_000);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
