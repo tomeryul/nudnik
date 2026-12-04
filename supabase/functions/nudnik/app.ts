@@ -1962,7 +1962,7 @@ async function routeCallTest(sql: Sql, user: User) {
     await refundCallSlot(sql, user.id, "test");
     if (e instanceof CallError && e.unauthorized) {
       throw new HttpError(409, "call_not_authorized",
-        `CallMeBot עוד לא אישר את ${callee}. מאשרים פעם אחת ב\u2066${AUTH_URL}\u2069 (התחברות עם טלגרם), ואז מנסים שוב. זה לא נספר.`);
+        `CallMeBot עוד לא אישר את ${callee}. מאשרים פעם אחת ב\u2066${AUTH_URL}\u2069 (התחברות עם טלגרם) ומנסים שוב. אם כבר אישרת, השם ב״למי להתקשר״ צריך להיות בדיוק שם המשתמש בטלגרם, או מספר טלפון במקומו. זה לא נספר.`);
     }
     if (callBusy(e)) throw new HttpError(503, "call_busy", "CallMeBot עמוס כרגע ולא הוציא את השיחה. זה לא נספר, ואפשר לנסות שוב בעוד כמה דקות.");
     throw new HttpError(502, "call_failed", e instanceof CallError

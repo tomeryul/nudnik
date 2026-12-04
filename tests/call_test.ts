@@ -208,7 +208,7 @@ await api("/settings", "PUT", { settings: { escalate: { call: { user: "@not_auth
 await gapOver();
 const testsBefore = (await user()).test_call_count;
 const unauth = await api("/call/test", "POST", {}, false);
-check(unauth.status === 409 && unauth.error === "call_not_authorized" && /api2\.callmebot\.com\/txt\/auth\.php/.test(unauth.message), "unauthorized (HTTP 200 from CallMeBot): a failure with the link", unauth);
+check(unauth.status === 409 && unauth.error === "call_not_authorized" && /api2\.callmebot\.com\/txt\/login\.php/.test(unauth.message), "unauthorized (HTTP 200 from CallMeBot): a failure with the link", unauth);
 check((await user()).test_call_count === testsBefore, "…and it isn't counted");
 await sql`update nudnik.users set call_count = 0 where id = ${UID}`;
 const rid4 = (await api("/reminders", "POST", {

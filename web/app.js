@@ -3056,8 +3056,7 @@ function escalationSection(s) {
 }
 
 // The last step: CallMeBot (free) rings the person on Telegram and reads the
-// reminder aloud. It needs a one-time Telegram login on CallMeBot's page (that
-// allows @CallMeBot_API, the bot that places the calls), and a
+// reminder aloud. It needs a one-time Telegram login on CallMeBot's page, and a
 // Telegram @username or phone number to call. No keys: done stays on the buttons.
 const CALL_AFTER = [[2, "אחרי 2 התראות"], [3, "אחרי 3 התראות"], [4, "אחרי 4 התראות"], [6, "אחרי 6 התראות"], [10, "אחרי 10 התראות"]];
 const CALL_EVERY = [[15, "כל רבע שעה"], [30, "כל חצי שעה"], [60, "כל שעה"], [0, "רק פעם אחת"]];
@@ -3090,7 +3089,7 @@ function callSection(s) {
       changeSettings({ escalate: { call: { user } } });
     });
     rows.push(
-      h("a", { class: "row", href: "https://api2.callmebot.com/txt/auth.php", target: "_blank", rel: "noopener" },
+      h("a", { class: "row", href: "https://api2.callmebot.com/txt/login.php", target: "_blank", rel: "noopener" },
         h("span", { class: "row-title" }, "אישור חד פעמי ל־CallMeBot"),
         h("span", { class: "row-value" }, "התחברות"), h("span", { class: "row-chevron" }, icon("chevron"))),
       h("label", { class: "row" }, h("span", { class: "row-title" }, "למי להתקשר"), input),
