@@ -106,6 +106,8 @@ html {
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
   background: var(--desk);
+  /* the app keeps its own place across re-renders (keepPlace in app.js); the browser's anchoring would fight it */
+  overflow-anchor: none;
 }
 @supports (-webkit-touch-callout: none) and (font: -apple-system-body) {
   html { font: -apple-system-body; }

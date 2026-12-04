@@ -238,7 +238,8 @@ function showView() {
   const key = currentViewKey();
   for (const [k, sel] of Object.entries(VIEWS)) $(sel).classList.toggle("active", k === key);
   $("#dock").hidden = key === "join" || key === "settings";
-  render();
+  unguard?.(); // a new view starts at its own place, top included
+  paint(key);
   scrollTo(0, scrollPos[key] ?? 0);
 }
 function navigate(change) {
@@ -253,13 +254,73 @@ function switchTab(tab) {
   });
 }
 
+/** Draws the current view again, in the same place on the page (see keepPlace). */
 function render() {
   const key = currentViewKey();
+  const view = $(VIEWS[key]);
+  const place = placeIn(view);
+  paint(key);
+  if (currentViewKey() === key) keepPlace(view, place); // a view can send us elsewhere (a deleted drawer)
+}
+function paint(key) {
   if (key === "home") renderHome();
   else if (key === "cats") renderCats();
   else if (key === "cat") renderCategory();
   else if (key === "settings") renderSettings();
   else if (key === "join") renderJoin();
+}
+
+// ============================================================ keeping the place in the list
+// A render swaps every node of the view, so the browser loses track of what was on
+// screen. On iPhone that threw the list back to the top, e.g. right after ticking a
+// reminder. So the page keeps its own place: the browser's scroll anchoring is off
+// (overflow-anchor in styles.css), and the first row in sight stays where it was,
+// even when the ticked reminder moves up to "today" above it.
+
+/** The first reminder row in sight under the nav bar, and how far down the screen it is. */
+function placeIn(view) {
+  const place = { y: scrollY, id: null, top: 0 };
+  if (!view || scrollY <= 0) return place;
+  const floor = view.querySelector(".navbar")?.getBoundingClientRect().bottom ?? 0;
+  for (const row of view.querySelectorAll(".rrow[data-id]:not(.leaving)")) {
+    const box = row.getBoundingClientRect();
+    if (box.top >= innerHeight) break;
+    if (box.bottom > floor) return { ...place, id: row.dataset.id, top: box.top };
+  }
+  return place;
+}
+
+function keepPlace(view, place) {
+  let to = place.y;
+  if (place.id) {
+    const row = [...view.querySelectorAll(".rrow[data-id]")].find((x) => x.dataset.id === place.id);
+    if (row) to = scrollY + row.getBoundingClientRect().top - place.top;
+  }
+  to = Math.round(Math.max(0, Math.min(to, document.documentElement.scrollHeight - innerHeight)));
+  if (Math.abs(scrollY - to) >= 1) scrollTo(0, to);
+  if (to > 0) guardTop(to);
+}
+
+/**
+ * iPhone can apply a jump a moment after the render, out of reach of the line above.
+ * For a short while, a leap straight to the very top that no finger made is put back.
+ * A real scroll up passes through the values in between; this only catches a leap.
+ */
+let fingerDown = false;
+for (const [type, down] of [["touchstart", true], ["touchend", false], ["touchcancel", false]]) {
+  addEventListener(type, (e) => { fingerDown = down && e.touches.length > 0; }, { capture: true, passive: true });
+}
+let unguard = null;
+function guardTop(to) {
+  unguard?.();
+  let last = scrollY;
+  const onScroll = () => {
+    if (!fingerDown && scrollY < 1 && last - scrollY > 120) scrollTo(0, to);
+    else last = scrollY;
+  };
+  addEventListener("scroll", onScroll, { passive: true });
+  const timer = setTimeout(() => unguard?.(), 600);
+  unguard = () => { removeEventListener("scroll", onScroll); clearTimeout(timer); unguard = null; };
 }
 
 // ============================================================ reminder rows (notebook lines)
