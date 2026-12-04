@@ -222,6 +222,12 @@ export class MockApi {
     const open = this.db.reminders.filter((r) => !r.done_at);
     return { plan: heuristicOrganize(open, this.db.categories) };
   }
+  async usage() {
+    // The demo never calls Claude.
+    const zero = { calls: 0, input: 0, output: 0, cost: 0 };
+    return { model: "demo", price: null, since: null, today: zero, month: zero, total: zero, kinds: [],
+      app: { since: null, today: zero, month: zero, total: zero, tests: zero } };
+  }
   async applyOrganize(plan) {
     const keyToId = new Map();
     for (const c of plan.categories) {

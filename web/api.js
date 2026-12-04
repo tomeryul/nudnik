@@ -64,6 +64,8 @@ class HttpApi {
   deleteCategory(id) { return this.req(`/categories/${id}`, { method: "DELETE" }); }
   organize() { return this.req("/organize", { method: "POST", body: {} }); }
   applyOrganize(plan) { return this.req("/organize/apply", { method: "POST", body: { plan } }); }
+  /** Claude tokens used: today, this month and in all, for this account and the whole app. */
+  usage() { return this.req("/usage"); }
   subscribe(subscription) { return this.req("/push/subscribe", { method: "POST", body: { subscription } }); }
   unsubscribe(endpoint) { return this.req("/push/unsubscribe", { method: "POST", body: { endpoint } }); }
   testPush() { return this.req("/push/test", { method: "POST", body: {} }); }

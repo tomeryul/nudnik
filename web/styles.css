@@ -933,3 +933,23 @@ a.btn { text-decoration: none; }
 }
 .field-eye[aria-pressed="true"] { color: var(--pen); }
 .triage-all { margin-block-start: 16px; }
+
+/* ------------------------------------------------------------ Claude tokens used (Settings → טוקנים החודש) */
+.usage-note {
+  --tone: var(--st-blue);
+  position: relative; margin: 22px auto 30px; inline-size: min(260px, 72%); padding: 26px 16px 16px; text-align: center;
+  background: var(--tone); color: var(--note-ink); border-radius: 3px; rotate: -1.4deg;
+  box-shadow: var(--note-shadow); filter: var(--paper-dim);
+}
+.usage-note::before {
+  content: ""; position: absolute; inset-block-start: -10px; left: 50%; translate: -50% 0;
+  inline-size: 76px; block-size: 22px; background: var(--tape); rotate: -2deg; box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+}
+.usage-num { font-size: 3.1rem; line-height: 1; color: #2648A8; unicode-bidi: isolate; }
+.usage-cap { font-size: 1.4rem; line-height: 1.1; margin-block-start: 6px; }
+.usage-cost { font-size: .9rem; color: rgba(43, 38, 32, .7); margin-block-start: 6px; }
+.usage-title { display: flex; flex-direction: column; gap: 2px; }
+.usage-title small, .usage-val small { font-size: .78rem; color: var(--ink-2); font-weight: 400; }
+.usage-val { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; text-align: end; flex: none; }
+.usage-val b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.usage-foot { margin: -8px calc(var(--margin) + 6px) 8px; }
