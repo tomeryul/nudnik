@@ -838,6 +838,85 @@ function changeSettings(patch) {
   }, 400);
 }
 
+// ------------------------------------------------------------ appearance (theme.js, saved on this device)
+const theme = () => window.nudnikTheme || null;
+const THEME_BY = [["system", "כמו האייפון"], ["sun", "בשקיעה ובזריחה"], ["hours", "בשעות קבועות"]];
+const setTheme = (patch) => theme()?.set(patch, render);
+function themeOption(kind, label, checked) {
+  return h("button", {
+    class: "theme-option", role: "radio", "aria-checked": String(checked), dataset: { kind },
+    onclick: () => setTheme({ auto: false, pick: kind }),
+  },
+    h("span", { class: `theme-shot ${kind}`, "aria-hidden": "true" },
+      h("span", { class: "ts-title" }),
+      h("span", { class: "ts-notes" }, h("span", { class: "ts-sticky" }), h("span", { class: "ts-sticky" })),
+      h("span", { class: "ts-page" }, h("i"), h("i"), h("i")),
+      h("span", { class: "ts-dock" }, h("span", { class: "ts-write" }), h("span", { class: "ts-mic" }))),
+    h("span", { class: "theme-name" }, label),
+    h("span", { class: "theme-check", "aria-hidden": "true" }, icon("check")));
+}
+function appearanceFooter(t) {
+  if (!t.auto) return t.pick === "dark" ? "נודניק נשאר כהה, גם כשהאייפון בהיר." : "נודניק נשאר בהיר, גם כשהאייפון כהה.";
+  if (t.by === "system") return "נודניק מתחלף יחד עם האייפון (הגדרות ← תצוגה ובהירות).";
+  if (t.by === "hours") {
+    return t.from === t.to ? "כשהשעות זהות, נודניק נשאר בהיר." : `כהה מ־${t.from} עד ${t.to}, ובשאר היום בהיר.`;
+  }
+  const w = theme().sunWindow();
+  if (!w) return "כהה מהשקיעה ועד הזריחה.";
+  return w.set
+    ? `כהה מהשקיעה ועד הזריחה. היום: מ־${formatTime(w.set)} עד ${formatTime(w.rise)} בבוקר.`
+    : `כהה עד הזריחה ב־${formatTime(w.rise)}, ושוב מהשקיעה.`;
+}
+/**
+ * An hour for the dark window. iPhone fires change while the time wheel is still
+ * open, and rebuilding the screen then would close it, so a pick only updates the
+ * label, the colours and the footer in place.
+ */
+function themeTimeRow(label, key, value) {
+  const shown = h("span", {}, value);
+  const input = h("input", { type: "time", value, class: "overlay-input", "aria-label": label });
+  const pick = () => {
+    if (!input.value || input.value === theme()?.get()[key]) return;
+    shown.textContent = input.value;
+    theme()?.set({ [key]: input.value });
+    syncAppearance();
+  };
+  input.addEventListener("input", pick);
+  input.addEventListener("change", pick);
+  return h("label", { class: "row" }, h("span", { class: "row-title" }, label), h("span", { class: "time-pill" }, shown, input));
+}
+/** Which preview is checked, and the footer, without rebuilding the screen. */
+function syncAppearance() {
+  const T = theme();
+  const box = document.querySelector(".theme-picker");
+  if (!T || !box) return;
+  const showing = T.now().theme;
+  for (const b of box.querySelectorAll(".theme-option")) b.setAttribute("aria-checked", String(b.dataset.kind === showing));
+  const footer = document.getElementById("theme-footer");
+  if (footer) footer.textContent = appearanceFooter(T.get());
+}
+function appearanceSection(s) {
+  const T = theme();
+  if (!T) return document.createDocumentFragment();
+  // sunset and sunrise by the city Shabbat mode uses (Jerusalem unless changed)
+  if (T.get().city !== s.shabbat.city) T.set({ city: s.shabbat.city });
+  const t = T.get();
+  const showing = T.now().theme;
+  const hours = t.auto && t.by === "hours";
+  return h("section", { class: "section" },
+    h("h3", { class: "list-header" }, "מראה"),
+    h("div", { class: "list" },
+      h("div", { class: "theme-picker", role: "radiogroup", "aria-label": "מראה" },
+        themeOption("light", "בהיר", showing === "light"),
+        themeOption("dark", "כהה", showing === "dark")),
+      switchRow("אוטומטי", t.auto, (on) => setTheme(on ? { auto: true } : { auto: false, pick: showing }),
+        settingIcon("contrast", "var(--c-blue)")),
+      t.auto ? selectRow("מתי מתחלף", t.by, THEME_BY, (val) => setTheme({ by: val })) : null,
+      hours ? themeTimeRow("כהה מ־", "from", t.from) : null,
+      hours ? themeTimeRow("בהיר מ־", "to", t.to) : null),
+    h("p", { class: "list-footer", id: "theme-footer" }, appearanceFooter(t)));
+}
+
 function renderSettings() {
   const v = $(VIEWS.settings);
   const s = withDefaults(S.settings);
@@ -885,6 +964,8 @@ function renderSettings() {
         s.wrap.enabled ? timeRow("בשעה", s.wrap.at, (val) => changeSettings({ wrap: { at: val } })) : null),
       h("p", { class: "list-footer" },
         "בבוקר: מה שמחכה היום, ומה שעוד בלי מועד כדי לתת לו זמן. בערב: מה שנשאר פתוח, לסמן מה נעשה ולהעביר את השאר הלאה בהקשה.")),
+
+    appearanceSection(s),
 
     h("section", { class: "section" },
       h("div", { class: "list" },
@@ -2852,6 +2933,7 @@ async function boot() {
   loadCache();
   readInviteParam();
   showView();
+  theme()?.onChange(syncAppearance); // the clock switched it while Settings is open
   registerServiceWorker();
   navigator.serviceWorker?.addEventListener("message", (e) => {
     if (e.data?.type === "open") refresh().then(() => handleDeepLink(e.data.url));
