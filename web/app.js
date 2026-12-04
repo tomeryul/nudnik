@@ -51,6 +51,7 @@ const S = {
   invite: null, // an invitation still open: { name, created_at, expires_at }
   pendingInvite: null, // a code from an invitation link (?invite=…), waiting to be used
   placeEvent: null, // the last place automation that reached the server: { place, at }
+  usage: null, // Claude tokens used (GET /usage), loaded when Settings opens
 };
 const scrollPos = {};
 
@@ -915,6 +916,7 @@ function renderSettings() {
       h("div", { class: "list" },
         h("div", { class: "row" }, settingIcon("sparkles", "linear-gradient(135deg,#8B7CFF,#5A45E6)"),
           h("span", { class: "row-title" }, "מודל"), h("span", { class: "row-value" }, prettyModel(S.config?.model))),
+        isDemo ? null : usageRow(),
         h("button", { class: "row action", onclick: startOrganize }, "לסדר את כל המגירות מחדש")),
       h("p", { class: "list-footer" }, S.config?.ai === false
         ? "Claude עוד לא מחובר: צריך להוסיף את מפתח ה־API בהגדרות השרת."
@@ -2217,6 +2219,142 @@ function openKeySheet() {
   openSheet(d);
 }
 
+// ============================================================ Claude tokens used
+// Every call to Claude is counted on the server with its list price (GET /usage).
+// Settings shows this month's tokens; the sheet has today, the month, everything,
+// what they went on, and the whole app (a partner's account and prompt tests too).
+const numFmt = new Intl.NumberFormat("he-IL");
+const monthFmt = new Intl.DateTimeFormat("he-IL", { month: "long" });
+const sinceFmt = new Intl.DateTimeFormat("he-IL", { day: "numeric", month: "long" });
+/** 48,210 · 1.2 מיליון */
+const tokensText = (n) => (n >= 1e6 ? `${(n / 1e6).toLocaleString("he-IL", { maximumFractionDigits: 1 })} מיליון` : numFmt.format(Math.round(n)));
+/** Small amounts read better in cents: "0.4 סנט", "45 סנט", "$1.25". */
+function moneyText(usd) {
+  if (!usd) return "0 סנט";
+  const cents = usd * 100;
+  if (cents < 0.1) return "פחות מעשירית סנט";
+  if (cents < 10) return `${cents.toLocaleString("he-IL", { maximumFractionDigits: 1 })} סנט`;
+  if (cents < 100) return `${Math.round(cents)} סנט`;
+  return `‎$${usd.toFixed(2)}`;
+}
+const tallyTokens = (t) => (t ? t.input + t.output : 0);
+/** A list price: "$0.10", "$2". */
+const perMillion = (usd) => `\u200e$${usd < 1 ? usd.toFixed(2) : usd.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+const USAGE_KINDS = {
+  note: { label: "קריאת פתקים", icon: "pencil", color: "var(--c-blue)", count: (n) => (n === 1 ? "פתק אחד" : `${numFmt.format(n)} פתקים`) },
+  chat: { label: "משימות מתוך שיחות", icon: "people", color: "var(--c-green)", count: (n) => (n === 1 ? "שיחה אחת" : `${numFmt.format(n)} שיחות`) },
+  command: { label: "״סיימתי עם…״ ו״להזיז את…״", icon: "check", color: "var(--c-teal)", count: (n) => (n === 1 ? "פעם אחת" : `${numFmt.format(n)} פעמים`) },
+  organize: { label: "סידור המגירות", icon: "folder", color: "var(--c-orange)", count: (n) => (n === 1 ? "פעם אחת" : `${numFmt.format(n)} פעמים`) },
+  heads_up: {
+    label: "תזכורת מוקדמת", icon: "sparkles", color: "linear-gradient(135deg,#8B7CFF,#5A45E6)",
+    count: (n) => (n === 1 ? "בדיקה יומית אחת" : `${numFmt.format(n)} בדיקות יומיות`),
+  },
+};
+
+let usageAt = 0;
+let usageBusy = false;
+async function loadUsage(force = false) {
+  if (isDemo || usageBusy || (!force && Date.now() - usageAt < 30_000)) return;
+  usageBusy = true;
+  try {
+    S.usage = await api.usage();
+  } catch { /* keep the last numbers */ } finally {
+    usageBusy = false;
+    usageAt = Date.now(); // also after a failure, so Settings doesn't ask again on every render
+  }
+  if ($("#sheet-usage").open) renderUsageSheet();
+  else if (currentViewKey() === "settings" && !document.querySelector("dialog.sheet[open]") && !isEditing()) render();
+}
+
+function usageRow() {
+  loadUsage();
+  const u = S.usage;
+  return h("button", { class: "row", onclick: openUsageSheet }, settingIcon("chart", "var(--c-teal)"),
+    h("span", { class: "row-title" }, "טוקנים החודש"),
+    h("span", { class: "row-value" }, u ? tokensText(tallyTokens(u.month)) : "…"),
+    h("span", { class: "row-chevron" }, icon("chevron")));
+}
+
+function openUsageSheet() {
+  renderUsageSheet();
+  openSheet($("#sheet-usage"));
+  loadUsage(true);
+}
+function closeUsageSheet() {
+  closeSheet($("#sheet-usage"));
+  render();
+}
+
+/** A row with a title (and an optional second line) and tokens over cost on the other side. */
+function usageLine(title, t, { sub = null, iconEl = null } = {}) {
+  return h("div", { class: "row" }, iconEl,
+    h("span", { class: "row-title usage-title" }, h("span", {}, title), sub ? h("small", {}, sub) : null),
+    h("span", { class: "usage-val" }, h("b", {}, tokensText(tallyTokens(t))), h("small", {}, moneyText(t?.cost))));
+}
+
+function renderUsageSheet() {
+  const d = $("#sheet-usage");
+  const u = S.usage;
+  const month = monthFmt.format(new Date());
+  const head = h("div", { class: "sheet-head" },
+    h("div", { class: "sheet-grabber" }),
+    h("div", { class: "sheet-bar" },
+      h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeUsageSheet }, icon("xmark")),
+      h("h2", { id: "usage-title" }, "טוקנים של Claude"),
+      h("span", {})));
+  if (!u) {
+    fillSheet(d, "loading", head, h("div", { class: "sheet-body" }, h("p", { class: "ai-note" }, "סופר…")));
+    return;
+  }
+  const body = [
+    h("div", { class: "usage-note" },
+      h("div", { class: "usage-num hand", dir: "ltr" }, tokensText(tallyTokens(u.month))),
+      h("div", { class: "usage-cap hand" }, `טוקנים ב${month}`),
+      h("div", { class: "usage-cost" }, u.month.calls ? `בערך ${moneyText(u.month.cost)}` : "עוד לא נספר כלום")),
+    h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "החשבון שלי"),
+      h("div", { class: "list" },
+        usageLine("היום", u.today),
+        usageLine(`ב${month}`, u.month),
+        usageLine(u.since ? `מאז ${sinceFmt.format(new Date(u.since))}` : "מההתחלה", u.total))),
+  ];
+  if (u.kinds?.length) {
+    body.push(h("section", { class: "section" },
+      h("h3", { class: "list-header" }, `על מה זה הלך ב${month}`),
+      h("div", { class: "list" },
+        u.kinds.map((k) => {
+          const info = USAGE_KINDS[k.kind] || { label: k.kind, icon: "sparkles", color: "var(--c-gray)", count: (n) => `${n}` };
+          return usageLine(info.label, k, { sub: info.count(k.calls), iconEl: settingIcon(info.icon, info.color) });
+        }))));
+    body.push(h("section", { class: "section" },
+      h("div", { class: "list" },
+        h("div", { class: "row" }, h("span", { class: "row-title" }, "Claude קרא"), h("span", { class: "row-value" }, tokensText(u.month.input))),
+        h("div", { class: "row" }, h("span", { class: "row-title" }, "Claude כתב, כולל חשיבה"), h("span", { class: "row-value" }, tokensText(u.month.output)))),
+      h("p", { class: "list-footer" }, `ב${month}. כל טוקן ש־Claude כותב עולה פי 5 מטוקן שהוא קורא.`)));
+  }
+  const app = u.app;
+  if (app && app.total.calls > u.total.calls) {
+    const who = [S.partner ? `החשבון של ${partnerName()}` : "חשבונות נוספים", app.tests.calls ? "בדיקות של ההוראות ל־Claude" : null]
+      .filter(Boolean).join(" ו");
+    body.push(h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "כל נודניק"),
+      h("div", { class: "list" },
+        usageLine(`ב${month}`, app.month),
+        usageLine(app.since ? `מאז ${sinceFmt.format(new Date(app.since))}` : "מההתחלה", app.total)),
+      h("p", { class: "list-footer" }, `כולל ${who}. הכל יוצא מאותו מפתח API.`)));
+  }
+  const price = u.price
+    ? `המחיר משוער, לפי המחירון של ${prettyModel(u.model)}: ${perMillion(u.price.input)} למיליון טוקנים ש־Claude קורא ו־${perMillion(u.price.output)} למיליון שהוא כותב. `
+    : "";
+  body.push(h("p", { class: "list-footer usage-foot" },
+    price,
+    app?.since || u.since
+      ? `הספירה התחילה ב־${sinceFmt.format(new Date(app?.since || u.since))}, ומה שהיה לפני כן לא נספר. `
+      : "כל פתק ש־Claude קורא מעכשיו ייספר כאן. ",
+    "את החיוב המדויק רואים ב־Claude Console, יחד עם אפליקציות אחרות שמשתמשות באותו מפתח."));
+  fillSheet(d, "usage", head, h("div", { class: "sheet-body" }, ...body));
+}
+
 // ============================================================ escalation to Telegram
 // iPhone web push shows no buttons and can't ring through Silent or Focus. A
 // reminder that keeps being ignored also comes from the owner's Telegram bot,
@@ -2869,6 +3007,7 @@ async function boot() {
   makeSheet($("#sheet-partner"), { onRequestClose: closePartnerSheet });
   makeSheet($("#sheet-triage"), { onRequestClose: closeTriage });
   makeSheet($("#sheet-key"), { onRequestClose: () => { closeSheet($("#sheet-key")); render(); } });
+  makeSheet($("#sheet-usage"), { onRequestClose: closeUsageSheet });
 
   loadCache();
   readInviteParam();
