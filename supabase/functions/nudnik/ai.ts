@@ -7,6 +7,7 @@
 // UUIDs and maps them back, and it rolls a time that already passed today to
 // tomorrow.
 import Anthropic from "npm:@anthropic-ai/sdk@1.14.0";
+import { HEBREW_MONTH_NAMES, nextHebrewDate } from "./calendar.ts";
 import { addDays } from "./time.ts";
 
 export const MODEL = Deno.env.get("CLAUDE_MODEL") ?? "claude-haiku-5-5";
@@ -32,6 +33,9 @@ export const COLORS = [
   "blue", "indigo", "purple", "pink", "brown", "gray",
 ] as const;
 export const NAG_CHOICES = [0, 5, 10, 15, 30, 60, 120] as const;
+/** Places an iPhone Shortcuts automation can report (see the place route in app.ts). */
+export const PLACES = ["arrive:home", "leave:home", "arrive:work", "leave:work", "car"] as const;
+export type Place = typeof PLACES[number];
 
 export class AiError extends Error {
   constructor(public code: string, message?: string) {
@@ -69,6 +73,28 @@ const NEW_CATEGORY_SCHEMA = {
   },
 };
 
+const REPEAT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["freq", "every", "weekdays", "hebrew"],
+  properties: {
+    freq: { type: "string", enum: ["daily", "weekly", "monthly", "yearly"] },
+    every: { type: "integer", description: "1, or 2 for every other one, or the number said" },
+    weekdays: { type: "array", items: { type: "integer" }, description: "weekly only: 0 = Sunday … 6 = Saturday; otherwise []" },
+    hebrew: { type: "boolean", description: "yearly by the Hebrew calendar" },
+  },
+};
+
+const HEBREW_DATE_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["day", "month"],
+  properties: {
+    day: { type: "integer", description: "1 to 30" },
+    month: { type: "string", enum: [...HEBREW_MONTH_NAMES] },
+  },
+};
+
 const PARSE_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -81,13 +107,16 @@ const PARSE_SCHEMA = {
         type: "object",
         additionalProperties: false,
         required: [
-          "title", "notes", "due_local", "category", "new_category",
+          "title", "notes", "due_local", "repeat", "hebrew_date", "place", "category", "new_category",
           "priority", "nag_every_min", "nag_lines",
         ],
         properties: {
-          title: { type: "string", description: "Short, actionable, no date or time words" },
+          title: { type: "string", description: "Short, actionable, no date, time, repeat or place words" },
           notes: nullable({ type: "string" }),
           due_local: nullable({ type: "string", description: "Local wall-clock time YYYY-MM-DDTHH:mm, or null" }),
+          repeat: nullable(REPEAT_SCHEMA),
+          hebrew_date: nullable(HEBREW_DATE_SCHEMA),
+          place: nullable({ type: "string", enum: [...PLACES] }),
           category: nullable({ type: "string", description: "Handle of an existing category, like c1, or null" }),
           new_category: nullable(NEW_CATEGORY_SCHEMA),
           priority: { type: "string", enum: ["low", "normal", "high"] },
@@ -138,7 +167,7 @@ const PARSE_SYSTEM = `You are the brain of "נודניק" (Nudnik), a Hebrew rem
 ## title
 - Short and actionable, in the language of the note (usually Hebrew), at most about 60 characters.
 - Usually starts with a verb in the infinitive: "להתקשר לאמא", "לשלם חשבון חשמל", "לקבוע תור לרופא שיניים".
-- Keep the names, places and objects from the note. Leave out every date and time word ("מחר", "בשמונה", "בעוד שעה"): the time goes in due_local.
+- Keep the names, places and objects from the note. Leave out every date and time word ("מחר", "בשמונה", "בעוד שעה"): the time goes in due_local. Leave out repeat words ("כל יום", "כל שבוע") and the place trigger ("כשאגיע הביתה") too: they go in repeat and place.
 
 ## notes
 - Details worth keeping that don't fit in the title: items to buy, an address, a phone number, a link, an amount, a deadline. Otherwise null.
@@ -157,8 +186,31 @@ When to send the first notification, as local wall-clock time "YYYY-MM-DDTHH:mm"
 - A day with no time → 09:00 that day, or the part of the day mentioned ("מחר בערב" → tomorrow at 19:00).
 - Day words: "היום" today, "מחר" tomorrow, "מחרתיים" the day after tomorrow. A weekday name ("ביום שלישי", "בשלישי") → the next such day after today. "בשבוע הבא" with no day → the day marked "השבוע הבא" in the calendar (the coming Sunday). "בסוף השבוע" or "בסופ״ש" → the day marked "סוף השבוע" in the calendar (the coming Friday, which can be tomorrow).
 - A calendar date ("ב-15", "ב-15.12", "ב-15 לדצמבר") → that date, this month or year if it is still ahead, otherwise the next one.
+- A holiday ("לפני פסח", "בערב ראש השנה", "בחנוכה", "אחרי החגים"): read its date from the holiday list in the user message. "לפני <holiday>" is a deadline on the day before its eve (ערב). "אחרי החגים" in the autumn is the day after שמיני עצרת.
 - A deadline ("עד מחר בצהריים", "לפני יום חמישי") is not the reminder time: remind early enough to act. Use 09:00 on the deadline day, or 3 hours before the deadline time if that is earlier. Put the deadline itself in notes ("עד מחר ב-13:00").
 - The result must be later than NOW.
+
+## repeat
+For a task that comes back on a schedule. Otherwise null, which is most notes.
+- Only when the note says it repeats: "כל יום", "כל בוקר", "כל ערב", "כל שבוע", "כל יום ראשון", "בימים א׳ וג׳", "כל שבועיים", "כל חודש", "כל 1 לחודש", "פעם בחודש", "כל שנה", "כל שנה ב-12.3", "יום הולדת" with "כל שנה", "אזכרה" or "יארצייט".
+- freq: "daily", "weekly", "monthly" or "yearly". "כל בוקר" / "כל ערב" are daily. "כל יום חול" / "בימי חול" are weekly on [0,1,2,3,4].
+- every: 1, or 2 for "כל יומיים", "כל שבועיים", "כל חודשיים", or the number said ("כל 3 חודשים" → monthly, every 3).
+- weekdays: weekly only, the days said, 0 = Sunday to 6 = Saturday ("כל יום שני וחמישי" → [1,4]). For "כל שבוע" with no day, [] (the day of due_local). Not weekly → [].
+- hebrew: true only for a yearly date of the Hebrew calendar: a Hebrew date (with hebrew_date), a holiday, a "יום הולדת עברי", an "אזכרה" or "יארצייט". Otherwise false.
+- due_local is the first time it happens: "כל יום ראשון ב-9" → the coming Sunday at 09:00; "כל 1 לחודש" → the next 1st at 09:00; "כל בוקר ב-8" → the next 08:00. No hour said → 09:00, or the part of the day ("כל ערב" → 19:00).
+
+## hebrew_date
+- When the note gives a date of the Hebrew calendar ("בט״ו בשבט", "בי״ז בתמוז", "בכ׳ באלול"): day is 1 to 30 and month is one of the listed month names; plain "אדר" is "אדר". The app turns it into the right day, so due_local only has to carry the hour (on today's date). Otherwise null.
+- A holiday is not a hebrew_date: holidays are in the list in the user message. Only a yearly reminder on a holiday ("כל שנה בחנוכה להדליק נרות") needs its Hebrew date: ראש השנה 1 תשרי, יום כיפור 10 תשרי, סוכות 15 תשרי, חנוכה 25 כסלו, ט״ו בשבט 15 שבט, פורים 14 אדר, פסח 15 ניסן, ל״ג בעומר 18 אייר, שבועות 6 סיוון.
+
+## place
+For a task tied to arriving at or leaving a place, instead of a time. The user's phone tells the app when it happens. Otherwise null.
+- "כשאגיע הביתה", "כשאני בבית", "כשנחזור הביתה" → "arrive:home".
+- "כשאצא מהבית", "לפני שיוצאים מהבית", "ביציאה מהבית" → "leave:home".
+- "כשאגיע לעבודה", "כשאגיע למשרד", "בעבודה" → "arrive:work".
+- "כשאצא מהעבודה", "בדרך הביתה" → "leave:work".
+- "כשאכנס לאוטו", "באוטו", "כשאני נוסע", "בנסיעה" → "car".
+- With a place, due_local is null: the reminder waits for the place. A day word that came with it ("מחר כשאגיע הביתה") goes in notes.
 
 ## category and new_category
 Categories are the folders the user browses.
@@ -215,6 +267,15 @@ Three reminders, none with a time cue, so all three have due null:
 - "לקנות מתנה לנועה": new_category יום הולדת לנועה 🎂 pink.
 - "להזמין עוגה ליום ההולדת של נועה": the same new_category יום הולדת לנועה 🎂 pink.
 - "לסדר את המחסן": category "c1"; priority low (מתישהו).
+
+Example 4
+NOW: 2026-05-12 20:30, Tuesday. Existing categories: c1 🛒 קניות, c2 🩺 בריאות.
+Note: "כל בוקר בשמונה לקחת כדור, כשאגיע הביתה להוציא את הכביסה, וכל שנה בי״ח בתשרי יום הולדת לסבתא"
+Three reminders:
+- "לקחת כדור": due 2026-05-13T08:00; repeat daily, every 1, weekdays [], hebrew false; category "c2".
+- "להוציא את הכביסה": due null; place "arrive:home"; new_category בית 🏠 orange.
+- "יום הולדת לסבתא": hebrew_date day 18, month "תשרי"; due 2026-05-12T09:00 (the app sets the day); repeat yearly, every 1, weekdays [], hebrew true; new_category משפחה ❤️ pink.
+In Examples 1 to 3 repeat, hebrew_date and place are null.
 
 These examples show the reasoning only. Always fill all the fields, including 4 nag_lines for every reminder.`;
 
@@ -375,10 +436,20 @@ export interface ExistingCategory {
   emoji: string | null;
 }
 
+export interface ParsedRepeat {
+  freq: "daily" | "weekly" | "monthly" | "yearly";
+  every: number;
+  weekdays: number[];
+  hebrew: boolean;
+}
+
 export interface ParsedReminder {
   title: string;
   notes: string | null;
   due_local: string | null;
+  repeat: ParsedRepeat | null;
+  hebrew_date: { day: number; month: string } | null;
+  place: Place | null;
   category_id: string | null;
   new_category: { name: string; emoji: string; color: string } | null;
   priority: "low" | "normal" | "high";
@@ -402,6 +473,8 @@ export interface NowInfo {
   weekday: number; // 0 = Sunday
   tz: string;
   upcoming: { date: string; weekday: number }[]; // the next days, starting tomorrow
+  hebrew?: string; // today's Hebrew date, "כ״ג כסלו תשפ״ז"
+  holidays?: string[]; // "- 2027-04-21 (Wed) ערב פסח", the coming year (calendar.ts)
 }
 
 export function describeNow(now: NowInfo): string {
@@ -419,10 +492,12 @@ export function describeNow(now: NowInfo): string {
     return `- ${d.date}, יום ${HE_WEEKDAYS[d.weekday]} (${EN_WEEKDAYS[d.weekday]})${marks.length ? ` = ${marks.join(", ")}` : ""}`;
   });
   return [
-    `NOW: ${date} ${time}, יום ${HE_WEEKDAYS[now.weekday]} (${EN_WEEKDAYS[now.weekday]}). Time zone: ${now.tz}.`,
+    `NOW: ${date} ${time}, יום ${HE_WEEKDAYS[now.weekday]} (${EN_WEEKDAYS[now.weekday]}). Time zone: ${now.tz}.` +
+    (now.hebrew ? ` Hebrew date: ${now.hebrew}.` : ""),
     "",
     "Calendar:",
     ...lines,
+    ...(now.holidays?.length ? ["", "Holidays in Israel, the coming year:", ...now.holidays] : []),
   ].join("\n");
 }
 
@@ -505,6 +580,19 @@ export function rollPastToday(due: string | null, now: NowInfo): string | null {
   return `${now.upcoming[0].date}T${time}`;
 }
 
+/** A Hebrew date from the model becomes the next matching day; the hour stays (09:00 when there is none). */
+export function withHebrewDate(
+  due: string | null,
+  hd: { day: number; month: string } | null | undefined,
+  now: NowInfo,
+): string | null {
+  if (!hd) return due;
+  const next = nextHebrewDate(Number(hd.day), String(hd.month ?? ""), now.local.slice(0, 10));
+  if (!next) return due;
+  const time = due && LOCAL_RE.test(due) ? due.slice(11) : "09:00";
+  return `${next.date}T${time}`;
+}
+
 export async function parseNote(
   text: string,
   now: NowInfo,
@@ -561,10 +649,135 @@ export async function parseNote(
   const reminders = (data.reminders ?? []).map(({ category, assignee, ...r }) => ({
     ...r,
     category_id: category ? cats.toId.get(category.trim()) ?? null : null,
-    due_local: rollPastToday(r.due_local, now),
+    due_local: rollPastToday(withHebrewDate(r.due_local, r.hebrew_date, now), now),
     ...(partner ? { assignee: isAssignee(assignee) ? assignee : "me" as Assignee } : {}),
   }));
   return { reminders, usage, candidates: data.candidates };
+}
+
+// ---------------------------------------------------------------- commands
+//
+// "סיימתי עם החשמל", "להזיז את הרופא לחמישי", "תמחק את התור": a message about
+// reminders the user already has. Read only when the text sounds like one (a
+// cheap check in code), so plain notes cost nothing extra.
+
+// First-person past ("שילמתי", "התקשרתי", "סיימנו") or a verb that changes a reminder.
+const COMMAND_HINT = new RegExp(
+  String.raw`(?:^|[\s,.!?:;"'])(?:[\u05d0-\u05ea]{2,}(?:תי|נו)|בוצע|בוצעה|נעשה|נעשתה|` +
+    String.raw`ת?(?:ל)?הזיז|תזיז|להזיז|תדחה|לדחות|דחה|תעביר את|להעביר את ה|תקדים|להקדים|` +
+    String.raw`תמחק|למחוק|מחק|תבטל|לבטל|בטל|אל תזכיר|לא צריך|לא רלוונטי|תסמן|לסמן|סמן)(?=$|[\s,.!?:;"'])`,
+  "u",
+);
+
+/** True when a note may be about existing reminders (and is worth the command reader). */
+export function looksLikeCommand(text: string): boolean {
+  const t = text.trim();
+  return t.length > 0 && t.length <= 600 && COMMAND_HINT.test(t);
+}
+
+const COMMAND_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["actions", "new_note"],
+  properties: {
+    actions: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["reminder", "action", "due_local"],
+        properties: {
+          reminder: { type: "string", description: "Handle of an existing reminder, like r2" },
+          action: { type: "string", enum: ["done", "move", "delete"] },
+          due_local: nullable({ type: "string", description: "move only: the new local time YYYY-MM-DDTHH:mm" }),
+        },
+      },
+    },
+    new_note: nullable({ type: "string", description: "The parts that are new things to remember, as written, or null" }),
+  },
+};
+
+const COMMAND_SYSTEM = `You read short messages for "נודניק" (Nudnik), a Hebrew reminders app that nags until a reminder is marked done. The user typed or dictated a message (often to Siri). It may be about reminders the user already has, which are listed with handles (r1, r2, …), and it may also hold new things to remember.
+
+# What to do
+Go through the message part by part:
+1. The user did it: "סיימתי עם…", "שילמתי…", "קניתי…", "התקשרתי ל…", "עשיתי…", "<something> בוצע", "לסמן … כבוצע" → action "done" on that reminder.
+2. The user wants it at another time: "להזיז / לדחות / להעביר את … ל…", "… ביום חמישי במקום", "להקדים את …", "תזכיר לי על … רק מחר" → action "move", with the new time in due_local.
+3. The user doesn't need it any more: "למחוק / לבטל את …", "… כבר לא רלוונטי", "לא צריך יותר …" → action "delete".
+4. Anything else is a new thing to remember. Copy it, exactly as written, into new_note. Leave out of new_note the parts you turned into actions. When nothing is new, new_note is null; when the whole message is new, actions is [] and new_note is the whole message.
+
+# Rules
+- Act only on a reminder that the message clearly means, even in other words: "שילמתי את החשמל" is "לשלם חשבון חשמל", "דיברתי עם אמא" is "להתקשר לאמא". When two reminders fit, choose the overdue one, or else the one due soonest.
+- A message about something done that matches no reminder: nothing to do, leave it out of both.
+- A task to remember is new even when its verb can also mean a change: "להעביר לדני 200 ש״ח" and "לבטל את המנוי לנטפליקס" are new tasks unless a listed reminder is exactly that and the user asks to change it.
+- A reminder already "done" can't be done again.
+- due_local for "move" is local wall-clock time "YYYY-MM-DDTHH:mm", read from NOW and the calendar: "מחר" → tomorrow at the reminder's current hour (09:00 when it has none); "בעוד שעה" → NOW plus 60 minutes; "בערב" → 19:00; "בבוקר" → 09:00; a weekday → the next such day at the reminder's current hour; "לשבוע הבא" → the day marked השבוע הבא at the reminder's current hour. It must be later than NOW.
+
+# Example
+NOW: 2026-12-03 18:00, Thursday. Reminders:
+- r1: לשלם חשבון חשמל · 2026-12-03 09:00 (overdue)
+- r2: להתקשר לאמא · 2026-12-03 19:00
+- r3: לקבוע תור לרופא שיניים · no time
+Message: "שילמתי את החשמל ותזיז את אמא למחר. וגם לקנות במבה לילדים"
+Answer: actions r1 done; r2 move 2026-12-04T19:00. new_note "לקנות במבה לילדים".
+Message: "קבעתי תור לרופא" → r3 done, new_note null.
+Message: "להעביר לדני 200 שקל מחר" → actions [], new_note "להעביר לדני 200 שקל מחר".`;
+
+export interface ExistingReminder {
+  id: string;
+  title: string;
+  due_local: string | null; // YYYY-MM-DDTHH:mm in the user's time zone
+  overdue: boolean;
+  repeat: string | null; // its label, "כל יום ראשון"
+  place: string | null;
+}
+
+export interface CommandAction {
+  reminder_id: string;
+  action: "done" | "move" | "delete";
+  due_local: string | null;
+}
+
+export async function readCommands(
+  text: string,
+  now: NowInfo,
+  reminders: ExistingReminder[],
+  opts: { effort?: Effort; system?: string } = {},
+): Promise<{ actions: CommandAction[]; new_note: string | null; usage: AiUsage | null }> {
+  if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
+    const m = await fakeModule();
+    if (m.heuristicCommands) return { ...m.heuristicCommands(text, reminders, now.local), usage: null };
+    return { actions: [], new_note: text, usage: null };
+  }
+  const byHandle = new Map<string, ExistingReminder>();
+  const list = reminders.map((r, i) => {
+    const handle = `r${i + 1}`;
+    byHandle.set(handle, r);
+    const when = r.due_local ? r.due_local.replace("T", " ") : r.place ? `waits for a place (${r.place})` : "no time";
+    return `- ${handle}: ${r.title} · ${when}${r.overdue ? " (overdue)" : ""}${r.repeat ? ` · repeats ${r.repeat}` : ""}`;
+  }).join("\n");
+  const { data, usage } = await callJson<{
+    actions: { reminder: string; action: CommandAction["action"]; due_local: string | null }[];
+    new_note: string | null;
+  }>({
+    system: opts.system ?? COMMAND_SYSTEM,
+    user: `${describeNow(now)}\n\nThe user's open reminders:\n${list || "(none)"}\n\nMessage:\n"""\n${text}\n"""`,
+    schema: COMMAND_SCHEMA,
+    effort: opts.effort ?? PARSE_EFFORT,
+    maxTokens: 4000,
+  });
+  const seen = new Set<string>();
+  const actions: CommandAction[] = [];
+  for (const a of data.actions ?? []) {
+    const r = byHandle.get(String(a.reminder ?? "").trim());
+    if (!r || seen.has(r.id) || !["done", "move", "delete"].includes(a.action)) continue;
+    const due = a.action === "move" && a.due_local && LOCAL_RE.test(a.due_local) && a.due_local > now.local ? a.due_local : null;
+    if (a.action === "move" && !due) continue;
+    seen.add(r.id);
+    actions.push({ reminder_id: r.id, action: a.action, due_local: due });
+  }
+  const rest = typeof data.new_note === "string" && data.new_note.trim() ? data.new_note.trim() : null;
+  return { actions, new_note: rest, usage };
 }
 
 const ORGANIZE_SCHEMA = {

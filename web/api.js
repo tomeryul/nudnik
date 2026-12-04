@@ -85,4 +85,9 @@ class HttpApi {
 export const isDemo = !CFG.apiBase;
 /** Where the iPhone Shortcut posts what was shared (see the share route on the server). */
 export const shareUrl = () => new URL(`${CFG.apiBase}/share`, location.href).href;
+/** Where an iPhone Shortcuts automation reports arriving at or leaving a place. */
+export const placeUrl = (event, place) =>
+  new URL(`${CFG.apiBase}/place?${place === "car" ? "place=car" : `event=${event}&place=${place}`}`, location.href).href;
+/** The no-op target of the "save the personal code in iCloud Keychain" form. */
+export const keychainUrl = () => new URL(`${CFG.apiBase}/keychain`, location.href).href;
 export const api = isDemo ? new MockApi() : new HttpApi(CFG.apiBase);
