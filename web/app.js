@@ -3102,9 +3102,14 @@ function callSection(s) {
   const footer = !c.enabled
     ? "אם גם אחרי זה לא מגיבים, בוט מתקשר אליך בטלגרם ומקריא את הפתק. בחינם, דרך CallMeBot."
     : `${c.every ? `השיחה חוזרת ${CALL_EVERY.find(([v]) => v === c.every)?.[1] ?? `כל ${c.every} דקות`} כל עוד לא מגיבים` : "שיחה אחת לכל סבב של התעלמות"}, עד ${S.calls?.per_day ?? 12} שיחות ביום. כמה פתקים באותו זמן נקראים בשיחה אחת, ושיחת ניסיון לא נספרת.${used} CallMeBot הוא שירות חיצוני ומקבל רק את כותרת הפתק. באייפון השיחה מצלצלת (במצב שקט רק רוטטת), ולפעמים טלגרם לא משמיע את הקול. אם אין צלצול, בודקים בטלגרם ← פרטיות ← שיחות.`;
-  return h("section", { class: "section" }, h("div", { class: "list" }, ...rows), h("p", { class: "list-footer" }, footer));
+  return h("section", { class: "section" }, h("div", { class: "list" }, ...rows),
+    c.enabled && callAnswer
+      ? h("p", { class: "list-footer" }, "CallMeBot ענה לשיחת הניסיון: ", h("bdi", { dir: "ltr" }, callAnswer))
+      : null,
+    h("p", { class: "list-footer" }, footer));
 }
 let callTesting = false; // one test call at a time: a second tap while CallMeBot is dialing gets "Too many requests"
+let callAnswer = null; // what CallMeBot said to the last test call
 async function testCall() {
   if (callTesting) return;
   callTesting = true;
@@ -3112,6 +3117,9 @@ async function testCall() {
   try {
     const res = await api.testCall();
     if (res?.calls) S.calls = res.calls;
+    // CallMeBot's own answer stays under the button: when it accepted the call but can't ring, it says why.
+    const said = String(res?.answer || "").replace(/\s+/g, " ").trim();
+    callAnswer = said ? (said.length > 240 ? said.slice(0, 239) + "…" : said) : null;
     toast("מתקשר אליך בטלגרם 📞 זה יכול לקחת דקה");
   } catch (e) { toast(e.message && e.code?.startsWith("call_") ? e.message : errorText(e)); }
   callTesting = false;
