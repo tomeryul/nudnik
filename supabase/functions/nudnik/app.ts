@@ -1954,8 +1954,9 @@ async function routeCallTest(sql: Sql, user: User) {
   if (slot !== "ok") {
     throw new HttpError(429, "call_test_limit", `אפשר ${TEST_CALLS_PER_DAY()} שיחות ניסיון ביום. השיחות האמיתיות לא נפגעות מזה.`);
   }
+  let answer: string;
   try {
-    await placeCall(callee, "זו שיחת ניסיון מנודניק. ככה תישמע תזכורת שמתעלמים ממנה.");
+    answer = await placeCall(callee, "זו שיחת ניסיון מנודניק. ככה תישמע תזכורת שמתעלמים ממנה.");
   } catch (e) {
     console.error("call test", e instanceof CallError ? `${e.status} ${e.detail}` : e);
     await refundCallSlot(sql, user.id, "test");
@@ -1964,7 +1965,8 @@ async function routeCallTest(sql: Sql, user: User) {
       ? `השיחה לא יצאה: ${e.detail}. אם עוד לא אישרת את CallMeBot, שולחים \u2066/start\u2069 ל-\u2066@CallMeBot_txtbot\u2069 בטלגרם.`
       : "השיחה לא יצאה.");
   }
-  return json({ ok: true, calls: await callUsage(sql, user.id) });
+  // CallMeBot's own words ("queued", or why it won't ring): the app shows them under the toast.
+  return json({ ok: true, answer, calls: await callUsage(sql, user.id) });
 }
 
 // ---------------------------------------------------------------- tick

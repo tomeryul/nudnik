@@ -69,8 +69,12 @@ export class CallError extends Error {
   }
 }
 
-/** Starts the call. CallMeBot answers with a small HTML page; a failure says "Error: …". */
-export async function placeCall(callee: string, text: string): Promise<void> {
+/**
+ * Starts the call. CallMeBot answers with a small HTML page; a failure says "Error: …".
+ * Returns the page's text (its own words on what it did), which is also logged: a
+ * request it accepted can still not ring, and its answer is the only trace of why.
+ */
+export async function placeCall(callee: string, text: string): Promise<string> {
   const q = new URLSearchParams({ user: callee, text: text.slice(0, 256), lang: VOICE(), rpt: "2", cc: "missed" });
   let res: Response;
   try {
@@ -79,9 +83,12 @@ export async function placeCall(callee: string, text: string): Promise<void> {
     throw new CallError(0, String(e).slice(0, 200));
   }
   const page = (await res.text().catch(() => ""))
-    .replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ").trim();
+  console.log(`callmebot ${res.status}: ${page.slice(0, 300)}`);
   const error = /\bError:?\s*([^.]{0,160})/i.exec(page);
   if (!res.ok || error) throw new CallError(res.status, (error?.[1] ?? page).slice(0, 200));
+  return page.slice(0, 300);
 }
 
 export type CallKind = "real" | "test";

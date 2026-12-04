@@ -187,6 +187,7 @@ await gapOver();
 const test = await api("/call/test", "POST", {});
 check(test.ok === true && calls.at(-1)?.get("user") === "@tomer_y" && /ניסיון/.test(calls.at(-1)?.get("text") ?? ""), "test call, even with the real calls used up");
 check(test.calls?.tests_left === 4 && (await user()).call_count === 12, "it comes from the test budget", test.calls);
+check(/queued/.test(test.answer ?? ""), "the app gets CallMeBot's own answer", test.answer);
 const again = await api("/call/test", "POST", {}, false);
 check(again.status === 429 && again.error === "call_wait", "a second tap right away waits (CallMeBot refuses calls too close)", again);
 await gapOver();
