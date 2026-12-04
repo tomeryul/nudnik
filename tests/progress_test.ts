@@ -151,7 +151,7 @@ check(p.user.includes('Reminder: "לסיים את הדוח לרו״ח"') && p.us
   "Claude sees the reminder, that its time passed, and its notes", p.user);
 check(p.user.includes("עשיתי חצי, נשאר רק הסיכום") && !p.user.includes("Earlier updates"),
   "…the words, and no earlier updates yet", p.user);
-check(p.effort === "medium", "medium effort by default", p.effort);
+check(p.effort === "low", "low effort by default", p.effort);
 check((p.user.match(/^- \d{4}-\d{2}-\d{2} /gm) ?? []).length === 9, "a week and a bit of calendar, not two", p.user);
 const usage = await sql`select kind, input_tokens, output_tokens from nudnik.ai_usage where user_id = ${userId}`;
 check(usage.length === 1 && usage[0].kind === "progress" && usage[0].input_tokens === 1500, "the call's tokens are counted as progress", usage);

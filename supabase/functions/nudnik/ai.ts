@@ -29,8 +29,9 @@ export const CHAT_EFFORT = effortFromEnv("CLAUDE_CHAT_EFFORT", "low");
 // tasks in one run, 23 noisy ones in the next). CLAUDE_CHAT_THINKING=off switches it off.
 export const CHAT_THINKING = Deno.env.get("CLAUDE_CHAT_THINKING") !== "off";
 export const HEADS_UP_EFFORT = effortFromEnv("CLAUDE_HEADS_UP_EFFORT", "medium");
-// A progress update ("עשיתי חצי, אמשיך בערב"): one reminder, one short answer.
-export const PROGRESS_EFFORT = effortFromEnv("CLAUDE_PROGRESS_EFFORT", "medium");
+// A progress update ("עשיתי חצי, אמשיך בערב"): one reminder, one short answer. Low was
+// as right as medium on 22 updates (64/66 vs 61/66 over three runs) and twice as fast (~0.9 s).
+export const PROGRESS_EFFORT = effortFromEnv("CLAUDE_PROGRESS_EFFORT", "low");
 
 export const COLORS = [
   "red", "orange", "yellow", "green", "mint", "teal", "cyan",
@@ -1004,6 +1005,7 @@ NOW: 2026-12-04 15:20, Friday. Reminder "לסיים את הדוח לרו״ח", t
 - "שלחתי לו הכל" → true, null, false, null
 - "מחכה שיחזור אליי עם המספרים" → false, "מחכה למספרים מהרו״ח", false, 2026-12-05T10:00
 - "התחלתי" → false, "רוב הדוח עוד לא מוכן", false, 2026-12-04T17:20
+- "כמעט סיימתי" → false, "כמעט מוכן", false, 2026-12-04T16:20
 Reminder "טסט לאוטו", time 2026-12-06 10:00 (still ahead). "הכנתי את הרישיון" → false, "הרישיון מוכן", false, null`;
 
 export interface ProgressReminder {
