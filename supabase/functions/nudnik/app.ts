@@ -30,8 +30,8 @@ import {
 } from "./ai.ts";
 import { isAllowedPushEndpoint, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
-  closeLive, escalate, type EscalationRow, handleWebhook, makeLinkCode, removeBot, sendTest, setupBot,
-  type SetupProblem, telegramInfo, unlink,
+  type ButtonAction, type ButtonOutcome, closeLive, escalate, type EscalationRow, handleWebhook, liveMessages,
+  makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, tomorrowMorning, unlink,
 } from "./telegram.ts";
 import { CallError, callText, normalizeCallee, placeCall, takeCallSlot } from "./call.ts";
 import {
@@ -459,7 +459,11 @@ async function insertReminders(sql: Sql, user: User, items: Record<string, any>[
 }
 
 async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: string) {
-  const b = await body(req);
+  return json(await updateReminder(sql, user, id, await body(req)));
+}
+
+/** Edit, complete, undo, snooze or move one reminder (from the app, or a Telegram button). */
+async function updateReminder(sql: Sql, user: User, id: string, b: Record<string, any>) {
   const [cur] = await sql`
     select * from nudnik.reminders where id = ${id} and user_id = ${user.id}`;
   if (!cur) throw new HttpError(404, "not_found");
@@ -532,12 +536,37 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
     update nudnik.reminders set ${sql(set as any)}
     where id = ${id} and user_id = ${user.id}
     returning ${REMINDER_COLS(sql)}`;
-  // Its Telegram message (if it escalated) loses the buttons and says what happened.
-  if (cur.tg_message_id && (set.done_at || set.ignored_nags === 0)) {
+  // Its Telegram messages (if it escalated) lose the buttons and say what happened.
+  if (set.done_at || set.ignored_nags === 0) {
     const state = set.done_at ? { done: true as const } : r.next_nag_at ? { until: r.next_nag_at as Date, tz: user.tz } : { deleted: true as const };
-    await closeLive(sql, cur, state).catch((e) => console.error("telegram close", e));
+    await closeLive(sql, { id, title: r.title }, state).catch((e) => console.error("telegram close", e));
   }
-  return json({ reminder: r, categories: b.new_category ? await userCategories(sql, user.id) : undefined });
+  return { reminder: r, categories: b.new_category ? await userCategories(sql, user.id) : undefined };
+}
+
+/** A ✓ or snooze button in Telegram, tapped by `userId`: the same change as in the app. */
+async function telegramButton(
+  sql: Sql,
+  userId: string,
+  id: string,
+  action: Exclude<ButtonAction, { kind: "test" }>,
+): Promise<ButtonOutcome | null> {
+  const [u] = await sql`select id, tz, settings, ai_day::text, ai_calls from nudnik.users where id = ${userId}`;
+  if (!u) return null;
+  const user: User = { ...(u as any), settings: mergeSettings(u.settings) };
+  const [cur] = await sql`
+    select r.title, r.done_at, c.emoji from nudnik.reminders r left join nudnik.categories c on c.id = r.category_id
+    where r.id = ${id} and r.user_id = ${user.id}`;
+  if (!cur) return null;
+  const out = { title: cur.title as string, emoji: (cur.emoji ?? null) as string | null, tz: user.tz, already: false, until: null };
+  if (cur.done_at) return { ...out, already: true };
+  if (action.kind === "done") {
+    await updateReminder(sql, user, id, { done: true });
+    return out;
+  }
+  const until = action.min === "morning" ? tomorrowMorning(user.tz) : new Date(Date.now() + action.min * 60_000);
+  const { reminder } = await updateReminder(sql, user, id, { snooze_until: until.toISOString() });
+  return { ...out, until: reminder.next_nag_at ?? until };
 }
 
 /** When a heads-up with this lead goes out for a reminder due at `due`, or null when that time has passed. */
@@ -548,14 +577,13 @@ function headsUpAt(due: Date | null, lead: Lead, tz: string, now: Date): Date | 
 }
 
 async function routeDeleteReminder(sql: Sql, user: User, id: string) {
-  const [r] = await sql`
+  const live = await liveMessages(sql, id); // the delete takes them with the reminder
+  const [r]: any[] = await sql`
     delete from nudnik.reminders where id = ${id} and user_id = ${user.id}
-    returning id, category_id, title, notes, due_at, priority, nag_every_min, nag_lines, done_at, source,
-              tg_chat_id, tg_message_id`;
+    returning id, category_id, title, notes, due_at, priority, nag_every_min, nag_lines, done_at, source`;
   if (!r) throw new HttpError(404, "not_found");
-  if (r.tg_message_id) await closeLive(sql, r, { deleted: true }).catch((e) => console.error("telegram close", e));
-  const { tg_chat_id: _c, tg_message_id: _m, ...deleted } = r;
-  return json({ deleted });
+  await closeLive(sql, r, { deleted: true }, live).catch((e) => console.error("telegram close", e));
+  return json({ deleted: r });
 }
 
 async function routeCategory(sql: Sql, req: Request, user: User, id: string | null) {
@@ -1272,22 +1300,70 @@ export function spokenTitle(title: string): string {
   return title.replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, "").replace(/[‼!]{2,}|[#*_~|<>]/g, " ").replace(/\s+/g, " ").trim();
 }
 
-async function escalateByPhone(sql: Sql, rows: any[]): Promise<number> {
+/** Who gets a reminder's nags, and so its Telegram messages and calls. */
+const doersOf = (r: { user_id: string }): string[] => [r.user_id];
+
+/**
+ * The reminders this tick nagged that were ignored long enough: for each person
+ * who does one, by that person's own settings, the nag also comes from the
+ * Telegram bot (with buttons), and later a Telegram call.
+ */
+async function escalateIgnored(sql: Sql, due: any[], now: Date) {
+  const pairs = due.flatMap((r) => doersOf(r).map((uid) => ({ r, uid })));
+  if (!pairs.length) return { telegram: 0, calls: 0 };
+  const people = await sql`
+    select x.i, u.tz, u.settings, t.chat_id as link_chat, t.app_url, m.chat_id as tg_chat_id, m.message_id as tg_message_id
+    from unnest(${pairs.map((p) => p.r.id)}::uuid[], ${pairs.map((p) => p.uid)}::text[]) with ordinality as x(rid, uid, i)
+    join nudnik.users u on u.id = x.uid
+    left join nudnik.telegram_links t on t.user_id = x.uid
+    left join nudnik.telegram_messages m on m.reminder_id = x.rid and m.user_id = x.uid`;
+  const toTelegram: (EscalationRow & { nag: string })[] = [];
+  const toCall: { id: string; user_id: string; title: string; callee: string }[] = [];
+  for (const p of people) {
+    const { r, uid } = pairs[Number(p.i) - 1];
+    const s = mergeSettings(p.settings);
+    if (shouldEscalate({ ...r, link_chat: p.link_chat }, s)) {
+      toTelegram.push({
+        id: r.id, user_id: uid, title: r.title, emoji: r.emoji, priority: r.priority, due_at: r.due_at,
+        ignored: r.ignored_nags, tz: p.tz, chat_id: p.link_chat, app_url: p.app_url,
+        tg_chat_id: p.tg_chat_id, tg_message_id: p.tg_message_id, nag: nagBody(r),
+      });
+    }
+    if (shouldCall(r, s)) toCall.push({ id: r.id, user_id: uid, title: r.title, callee: s.escalate.call.user! });
+  }
+  const telegram = await escalate(sql, toTelegram, (r) => (r as EscalationRow & { nag: string }).nag, now)
+    .catch((e) => {
+      console.error("telegram escalate", e);
+      return { sent: 0, failed: toTelegram.length };
+    });
+  const calls = await escalateByPhone(sql, toCall).catch((e) => {
+    console.error("call escalate", e);
+    return 0;
+  });
+  return { telegram: telegram.sent, calls };
+}
+
+/** One call per reminder per round of ignoring (to each person due one), within each one's daily cap. */
+async function escalateByPhone(sql: Sql, rows: { id: string; user_id: string; title: string; callee: string }[]) {
   let placed = 0;
-  for (const r of rows) {
+  const byReminder = new Map<string, typeof rows>();
+  for (const r of rows) byReminder.set(r.id, [...(byReminder.get(r.id) ?? []), r]);
+  for (const [id, people] of byReminder) {
     // Claim it first, so overlapping ticks can't call twice for the same round.
     const [claimed] = await sql`
-      update nudnik.reminders set called_at = now() where id = ${r.id} and called_at is null returning id`;
+      update nudnik.reminders set called_at = now() where id = ${id} and called_at is null returning id`;
     if (!claimed) continue;
-    if (!(await takeCallSlot(sql, r.user_id))) {
-      console.log("call: daily cap reached");
-      continue;
-    }
-    try {
-      await placeCall(mergeSettings(r.settings).escalate.call.user!, callText(spokenTitle(r.title)));
-      placed++;
-    } catch (e) {
-      console.error("call failed", e instanceof CallError ? `${e.status} ${e.detail}` : e);
+    for (const p of people) {
+      if (!(await takeCallSlot(sql, p.user_id))) {
+        console.log("call: daily cap reached");
+        continue;
+      }
+      try {
+        await placeCall(p.callee, callText(spokenTitle(p.title)));
+        placed++;
+      } catch (e) {
+        console.error("call failed", e instanceof CallError ? `${e.status} ${e.detail}` : e);
+      }
     }
   }
   return placed;
@@ -1298,12 +1374,10 @@ export async function runTick(sql: Sql) {
   const due: any[] = await sql.begin(async (tx: any) => {
     const rows = await tx`
       select r.id, r.user_id, r.title, r.notes, r.nag_lines, r.nag_count, r.nag_every_min,
-             r.priority, r.due_at, r.ignored_nags, r.tg_chat_id, r.tg_message_id, r.called_at,
-             c.emoji, u.tz, u.settings, t.chat_id as link_chat, t.app_url
+             r.priority, r.due_at, r.ignored_nags, r.called_at, c.emoji, u.tz, u.settings
       from nudnik.reminders r
       join nudnik.users u on u.id = r.user_id
       left join nudnik.categories c on c.id = r.category_id
-      left join nudnik.telegram_links t on t.user_id = r.user_id
       where r.done_at is null and r.next_nag_at is not null and r.next_nag_at <= now()
       order by r.next_nag_at
       limit 300
@@ -1355,24 +1429,11 @@ export async function runTick(sql: Sql) {
     sent += res.sent;
   }
 
-  // Ignored for a while: the same nag also comes from the Telegram bot, with buttons.
-  const toTelegram = due.filter((r) => shouldEscalate(r, mergeSettings(r.settings))).map((r) => ({
-    id: r.id, user_id: r.user_id, title: r.title, emoji: r.emoji, priority: r.priority, due_at: r.due_at,
-    ignored: r.ignored_nags, tz: r.tz, chat_id: r.link_chat, app_url: r.app_url,
-    tg_chat_id: r.tg_chat_id, tg_message_id: r.tg_message_id, nag: nagBody(r),
-  }));
-  const telegram = await escalate(sql, toTelegram, (r) => (r as EscalationRow & { nag: string }).nag, now)
-    .catch((e) => {
-      console.error("telegram escalate", e);
-      return { sent: 0, failed: toTelegram.length };
-    });
-
-  // Still ignored after that: a Telegram call, once per round, within the daily cap.
-  const calls = await escalateByPhone(sql, due.filter((r) => shouldCall(r, mergeSettings(r.settings))))
-    .catch((e) => {
-      console.error("call escalate", e);
-      return 0;
-    });
+  // Ignored for a while: Telegram with buttons, then a Telegram call.
+  const { telegram, calls } = await escalateIgnored(sql, due, now).catch((e) => {
+    console.error("escalate", e);
+    return { telegram: 0, calls: 0 };
+  });
 
   const headsUps = await sendHeadsUps(sql, now);
   const summaries = await sendSummaries(sql, now);
@@ -1384,9 +1445,9 @@ export async function runTick(sql: Sql) {
   const runtime = (globalThis as any).EdgeRuntime;
   if (runtime?.waitUntil) {
     runtime.waitUntil(check);
-    return { nags: due.length, pushes: sent, telegram: telegram.sent, calls, heads_ups: headsUps, summaries, heads_up_check: "background" };
+    return { nags: due.length, pushes: sent, telegram, calls, heads_ups: headsUps, summaries, heads_up_check: "background" };
   }
-  return { nags: due.length, pushes: sent, telegram: telegram.sent, calls, heads_ups: headsUps, summaries, heads_up_check: await check };
+  return { nags: due.length, pushes: sent, telegram, calls, heads_ups: headsUps, summaries, heads_up_check: await check };
 }
 
 // ---------------------------------------------------------------- early heads-ups
@@ -1673,7 +1734,10 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/ai-check" && m === "POST") return await routeAiCheck(sql, req);
     if (path === "/share" && m === "POST") return await routeShare(sql, req);
     if (path === "/telegram/webhook" && m === "POST") {
-      return await handleWebhook(sql, req, { saveNote: (userId, text, image) => telegramNote(sql, userId, text, image) });
+      return await handleWebhook(sql, req, {
+        saveNote: (userId, text, image) => telegramNote(sql, userId, text, image),
+        update: (userId, id, action) => telegramButton(sql, userId, id, action),
+      });
     }
     if (path === "/session" && m === "POST") return await routeSession(sql, req);
 

@@ -132,7 +132,7 @@ export async function setupBot(
     if (current && current.username.toLowerCase() !== String(me.username).toLowerCase()) {
       await tx`delete from nudnik.telegram_links`;
       await tx`delete from nudnik.telegram_link_codes`;
-      await tx`update nudnik.reminders set tg_chat_id = null, tg_message_id = null where tg_message_id is not null`;
+      await tx`delete from nudnik.telegram_messages`;
     }
     for (const [key, value] of [
       ["telegram_token", token],
@@ -158,7 +158,7 @@ export async function removeBot(sql: Sql, userId: string): Promise<boolean> {
     await tx`delete from nudnik.config where key in ('telegram_token', 'telegram_bot', 'telegram_secret', 'telegram_owner')`;
     await tx`delete from nudnik.telegram_links`;
     await tx`delete from nudnik.telegram_link_codes`;
-    await tx`update nudnik.reminders set tg_chat_id = null, tg_message_id = null where tg_message_id is not null`;
+    await tx`delete from nudnik.telegram_messages`;
   });
   return true;
 }
@@ -192,6 +192,7 @@ export async function makeLinkCode(sql: Sql, userId: string, appUrl: string | nu
 export async function unlink(sql: Sql, userId: string) {
   const bot = await loadBot(sql);
   const [link] = await sql`delete from nudnik.telegram_links where user_id = ${userId} returning chat_id`;
+  await sql`delete from nudnik.telegram_messages where user_id = ${userId}`;
   if (bot && link) {
     await tgTry(bot.token, "sendMessage", {
       chat_id: num(link.chat_id),
@@ -291,6 +292,15 @@ export function closedMessage(title: string, emoji: string | null, state: { done
   return { text, parse_mode: "HTML", reply_markup: { inline_keyboard: [] } };
 }
 
+/** What a tap did: done (until null), snoozed until a time, or it was already done. */
+export interface ButtonOutcome {
+  title: string;
+  emoji: string | null;
+  tz: string;
+  already: boolean;
+  until: Date | null;
+}
+
 export type ButtonAction = { kind: "done"; id: string } | { kind: "snooze"; id: string; min: number | "morning" } | { kind: "test" };
 
 /** "d:<id>", "s10:<id>", "s60:<id>", "sm:<id>", "t". */
@@ -308,18 +318,19 @@ export function parseButton(data: unknown): ButtonAction | null {
 // ---------------------------------------------------------------- escalation (from the tick)
 
 export interface EscalationRow extends EscalatedReminder {
-  user_id: string;
-  tz: string;
-  chat_id: string | number; // the user's linked chat
+  user_id: string; // who it goes to: whoever does the reminder
+  tz: string; // theirs
+  chat_id: string | number; // their linked chat
   app_url: string | null;
-  tg_chat_id: string | number | null; // its previous message, if still open
+  tg_chat_id: string | number | null; // the previous message they got for it, if still open
   tg_message_id: string | number | null;
 }
 
 /**
- * Sends each reminder to its user's chat. The previous message for the same
- * reminder is deleted first, so the chat holds one live message per reminder
- * and every escalation still rings. A user who blocked the bot is unlinked.
+ * Sends each reminder to the chat of the person it is for. Their previous
+ * message for the same reminder is deleted first, so a chat holds one live
+ * message per reminder and every escalation still rings. Someone who blocked
+ * the bot is unlinked.
  */
 export async function escalate(sql: Sql, rows: EscalationRow[], nagFor: (r: EscalationRow) => string, now = new Date()) {
   if (!rows.length) return { sent: 0, failed: 0 };
@@ -341,15 +352,17 @@ export async function escalate(sql: Sql, rows: EscalationRow[], nagFor: (r: Esca
         ...escalationMessage(r, nagFor(r), r.tz, r.app_url, now),
       });
       await sql`
-        update nudnik.reminders
-        set tg_chat_id = ${r.chat_id}, tg_message_id = ${msg.message_id}, escalated_at = coalesce(escalated_at, now())
-        where id = ${r.id}`;
+        insert into nudnik.telegram_messages (reminder_id, user_id, chat_id, message_id)
+        values (${r.id}, ${r.user_id}, ${r.chat_id}, ${msg.message_id})
+        on conflict (reminder_id, user_id) do update
+        set chat_id = excluded.chat_id, message_id = excluded.message_id, sent_at = now()`;
+      await sql`update nudnik.reminders set escalated_at = coalesce(escalated_at, now()) where id = ${r.id}`;
       sent++;
     } catch (e) {
       failed++;
       const err = e as TgError;
-      console.error("telegram escalate", err.status, err.description);
-      await sql`update nudnik.reminders set tg_chat_id = null, tg_message_id = null where id = ${r.id}`;
+      console.error("telegram escalate", err.status, err.description ?? String(e));
+      await sql`delete from nudnik.telegram_messages where reminder_id = ${r.id} and user_id = ${r.user_id}`;
       if (err.status === 403 || (err.status === 400 && /chat not found/i.test(err.description))) {
         blocked.add(r.user_id);
         await sql`delete from nudnik.telegram_links where user_id = ${r.user_id} and chat_id = ${r.chat_id}`;
@@ -359,23 +372,43 @@ export async function escalate(sql: Sql, rows: EscalationRow[], nagFor: (r: Esca
   return { sent, failed };
 }
 
+export type LiveMessage = { chat_id: string | number; message_id: string | number };
+export type CloseState = { done: true } | { until: Date; tz: string } | { deleted: true };
+
+/** The open Telegram messages of a reminder (one per person it went to). */
+export async function liveMessages(sql: Sql, reminderId: string): Promise<LiveMessage[]> {
+  return await sql<LiveMessage[]>`select chat_id, message_id from nudnik.telegram_messages where reminder_id = ${reminderId}`;
+}
+
 /**
- * The app changed a reminder that has a live Telegram message (done, snoozed,
- * new time, deleted): close that message so its buttons don't linger.
+ * The reminder was done, snoozed, moved or deleted: its open Telegram messages
+ * lose their buttons and say what happened (or go away, when it was deleted).
+ * Pass `live` when the reminder is already gone.
  */
 export async function closeLive(
   sql: Sql,
-  r: Record<string, any>, // id, title, tg_chat_id, tg_message_id, and emoji if known
-  state: { done: true } | { until: Date; tz: string } | { deleted: true },
-) {
-  if (!r.tg_chat_id || !r.tg_message_id) return;
+  r: { id: string; title: string; emoji?: string | null },
+  state: CloseState,
+  live?: LiveMessage[],
+): Promise<LiveMessage[]> {
+  const msgs: LiveMessage[] = live ?? await sql<LiveMessage[]>`
+    delete from nudnik.telegram_messages where reminder_id = ${r.id} returning chat_id, message_id`;
+  if (!msgs.length) return [];
   const bot = await loadBot(sql);
   if (bot) {
-    const where = { chat_id: num(r.tg_chat_id), message_id: num(r.tg_message_id) };
-    if ("deleted" in state) await tgTry(bot.token, "deleteMessage", where, 4000);
-    else await tgTry(bot.token, "editMessageText", { ...where, ...closedMessage(r.title, r.emoji ?? null, state) }, 4000);
+    let emoji = r.emoji;
+    if (emoji === undefined && !("deleted" in state)) {
+      const [c] = await sql`
+        select c.emoji from nudnik.reminders r join nudnik.categories c on c.id = r.category_id where r.id = ${r.id}`;
+      emoji = c?.emoji ?? null;
+    }
+    for (const m of msgs) {
+      const where = { chat_id: num(m.chat_id), message_id: num(m.message_id) };
+      if ("deleted" in state) await tgTry(bot.token, "deleteMessage", where, 4000);
+      else await tgTry(bot.token, "editMessageText", { ...where, ...closedMessage(r.title, emoji ?? null, state) }, 4000);
+    }
   }
-  await sql`update nudnik.reminders set tg_chat_id = null, tg_message_id = null where id = ${r.id}`;
+  return msgs;
 }
 
 // ---------------------------------------------------------------- webhook
@@ -383,6 +416,11 @@ export async function closeLive(
 export interface WebhookDeps {
   /** Reads a note (and maybe a picture) with Claude and saves it; returns the reply text. */
   saveNote: (userId: string, text: string, image: { media_type: string; data: string } | null) => Promise<string>;
+  /**
+   * Marks a reminder done or snoozes it as `userId`, the same way the app does
+   * (which also closes its Telegram messages). null when it isn't theirs to change.
+   */
+  update: (userId: string, id: string, action: Exclude<ButtonAction, { kind: "test" }>) => Promise<ButtonOutcome | null>;
 }
 
 /** Runs work after the response when the platform allows it (Supabase), else before. */
@@ -410,7 +448,7 @@ export async function handleWebhook(sql: Sql, req: Request, deps: WebhookDeps): 
     return new Response("ok");
   }
   try {
-    if (update.callback_query) await onButton(sql, bot, update.callback_query);
+    if (update.callback_query) await onButton(sql, bot, update.callback_query, deps);
     else if (update.message) {
       await later(onMessage(sql, bot, update.message, deps).catch((e) => console.error("telegram message", e)));
     }
@@ -421,51 +459,34 @@ export async function handleWebhook(sql: Sql, req: Request, deps: WebhookDeps): 
   return new Response("ok");
 }
 
-async function onButton(sql: Sql, bot: Bot, cq: any) {
+async function onButton(sql: Sql, bot: Bot, cq: any, deps: WebhookDeps) {
   const answer = (text: string) => tgTry(bot.token, "answerCallbackQuery", { callback_query_id: cq.id, text });
   const chatId = cq.message?.chat?.id;
   const messageId = cq.message?.message_id;
   const action = parseButton(cq.data);
   if (!action) return await answer("הכפתור הזה כבר לא עובד");
   if (action.kind === "test") return await answer("זה רק ניסיון 🙂 בתזכורת אמיתית זה יסמן אותה");
-  const [row] = chatId ? await sql`
-    select r.id, r.title, r.done_at, r.due_at, c.emoji, u.tz
-    from nudnik.telegram_links t
-    join nudnik.reminders r on r.user_id = t.user_id and r.id = ${action.id}
-    join nudnik.users u on u.id = t.user_id
-    left join nudnik.categories c on c.id = r.category_id
-    where t.chat_id = ${chatId}` : [];
-  const edit = (body: Record<string, unknown>) =>
-    messageId ? tgTry(bot.token, "editMessageText", { chat_id: chatId, message_id: messageId, ...body }) : null;
-  if (!row) {
+  const here = chatId && messageId ? { chat_id: chatId, message_id: messageId } : null;
+  const edit = (body: Record<string, unknown>) => here ? tgTry(bot.token, "editMessageText", { ...here, ...body }) : null;
+  const [link] = chatId ? await sql`select user_id from nudnik.telegram_links where chat_id = ${chatId}` : [];
+  // Is this the reminder's live message? Then the app's update closes it with the others.
+  const [live] = link && here ? await sql`
+    select 1 from nudnik.telegram_messages where chat_id = ${chatId} and message_id = ${messageId}` : [];
+  const out = link ? await deps.update(link.user_id, action.id, action) : null;
+  if (!out) {
     await answer("הפתק הזה כבר לא קיים");
-    if (messageId) await tgTry(bot.token, "editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } });
+    if (here) await tgTry(bot.token, "editMessageReplyMarkup", { ...here, reply_markup: { inline_keyboard: [] } });
     return;
   }
-  if (row.done_at) {
+  if (out.already) {
     await answer("כבר סומן בוצע ✓");
-    await edit(closedMessage(row.title, row.emoji, { done: true }));
-    await sql`update nudnik.reminders set tg_chat_id = null, tg_message_id = null where id = ${row.id}`;
+    await edit(closedMessage(out.title, out.emoji, { done: true }));
+    await sql`delete from nudnik.telegram_messages where reminder_id = ${action.id} and chat_id = ${chatId}`;
     return;
   }
-  if (action.kind === "done") {
-    await sql`
-      update nudnik.reminders
-      set done_at = now(), next_nag_at = null, ignored_nags = 0, called_at = null, updated_at = now(),
-          tg_chat_id = null, tg_message_id = null
-      where id = ${row.id} and done_at is null`;
-    await answer("✓ בוצע");
-    await edit(closedMessage(row.title, row.emoji, { done: true }));
-    return;
-  }
-  const until = action.min === "morning" ? tomorrowMorning(row.tz) : new Date(Date.now() + action.min * 60_000);
-  await sql`
-    update nudnik.reminders
-    set next_nag_at = ${until}, due_at = coalesce(due_at, ${until}), ignored_nags = 0, called_at = null, updated_at = now(),
-        tg_chat_id = null, tg_message_id = null
-    where id = ${row.id} and done_at is null`;
-  await answer(`💤 ${snoozedLabel(until, row.tz)}`);
-  await edit(closedMessage(row.title, row.emoji, { until, tz: row.tz }));
+  const state = out.until ? { until: out.until, tz: out.tz } : { done: true as const };
+  await answer(out.until ? `💤 ${snoozedLabel(out.until, out.tz)}` : "✓ בוצע");
+  if (!live) await edit(closedMessage(out.title, out.emoji, state));
 }
 
 async function onMessage(sql: Sql, bot: Bot, msg: any, deps: WebhookDeps) {

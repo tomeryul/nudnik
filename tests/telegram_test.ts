@@ -131,8 +131,10 @@ await nagNow();
 const t3 = await tick();
 const esc1 = sentTo("sendMessage").at(-1)?.body;
 check(t3.telegram === 1 && esc1?.chat_id === CHAT && /לשלם ארנונה/.test(esc1.text) && /2 התראות בלי תגובה/.test(esc1.text), "third one also goes to Telegram", esc1);
-const [row1] = await sql`select tg_message_id, escalated_at from nudnik.reminders where id = ${rid}`;
-check(Number(row1.tg_message_id) === nextMessageId && row1.escalated_at, "message id kept");
+const [row1] = await sql`
+  select m.message_id as tg_message_id, m.chat_id, r.escalated_at
+  from nudnik.reminders r join nudnik.telegram_messages m on m.reminder_id = r.id where r.id = ${rid}`;
+check(Number(row1?.tg_message_id) === nextMessageId && Number(row1?.chat_id) === CHAT && row1?.escalated_at, "message id kept", row1);
 
 // 4. The next escalation replaces the previous message.
 await nagNow();
@@ -142,8 +144,10 @@ check(sentTo("deleteMessage").at(-1)?.body.message_id === Number(row1.tg_message
 // 5. Snooze from Telegram.
 const hexId = rid.replaceAll("-", "");
 await hook({ update_id: 4, callback_query: { id: "cq1", data: `s10:${hexId}`, message: { message_id: nextMessageId, chat: { id: CHAT } } } });
-const [row2] = await sql`select next_nag_at, ignored_nags, tg_message_id from nudnik.reminders where id = ${rid}`;
-check(row2.ignored_nags === 0 && row2.tg_message_id === null && row2.next_nag_at > new Date(Date.now() + 9 * 60_000), "snooze button: later, count reset", row2);
+const [row2] = await sql`
+  select next_nag_at, ignored_nags, (select count(*)::int from nudnik.telegram_messages where reminder_id = r.id) as live
+  from nudnik.reminders r where id = ${rid}`;
+check(row2.ignored_nags === 0 && row2.live === 0 && row2.next_nag_at > new Date(Date.now() + 9 * 60_000), "snooze button: later, count reset", row2);
 check(/נדחה/.test(sentTo("editMessageText").at(-1)?.body.text) && sentTo("answerCallbackQuery").at(-1)?.body.callback_query_id === "cq1", "message closed and tap answered");
 
 // 6. Escalate again, then mark done from Telegram.
@@ -166,6 +170,14 @@ await tick();
 const edits = sentTo("editMessageText").length;
 await api(`/reminders/${rid}`, "PATCH", { done: true });
 check(sentTo("editMessageText").length === edits + 1 && /בוצע/.test(sentTo("editMessageText").at(-1)?.body.text), "done in the app closes the Telegram message");
+
+// 8b. Deleting it in the app deletes its live Telegram message.
+const r3 = (await api("/reminders", "POST", { items: [{ title: "למחוק", due_at: new Date(Date.now() - 60_000).toISOString() }] })).reminders[0].id;
+await sql`update nudnik.reminders set ignored_nags = 2, next_nag_at = now() - interval '1 second' where id = ${r3}`;
+await tick();
+const liveId = nextMessageId;
+await api(`/reminders/${r3}`, "DELETE");
+check(sentTo("deleteMessage").at(-1)?.body.message_id === liveId, "deleting in the app deletes the Telegram message", sentTo("deleteMessage").at(-1)?.body);
 
 // 9. A note sent to the bot is saved.
 await hook({ update_id: 7, message: { message_id: 9, chat: { id: CHAT, type: "private" }, text: "מחר בשמונה להתקשר לאמא" } });
