@@ -776,6 +776,37 @@ a.row:active, button.row:active { background: var(--fill); }
 .title-input::placeholder, .notes-input::placeholder { color: var(--ink-3); }
 .meta-foot { text-align: center; color: var(--ink-2); font-size: 0.78rem; margin: -10px 16px 20px; }
 
+/* ------------------------------------------------------------ "מה התקדם?": the note, a pad, and what Claude did */
+.progress-note { margin-block-end: 4px; }
+.progress-title { font-size: 1.9rem; line-height: 1.15; margin-block-end: 4px; overflow-wrap: anywhere; }
+.progress-last {
+  display: flex; align-items: baseline; gap: 6px; margin-block-start: 10px;
+  font-size: .92rem; line-height: 1.35; color: rgba(43, 38, 32, .82);
+}
+.progress-last svg { flex: none; font-size: 13px; translate: 0 2px; }
+.progress-ago { color: rgba(43, 38, 32, .55); white-space: nowrap; }
+.hero-actions .hero-progress { grid-column: 1 / -1; }
+.progress-pad { margin-block-start: 26px; }
+.progress-pad .compose-text { min-block-size: 126px; }
+.progress-chips { margin-block: 6px 10px; }
+.progress-busy {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  min-block-size: 48px; margin: 6px 16px 8px; font-size: 1.45rem; color: var(--pen);
+}
+.progress-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 16px 0; }
+.progress-actions .btn-tinted { color: var(--pen); }
+.progress-open { display: block; inline-size: auto; margin: 10px auto 0; color: var(--pen); }
+.progress-said { margin: 0 30px 6px; font-size: .92rem; overflow-wrap: anywhere; }
+.progress-result { margin: 8px 24px 22px; text-align: center; }
+.progress-result .label { justify-content: center; margin: 0 0 4px; }
+.progress-big { margin: 0; font-size: 2rem; line-height: 1.2; color: var(--pen); overflow-wrap: anywhere; }
+.progress-big.ok { color: var(--c-green); }
+.progress-big svg { font-size: .8em; }
+.progress-line { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 8px 0 0; color: var(--ink-2); font-size: .9rem; }
+.progress-result + .btn-block { display: block; inline-size: auto; margin: 0 auto; }
+.meta.progress { color: var(--pen); min-inline-size: 0; max-inline-size: 100%; }
+.meta.progress > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* colour + emoji pickers */
 .swatches { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; padding: 14px 16px; }
 .swatch { aspect-ratio: 1; border-radius: 50%; border: 0; background: var(--c); position: relative; padding: 0; }

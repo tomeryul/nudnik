@@ -59,6 +59,8 @@ class HttpApi {
   createReminders(items) { return this.req("/reminders", { method: "POST", body: { items } }); }
   updateReminder(id, patch) { return this.req(`/reminders/${id}`, { method: "PATCH", body: patch }); }
   deleteReminder(id) { return this.req(`/reminders/${id}`, { method: "DELETE" }); }
+  /** "מה התקדם?": Claude marks it done, or notes where it stands and when to remind next. */
+  progress(id, text) { return this.req(`/reminders/${id}/progress`, { method: "POST", body: { text } }); }
   createCategory(c) { return this.req("/categories", { method: "POST", body: c }); }
   updateCategory(id, c) { return this.req(`/categories/${id}`, { method: "PATCH", body: c }); }
   deleteCategory(id) { return this.req(`/categories/${id}`, { method: "DELETE" }); }

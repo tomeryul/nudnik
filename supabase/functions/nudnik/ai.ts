@@ -29,6 +29,8 @@ export const CHAT_EFFORT = effortFromEnv("CLAUDE_CHAT_EFFORT", "low");
 // tasks in one run, 23 noisy ones in the next). CLAUDE_CHAT_THINKING=off switches it off.
 export const CHAT_THINKING = Deno.env.get("CLAUDE_CHAT_THINKING") !== "off";
 export const HEADS_UP_EFFORT = effortFromEnv("CLAUDE_HEADS_UP_EFFORT", "medium");
+// A progress update ("עשיתי חצי, אמשיך בערב"): one reminder, one short answer.
+export const PROGRESS_EFFORT = effortFromEnv("CLAUDE_PROGRESS_EFFORT", "medium");
 
 export const COLORS = [
   "red", "orange", "yellow", "green", "mint", "teal", "cyan",
@@ -948,6 +950,130 @@ export async function readCommands(
   }
   const rest = typeof data.new_note === "string" && data.new_note.trim() ? data.new_note.trim() : null;
   return { actions, new_note: rest, usage };
+}
+
+// ---------------------------------------------------------------- progress
+//
+// "עשיתי חצי, נשאר רק הסיכום. אמשיך בערב": the user tapped a reminder's
+// notification (or replied to its Telegram message) and said how it is going.
+// One small call about that one reminder: is it done, where does it stand (a
+// short line for the next notifications), and when to remind next.
+
+const PROGRESS_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["done", "status", "next_local"],
+  properties: {
+    done: { type: "boolean" },
+    status: nullable({ type: "string" }),
+    next_local: nullable({ type: "string", description: "YYYY-MM-DDTHH:mm, or null to keep the reminder's own time" }),
+  },
+};
+
+export const PROGRESS_SYSTEM = `You keep one reminder up to date for "נודניק" (Nudnik), a Hebrew reminders app that nags with notifications until a reminder is marked done. The user tapped the reminder's notification and said, in their own words (often dictated, with typos), how it is going. Answer with three fields.
+
+# done
+true only when the user says the whole task is finished: "סיימתי", "בוצע", "שילמתי", "נשלח", "הכל מוכן", "עשיתי את זה". Part of it, "כמעט", "התחלתי", "באמצע" → false.
+
+# status
+One short Hebrew line that the next notifications will show: where the task stands now, mostly what is left. Like "נשאר להתקשר לרואה החשבון", "חצי מהדוח מוכן · נשאר הסיכום", "מחכה לתשובה מהבנק".
+- Up to 60 characters, no period at the end, only what the user said (no new facts).
+- Not addressed to anyone and no gendered verbs: "נשאר…", "מחכה ל…", "… מוכן"; never "עשית", "תסיים", "סיימתי".
+- Earlier updates are listed: keep what is still true from them.
+- null when done.
+
+# next_local
+When to remind next, local "YYYY-MM-DDTHH:mm" read from NOW and the calendar, later than NOW.
+- The user said when: use it. "בעוד שעה" = NOW + 60 minutes; "בעוד חצי שעה" = NOW + 30; "בצהריים" = 13:00; "אחרי הצהריים" = 16:00; "בערב" = 19:00; "בלילה" = 21:00; "בבוקר" and "מחר" = 09:00 (tomorrow, when today's has passed); a weekday = the next such day at 09:00; "בשבוע הבא" = the day marked השבוע הבא at 09:00.
+- The user didn't say when: pick what fits the update.
+  - Still working on it, more to do today → NOW + 2 hours.
+  - Almost done → NOW + 1 hour.
+  - Waiting for someone else (a reply, a call back, a delivery, a signature) → tomorrow at 10:00.
+  - Couldn't get to it, no time today → tomorrow at 09:00.
+  - The reminder's own time is still ahead and the update doesn't move it (getting ready early) → null: it stays.
+- A time you pick yourself must be outside the quiet hours: move it to when they end. A time the user said stays as said.
+- null when done.
+
+# Examples
+NOW: 2026-12-04 15:20, Friday. Quiet hours 22:30–07:30. Reminder "לסיים את הדוח לרו״ח", time 2026-12-04 10:00 (passed).
+- "עשיתי חצי נשאר רק הסיכום אמשיך בערב" → false, "חצי מהדוח מוכן · נשאר הסיכום", 2026-12-04T19:00
+- "שלחתי לו הכל" → true, null, null
+- "מחכה שיחזור אליי עם המספרים" → false, "מחכה למספרים מהרו״ח", 2026-12-05T10:00
+- "התחלתי" → false, "רוב הדוח עוד לא מוכן", 2026-12-04T17:20
+NOW: 2026-12-04 21:40, same reminder. "עוד קצת ואני גומר" → false, "כמעט מוכן", 2026-12-04T22:40 would be in the quiet hours → 2026-12-05T07:30`;
+
+export interface ProgressReminder {
+  title: string;
+  notes: string | null;
+  due_local: string | null; // its own time, YYYY-MM-DDTHH:mm in the user's zone
+  repeat: string | null; // its label, "כל יום ראשון"
+  log: { at_local: string; said: string; status: string | null }[]; // earlier updates, oldest first
+}
+
+export interface ProgressAnswer {
+  done: boolean;
+  status: string | null; // where it stands; null when done (or nothing to say)
+  next_local: string | null; // when to remind next; null: keep the reminder's own time (or the caller picks)
+}
+
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+/**
+ * Reads one progress update about one reminder. The answer's next_local is later
+ * than NOW or null; the caller applies it (and picks a time when Claude gave none
+ * for a reminder whose time has passed).
+ */
+export async function readProgress(
+  text: string,
+  now: NowInfo,
+  r: ProgressReminder,
+  opts: { quiet?: { from: string; to: string } | null; effort?: Effort; system?: string; meter?: Meter } = {},
+): Promise<ProgressAnswer & { usage: AiUsage | null }> {
+  let data: Partial<ProgressAnswer>;
+  let usage: AiUsage | null = null;
+  if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
+    const m = await fakeModule();
+    data = m.heuristicProgress ? m.heuristicProgress(text, r, now.local) : { done: false, status: null, next_local: null };
+  } else {
+    // A week of calendar is enough for "ביום ראשון" or "בשבוע הבא".
+    const week = { ...now, upcoming: now.upcoming.slice(0, 8) };
+    const when = r.due_local
+      ? `${r.due_local.replace("T", " ")} (${r.due_local > now.local ? "still ahead" : "passed"})`
+      : "none";
+    const lines = [
+      describeNow(week),
+      `Quiet hours: ${opts.quiet ? `${opts.quiet.from}–${opts.quiet.to}` : "none"}`,
+      "",
+      `Reminder: "${r.title}"`,
+      `Its time: ${when}`,
+      r.repeat ? `Repeats: ${r.repeat}` : null,
+      r.notes ? `Notes: ${clip(r.notes.replace(/\s+/g, " ").trim(), 200)}` : null,
+      ...(r.log.length
+        ? ["Earlier updates, oldest first:", ...r.log.slice(-3).map((u) =>
+          `- ${u.at_local.replace("T", " ")} "${clip(u.said, 160)}"${u.status ? ` → ${u.status}` : ""}`)]
+        : []),
+      "",
+      `The user's update:\n"""\n${text}\n"""`,
+    ];
+    const out = await callJson<ProgressAnswer>({
+      system: opts.system ?? PROGRESS_SYSTEM,
+      user: lines.filter((l) => l !== null).join("\n"),
+      schema: PROGRESS_SCHEMA,
+      effort: opts.effort ?? PROGRESS_EFFORT,
+      maxTokens: 4000,
+      meter: opts.meter,
+    });
+    data = out.data;
+    usage = out.usage;
+  }
+  const done = data.done === true;
+  const status = !done && typeof data.status === "string" && data.status.trim()
+    ? clip(data.status.trim().replace(/[.。]+$/u, ""), 120)
+    : null;
+  const next = !done && typeof data.next_local === "string" && LOCAL_RE.test(data.next_local) && data.next_local > now.local
+    ? data.next_local
+    : null;
+  return { done, status, next_local: next, usage };
 }
 
 const ORGANIZE_SCHEMA = {

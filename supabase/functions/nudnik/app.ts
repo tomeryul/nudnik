@@ -5,6 +5,7 @@
 //   POST /parse                  Claude: note or pasted chat -> proposed reminders (not saved)
 //   POST /reminders              save reminders (creates categories as needed)
 //   PATCH/DELETE /reminders/:id  edit, complete, snooze, delete
+//   POST /reminders/:id/progress Claude: "how is it going" in the user's words -> done, or where it stands + next reminder
 //   POST/PATCH/DELETE /categories[/:id]
 //   POST /organize, /organize/apply   Claude regroups everything
 //   GET  /usage                  Claude tokens used: today, this month, all; this account and the whole app
@@ -34,13 +35,13 @@ import {
   HEADS_UP_EFFORT, type HeadsUpItem, type ImageType, isAssignee, isEffort, isLead, type Lead, leadLocal, leadsThatFit,
   looksLikeCommand, type Meter, MODEL, NAG_CHOICES, noteForModel, type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT,
   type ParsedReminder, parseNote, PARSE_THINKING, type PartnerNames, planHeadsUps, type OrganizePlan, type Place, PLACES, priceCard,
-  readCommands, remindersMentioned, type SharedImage,
+  PROGRESS_EFFORT, readCommands, readProgress, remindersMentioned, type SharedImage,
 } from "./ai.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
 import { asRepeat, latestDue, makeRepeat, nextLocal, type Repeat } from "./repeat.ts";
 import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
-  type ButtonAction, type ButtonOutcome, closeLive, escalate, type EscalationRow, handleWebhook, liveMessages,
+  type ButtonAction, type ButtonOutcome, closeLive, type CloseState, escalate, type EscalationRow, handleWebhook, liveMessages,
   makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, tomorrowMorning, unlink,
 } from "./telegram.ts";
 import { CallError, callText, normalizeCallee, placeCall, takeCallSlot } from "./call.ts";
@@ -251,7 +252,7 @@ const REMINDER_COLS = (sql: Sql, viewer: string) =>
       user_id = ${viewer} as mine,
       case when together then 'both' when coalesce(assignee_id, user_id) = ${viewer} then 'me' else 'partner' end as who,
       case when done_by is null then null when done_by = ${viewer} then 'me' else 'partner' end as done_by,
-      repeat, place, place_fired_at, heads_up_at, heads_up_lead, heads_up_note, heads_up_state`;
+      repeat, place, place_fired_at, heads_up_at, heads_up_lead, heads_up_note, heads_up_state, progress, progress_at`;
 
 /** Reminders `viewer` sees: the ones they made, and the ones their partner handed them or made for both. */
 const VISIBLE_TO = (sql: Sql, viewer: string) => sql`(user_id = ${viewer} or assignee_id = ${viewer})`;
@@ -299,7 +300,7 @@ async function countAiCall(sql: Sql, user: User) {
 // ---------------------------------------------------------------- tokens used
 
 /** What Claude was asked to do, as Settings groups the tokens. */
-const AI_KINDS = ["note", "chat", "command", "organize", "heads_up", "check"] as const;
+const AI_KINDS = ["note", "chat", "command", "organize", "heads_up", "progress", "check"] as const;
 type AiKind = typeof AI_KINDS[number];
 
 /** Writes the tokens of each call to Claude to nudnik.ai_usage. userId null: a prompt test (/ai-check). */
@@ -766,8 +767,11 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
   return json(await updateReminder(sql, user, id, await body(req)));
 }
 
-/** Edit, complete, undo, snooze, skip, hand over or move one reminder (from the app, or a Telegram button). */
-async function updateReminder(sql: Sql, user: User, id: string, b: Record<string, any>) {
+/**
+ * Edit, complete, undo, snooze, skip, hand over or move one reminder (from the app, or a Telegram button).
+ * `progress`: the change came from a progress update, and its Telegram messages show where it stands.
+ */
+async function updateReminder(sql: Sql, user: User, id: string, b: Record<string, any>, opts: { progress?: boolean } = {}) {
   let nextOne: any = null; // a repeating reminder marked done: its next time
   let removedId: string | null = null; // undone: the next time that was taken back
   // The partner it was handed to may edit, close, snooze or hand it back; only its owner deletes it or files it.
@@ -938,9 +942,12 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
   // Its Telegram messages (if it escalated) lose the buttons and say what happened.
   // Handed over, they go away: the next one comes to whoever does it now.
   if (set.done_at || set.ignored_nags === 0) {
-    const state = set.done_at ? { done: true as const }
-      : r.next_nag_at && set.assignee_id === undefined ? { until: r.next_nag_at as Date, tz: user.tz }
-      : { deleted: true as const };
+    const state: CloseState = set.done_at ? { done: true }
+      : r.next_nag_at && set.assignee_id === undefined
+      ? (opts.progress
+        ? { until: r.next_nag_at as Date, tz: user.tz, progress: (r.progress ?? null) as string | null }
+        : { until: r.next_nag_at as Date, tz: user.tz })
+      : { deleted: true };
     await closeLive(sql, { id, title: r.title }, state).catch((e) => console.error("telegram close", e));
   }
   if (set.done_by && (cur.assignee_id || cur.together)) {
@@ -995,6 +1002,120 @@ async function telegramButton(
   const until = action.min === "morning" ? tomorrowMorning(user.tz) : new Date(Date.now() + action.min * 60_000);
   const { reminder } = await updateReminder(sql, user, id, { snooze_until: until.toISOString() });
   return { ...out, until: reminder.next_nag_at ?? until };
+}
+
+// ---------------------------------------------------------------- progress updates
+//
+// Tapping a reminder's notification opens "מה התקדם?" in the app (iPhone shows no
+// buttons or reply field on a web app's notification), and a reply to its Telegram
+// message works the same way. Claude reads the update: done, or where it stands
+// (shown on the next notifications) and when to remind next.
+
+interface ProgressEntry {
+  at: string; // ISO
+  said: string; // the user's words
+  status: string | null; // Claude's line
+  next_at: string | null; // the next reminder it set (ISO), or null
+  done: boolean;
+}
+const PROGRESS_LOG = 8; // updates kept on a reminder; Claude reads the last 3
+
+/** In two hours, or when the quiet hours end if that falls inside them: for an update that says nothing of when. */
+export function defaultNext(now: Date, tz: string, quiet: { enabled: boolean; from: string; to: string }): Date {
+  const at = new Date(now.getTime() + 2 * 60 * 60_000);
+  return (quiet.enabled && quietWindowEnd(at, tz, quiet.from, quiet.to)) || at;
+}
+
+async function routeProgress(sql: Sql, req: Request, user: User, id: string) {
+  const b = await body(req);
+  const text = str(b.text, 600);
+  if (!text) throw new HttpError(400, "bad_request", "text is required");
+  return json(await progressUpdate(sql, user, id, text));
+}
+
+/**
+ * One progress update on one reminder, in the user's words. Done marks it done.
+ * Otherwise its time moves to when Claude says to remind next (a repeating one is
+ * snoozed instead, so the series keeps its days); a reminder whose time is still
+ * ahead keeps it unless the update says otherwise.
+ */
+async function progressUpdate(sql: Sql, user: User, id: string, text: string) {
+  const [cur]: any[] = await sql`
+    select id, title, notes, due_at, repeat, done_at, progress_log from nudnik.reminders
+    where id = ${id} and ${VISIBLE_TO(sql, user.id)}`;
+  if (!cur) throw new HttpError(404, "not_found");
+  if (cur.done_at) throw new HttpError(409, "already_done", "הפתק הזה כבר סומן בוצע.");
+  const now = new Date();
+  const info = nowInfo(user.tz, now);
+  const log: ProgressEntry[] = Array.isArray(cur.progress_log) ? cur.progress_log : [];
+  const q = user.settings.quiet;
+  const repeat = asRepeat(cur.repeat);
+  let out: { done: boolean; status: string | null; next_local: string | null };
+  let ai = true;
+  try {
+    if (!aiConfigured()) throw new AiError("ai_unavailable");
+    await countAiCall(sql, user);
+    out = await readProgress(text, info, {
+      title: cur.title,
+      notes: cur.notes,
+      due_local: cur.due_at ? localOf(cur.due_at, user.tz) : null,
+      repeat: repeat?.label ?? null,
+      log: log.map((u) => ({ at_local: localOf(u.at, user.tz), said: u.said, status: u.status })),
+    }, { quiet: q.enabled ? { from: q.from, to: q.to } : null, meter: meter(sql, user.id, "progress") });
+  } catch (e) {
+    // No Claude now (down, or the day's calls used up): the words are kept as they are,
+    // and it comes again in two hours (or keeps its time when that is still ahead).
+    if (!(e instanceof AiError) && !(e instanceof HttpError && e.code === "ai_daily_limit")) throw e;
+    console.error("progress: without Claude", e instanceof Error ? e.message : e);
+    ai = false;
+    const words = text.replace(/\s+/g, " ").trim();
+    out = { done: false, status: words.length > 80 ? `${words.slice(0, 79)}…` : words, next_local: null };
+  }
+
+  const ahead = Boolean(cur.due_at && new Date(cur.due_at) > now);
+  const next = out.done ? null
+    : out.next_local ? zonedToUtc(out.next_local, user.tz)
+    : ahead ? null
+    : defaultNext(now, user.tz, q);
+  const entry: ProgressEntry = {
+    at: now.toISOString(), said: text.slice(0, 300), status: out.status, next_at: next?.toISOString() ?? null, done: out.done,
+  };
+  await sql`
+    update nudnik.reminders set
+      progress = coalesce(${out.status}, progress),
+      progress_at = ${now},
+      progress_log = ${sql.json([...log, entry].slice(-PROGRESS_LOG) as any)}
+    where id = ${id}`;
+  const patch = out.done ? { done: true }
+    : !next ? {}
+    : repeat ? { snooze_until: next.toISOString() }
+    : { due_at: next.toISOString() };
+  const res = await updateReminder(sql, user, id, patch, { progress: true });
+  const r = res.reminder;
+  const at = out.done ? null : (r.next_nag_at ?? r.due_at) as Date | null;
+  const again = res.next?.due_at ? ` הפעם הבאה ${whenText(localOf(res.next.due_at, user.tz), info)}.` : "";
+  const reply = out.done
+    ? `✓ סומן בוצע. כל הכבוד!${again}`
+    : [r.progress ? `📝 ${r.progress}` : "📝 עודכן", at ? `⏰ אזכיר ${whenText(localOf(at, user.tz), info)}` : null]
+      .filter(Boolean).join("\n");
+  return { ...res, done: out.done, status: out.status, next_at: at, kept: Boolean(!out.done && !next), ai, reply };
+}
+
+/** A reply to a reminder's Telegram message, from `userId`: a progress update. null when it isn't theirs. */
+async function telegramProgress(sql: Sql, userId: string, id: string, text: string): Promise<string | null> {
+  const [u] = await sql`
+    update nudnik.users set last_seen_at = now() where id = ${userId}
+    returning ${USER_COLS(sql)}`;
+  if (!u) return null;
+  const user: User = { ...(u as any), settings: mergeSettings(u.settings) };
+  try {
+    return (await progressUpdate(sql, user, id, text)).reply;
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 404) return null;
+    if (e instanceof HttpError && e.code === "already_done") return "הפתק הזה כבר סומן בוצע ✓";
+    console.error("telegram progress", e);
+    return "משהו השתבש בעדכון. כדאי לנסות שוב עוד מעט.";
+  }
 }
 
 /**
@@ -1831,15 +1952,22 @@ const GENERIC_NAGS = [
 ];
 const MAX_NAGS = 200;
 
-/** The notification text. `from` says whose task it is when it came from the partner ("מתומר", "ביחד עם דקל"). */
-export function nagBody(r: { nag_count: number; nag_lines: string[]; notes: string | null }, from: string | null = null): string {
+/**
+ * The notification text. `from` says whose task it is when it came from the partner ("מתומר", "ביחד עם דקל").
+ * After a progress update, every notification also says where it stands ("📝 נשאר הסיכום").
+ */
+export function nagBody(
+  r: { nag_count: number; nag_lines: string[]; notes: string | null; progress?: string | null },
+  from: string | null = null,
+): string {
+  const where = r.progress ? `\n📝 ${r.progress}` : "";
   if (r.nag_count === 0) {
-    const parts = [from, r.notes?.slice(0, 80)].filter(Boolean);
-    return parts.length ? `⏰ הגיע הזמן · ${parts.join(" · ")}` : "⏰ הגיע הזמן!";
+    const parts = [from, where ? null : r.notes?.slice(0, 80)].filter(Boolean);
+    return (parts.length ? `⏰ הגיע הזמן · ${parts.join(" · ")}` : "⏰ הגיע הזמן!") + where;
   }
   const lines = r.nag_lines?.length ? r.nag_lines : GENERIC_NAGS;
   const idx = r.nag_count - 1;
-  return idx < lines.length ? lines[idx] : [...lines, ...GENERIC_NAGS][idx % (lines.length + GENERIC_NAGS.length)];
+  return (idx < lines.length ? lines[idx] : [...lines, ...GENERIC_NAGS][idx % (lines.length + GENERIC_NAGS.length)]) + where;
 }
 
 /** Whether this nag also goes to Telegram: the chat is linked and enough went by without a tap. */
@@ -1977,7 +2105,7 @@ export async function runTick(sql: Sql) {
     // The quiet hours and time zone are those of whoever does it (for "both", the partner it was handed to).
     const rows = await tx`
       select r.id, r.user_id, r.assignee_id, r.together, r.title, r.notes, r.nag_lines, r.nag_count, r.nag_every_min,
-             r.priority, r.due_at, r.ignored_nags, r.called_at,
+             r.priority, r.due_at, r.ignored_nags, r.called_at, r.progress,
              c.emoji, u.tz, u.settings, o.name as owner_name, a.name as assignee_name
       from nudnik.reminders r
       join nudnik.users u on u.id = coalesce(r.assignee_id, r.user_id)
@@ -2032,7 +2160,7 @@ export async function runTick(sql: Sql) {
         title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
         body: nagBody(r, from),
         tag: `r-${r.id}`,
-        url: `./?r=${r.id}`,
+        url: `./?r=${r.id}&update=1`, // a tap opens "מה התקדם?" (iPhone shows no buttons or reply field)
         id: r.id,
         badge: await badgeFor(uid),
       }, r.id.replaceAll("-", ""));
@@ -2116,7 +2244,7 @@ async function sendHeadsUps(sql: Sql, now: Date, rest: Map<string, Date | null>)
         title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
         body: [`🔔 ${when}`, from, r.heads_up_note].filter(Boolean).join(" · "),
         tag: `h-${r.id}`,
-        url: `./?r=${r.id}`,
+        url: `./?r=${r.id}&update=1`, // getting ready is progress too ("הכנתי את הרישיון")
         id: r.id,
       }, `h${r.id.replaceAll("-", "")}`.slice(0, 32));
     }
@@ -2329,7 +2457,7 @@ async function routeAiCheck(sql: Sql, req: Request) {
     model: MODEL,
     defaults: {
       parse: PARSE_EFFORT, parse_thinking: PARSE_THINKING !== false, chat: CHAT_EFFORT, chat_thinking: CHAT_THINKING,
-      organize: ORGANIZE_EFFORT, heads_up: HEADS_UP_EFFORT,
+      organize: ORGANIZE_EFFORT, heads_up: HEADS_UP_EFFORT, progress: PROGRESS_EFFORT,
     },
   };
   if (b.mode === "command") {
@@ -2348,6 +2476,26 @@ async function routeAiCheck(sql: Sql, req: Request) {
     // hinted + mentioned: whether the app would call the reader for this message at all (see commandsIn).
     const mentioned = remindersMentioned(text, reminders).length;
     return json({ ...meta, now: now.local, hinted: looksLikeCommand(text), mentioned, ms: Date.now() - started, ...out });
+  }
+  if (b.mode === "progress") {
+    // { text, reminder: { title, notes?, due_local?, repeat?, log?: [{ at_local, said, status }] }, now_local?, quiet? }
+    // quiet: {from, to} (default 22:30–07:30), or null for none.
+    const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
+    const r = b.reminder ?? {};
+    const quiet = b.quiet === null ? null
+      : { from: isHm(b.quiet?.from) ? b.quiet.from : "22:30", to: isHm(b.quiet?.to) ? b.quiet.to : "07:30" };
+    const out = await readProgress(str(b.text, 600) ?? "", now, {
+      title: str(r.title, 300) ?? "",
+      notes: str(r.notes, 2000),
+      due_local: isLocalDateTime(r.due_local) ? r.due_local : null,
+      repeat: str(r.repeat, 60),
+      log: (Array.isArray(r.log) ? r.log : []).slice(-3).map((u: any) => ({
+        at_local: isLocalDateTime(u?.at_local) ? u.at_local : now.local,
+        said: str(u?.said, 300) ?? "",
+        status: str(u?.status, 200),
+      })),
+    }, { quiet, effort, system, meter: meter(sql, null, "check") });
+    return json({ ...meta, now: now.local, ms: Date.now() - started, ...out });
   }
   if (b.mode === "heads_up") {
     const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
@@ -2671,6 +2819,7 @@ export async function handle(req: Request): Promise<Response> {
       return await handleWebhook(sql, req, {
         saveNote: (userId, text, image) => telegramNote(sql, userId, text, image),
         update: (userId, id, action) => telegramButton(sql, userId, id, action),
+        progress: (userId, id, text) => telegramProgress(sql, userId, id, text),
       });
     }
     if (path === "/place" && m === "POST") return await routePlace(sql, req);
@@ -2687,6 +2836,9 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/state" && m === "GET") return await routeState(sql, user);
     if (path === "/parse" && m === "POST") return await routeParse(sql, req, user);
     if (path === "/reminders" && m === "POST") return await routeCreateReminders(sql, req, user);
+    if (parts[0] === "reminders" && parts.length === 3 && isUuid(parts[1]) && parts[2] === "progress" && m === "POST") {
+      return await routeProgress(sql, req, user, parts[1]);
+    }
     if (parts[0] === "reminders" && parts.length === 2 && isUuid(parts[1])) {
       if (m === "PATCH") return await routeUpdateReminder(sql, req, user, parts[1]);
       if (m === "DELETE") return await routeDeleteReminder(sql, user, parts[1]);
