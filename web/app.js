@@ -3,7 +3,7 @@ import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, newKey, placeUrl,
 import {
   closeSheet, copyText, dayDiff, fillSheet, formatAgo, formatDue, formatTime, formatToday, h, icon, isEditing, isIOS,
   growing, isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, toast,
-  toLocalInput,
+  toLocalInput, whenSettled,
 } from "./ui.js";
 import { VoiceInput, voiceAvailable } from "./voice.js";
 import { enablePush, pushStatus, registerServiceWorker, setBadge, syncPush } from "./push.js";
@@ -3376,6 +3376,60 @@ function hydrateIcons(root = document) {
   for (const el of root.querySelectorAll("[data-icon]")) el.replaceWith(icon(el.dataset.icon));
 }
 
+// ============================================================ app updates
+// iPhone keeps a Home Screen app in memory for days, so a new version on the site
+// (and its new service worker, which takes over at once) does not reach a running
+// app by itself. When the service worker changes under a running page, the page
+// reloads at a calm moment: nothing open, nothing being typed. A tapped notification
+// checks first and opens its screen in the new version.
+const SW = navigator.serviceWorker;
+const hadWorker = Boolean(SW?.controller); // a first install is not an update
+let stale = false, opening = false, leaving = false;
+
+function leaveFor(url = location.href) {
+  if (leaving) return;
+  leaving = true;
+  location.replace(url);
+}
+function reloadWhenCalm() {
+  if (!stale || opening || leaving) return;
+  if (document.querySelector("dialog.sheet[open]") || document.querySelector(".rrow-content.dragging") || isEditing()) return;
+  whenSettled(() => { if (!document.querySelector("dialog.sheet[open]")) leaveFor(); });
+}
+const checkForUpdate = () => SW?.getRegistration().then((reg) => reg?.update()).catch(() => {});
+
+/** Whether a newer app is taking over: checks now, and waits up to `ms` for it to take control. */
+async function newerApp(ms = 3000) {
+  if (stale) return true;
+  if (!hadWorker) return false;
+  try {
+    const reg = await SW.getRegistration();
+    if (!reg) return false;
+    await reg.update();
+    if (!reg.installing && !reg.waiting) return stale;
+  } catch { return false; }
+  return await new Promise((done) => {
+    const t = setTimeout(() => done(stale), ms);
+    SW.addEventListener("controllerchange", () => { clearTimeout(t); done(true); }, { once: true });
+  });
+}
+
+/** A tapped notification: its screen, in the newest version of the app. */
+async function openFromNotification(url) {
+  opening = true;
+  try {
+    const [newer] = await Promise.all([newerApp(), refresh().catch(() => {})]);
+    if (newer) {
+      if (D) await saveDetail({ quiet: true }); // a note open with edits keeps them
+      leaveFor(url); // the fresh page opens the link itself
+      return;
+    }
+    handleDeepLink(url);
+  } finally {
+    opening = false;
+  }
+}
+
 async function boot() {
   hydrateIcons();
   $("#write-btn").addEventListener("click", () => openCompose({ focus: true }));
@@ -3398,9 +3452,8 @@ async function boot() {
   showView();
   theme()?.onChange(syncAppearance); // the clock switched it while Settings is open
   registerServiceWorker();
-  navigator.serviceWorker?.addEventListener("message", (e) => {
-    if (e.data?.type === "open") refresh().then(() => handleDeepLink(e.data.url));
-  });
+  SW?.addEventListener("message", (e) => { if (e.data?.type === "open") openFromNotification(e.data.url); });
+  SW?.addEventListener("controllerchange", () => { if (hadWorker) { stale = true; reloadWhenCalm(); } });
 
   try { S.config = await api.config(); } catch { S.config = { ai: null, stt: false }; }
   if (!(await ensureSession())) return;
@@ -3424,13 +3477,16 @@ async function boot() {
     else if (!document.querySelector("dialog.sheet[open]") && !document.querySelector(".rrow-content.dragging") && !isEditing()) render();
   }, 30_000);
   addEventListener("sheets-closed", () => {
+    if (stale) { reloadWhenCalm(); return; }
     if (!document.querySelector("dialog.sheet[open]") && !isEditing()) render();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       refresh();
+      checkForUpdate(); // a new version takes over, and the page reloads when calm
       if (TG) checkTelegramLinked(); // back from Telegram after pressing Start
     }
+    reloadWhenCalm();
   });
 }
 
