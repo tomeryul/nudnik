@@ -2263,7 +2263,7 @@ async function loadUsage(force = false) {
     usageAt = Date.now(); // also after a failure, so Settings doesn't ask again on every render
   }
   if ($("#sheet-usage").open) renderUsageSheet();
-  else if (currentViewKey() === "settings" && !document.querySelector("dialog.sheet[open]")) render();
+  else if (currentViewKey() === "settings" && !document.querySelector("dialog.sheet[open]") && !isEditing()) render();
 }
 
 function usageRow() {
@@ -2303,7 +2303,7 @@ function renderUsageSheet() {
       h("h2", { id: "usage-title" }, "טוקנים של Claude"),
       h("span", {})));
   if (!u) {
-    d.replaceChildren(head, h("div", { class: "sheet-body" }, h("p", { class: "ai-note" }, "סופר…")));
+    fillSheet(d, "loading", head, h("div", { class: "sheet-body" }, h("p", { class: "ai-note" }, "סופר…")));
     return;
   }
   const body = [
@@ -2352,7 +2352,7 @@ function renderUsageSheet() {
       ? `הספירה התחילה ב־${sinceFmt.format(new Date(app?.since || u.since))}, ומה שהיה לפני כן לא נספר. `
       : "כל פתק ש־Claude קורא מעכשיו ייספר כאן. ",
     "את החיוב המדויק רואים ב־Claude Console, יחד עם אפליקציות אחרות שמשתמשות באותו מפתח."));
-  d.replaceChildren(head, h("div", { class: "sheet-body" }, ...body));
+  fillSheet(d, "usage", head, h("div", { class: "sheet-body" }, ...body));
 }
 
 // ============================================================ escalation to Telegram
