@@ -336,6 +336,59 @@ Work out each task's time from the message it came from.
 
 If the text turns out to be one person's own note or list and not a conversation, handle it like any other note. If the chat has no task at all, return one reminder to go over it ("לעבור על השיחה עם נועה") with due_local null.`;
 
+// ------------------------------------------------------------ נודניק לשניים
+
+/** The two names, for a user who shares נודניק with a partner. */
+export interface PartnerNames {
+  me: string | null; // the user's own name, when set
+  partner: string;
+}
+
+export const ASSIGNEES = ["me", "partner", "both"] as const;
+export type Assignee = typeof ASSIGNEES[number];
+export const isAssignee = (x: unknown): x is Assignee => ASSIGNEES.includes(x as Assignee);
+
+/** The reminder schema with an "assignee" field, used only when the user has a partner. */
+function withAssignee(schema: Record<string, any>): Record<string, unknown> {
+  const s = structuredClone(schema);
+  const items = s.properties.reminders.items;
+  items.properties.assignee = {
+    type: "string",
+    enum: [...ASSIGNEES],
+    description: "Who does it and gets the nags: me (the user), partner, or both",
+  };
+  items.required = [...items.required, "assignee"];
+  return s;
+}
+
+/** Added to the instructions when the user shares נודניק with a partner. */
+export function partnerSystem(names: PartnerNames, chat: boolean): string {
+  const p = names.partner;
+  const me = names.me;
+  const meName = me ?? "the user's name";
+  const base = `
+
+# Two people: the user${me ? ` (${me})` : ""} and ${p}
+The user shares נודניק with ${p}, their partner. Each of them has their own phone and their own list. A reminder can be handed to ${p}: then it shows up on ${p}'s phone, and ${p} gets its notifications and nags until it's done. So every reminder has an "assignee":
+- "me": the user does it. This is the default: use it whenever the text doesn't clearly hand the task to ${p}.
+- "partner": ${p} does it. Only when the text says so: the user asks to remind ${p} ("תזכיר ל${p} לקנות חלב", "להזכיר ל${p} להתקשר לגן") or names ${p} as the one to do it ("משימה ל${p}: לאסוף את החבילה", "${p} אחראי על הכביסה", "${p} אחראית על הכביסה").
+- "both": the two of them together: something to decide, choose or plan together, or that they do as a pair ("להחליט ביחד על הצלם", "לבחור יחד מתנה לאמא", "שנינו צריכים לחתום אצל עורך הדין"). Both are nagged, and either one can close it.
+- A task about ${p} is not a task for ${p}: "לקנות מתנה ל${p}", "לאסוף את ${p} מהרכבת" and "להזמין ל${p} תור" are the user's ("me").
+
+A "partner" reminder is read by ${p}, in ${p}'s own app. Write its title and notes for ${p}: the action in the infinitive, without ${p}'s name ("תזכיר ל${p} לקנות חלב" → title "לקנות חלב", assignee "partner"). Where the user is part of the task, name the user (${me ? `"${me}"` : meName}) instead of words like "me" or "you": "לאסוף את ${me ?? "X"} מהרכבת". Its nag_lines speak to ${p} in the same gender-neutral way.`;
+  if (!chat) return base;
+  return base + `
+
+## Who committed, in a conversation
+When the conversation is between the user and ${p} (a header or the names show ${p}, maybe with an emoji, a nickname or a surname, like "${p} ❤️"; or the chat has exactly two people), split its tasks between them by who took them on:
+- what the user said they would do, offered to do, or was asked to do → "me";
+- what ${p} said they would do ("אני אזמין", "עליי", "אני אדבר איתם"), offered to do, or was asked to do by the user → "partner";
+- what the two of them still need to decide or settle together → "both".
+This replaces the rule above that leaves out a task the other person will do alone: in a chat with ${p}, keep that task, with assignee "partner", and write it for ${p}: "אני אזמין את הצלם" from ${p} is "להזמין את הצלם". In ${p}'s messages "אני", "שלי" and "אצלי" are ${p}, so "אמא שלי" in a task for ${p} is just "אמא". The notes of a "partner" reminder say "מהשיחה עם ${me ?? "<the user's name>"}" instead of "מהשיחה עם ${p}".
+Lines that start with ${p}'s name are ${p}'s${me ? `; lines that start with "${me}" or another name for the user are the user's` : ""}. When the lines carry no names and you can't tell who said a line, or nobody took a chore on, use "me": the user hands it over before saving.
+In a conversation with anyone else (family, friends, work), every reminder is "me", unless the chat itself hands something to ${p} by name.`;
+}
+
 const CHAT_MARKERS =
   /(?:^|\n)\s*(?:\[?\d{1,2}[./]\d{1,2}[./]\d{2,4},? \d{1,2}:\d{2}|[📷🎤📹📍💟]|Sent an? (?:photo|sticker|video)|Reacted |Voice message|<Media omitted>|(?:image|sticker|video|audio|GIF) omitted|המדיה לא נכללה|הודעה זו נמחקה)/gu;
 
@@ -402,6 +455,7 @@ export interface ParsedReminder {
   priority: "low" | "normal" | "high";
   nag_every_min: number | null;
   nag_lines: string[];
+  assignee?: Assignee; // only for a user with a partner
 }
 
 type RawReminder = Omit<ParsedReminder, "category_id"> & { category: string | null };
@@ -551,11 +605,19 @@ export async function parseNote(
     chat?: boolean; // a whole conversation (see noteForModel): find every task in it
     chatSystem?: string; // try a change to the conversation instructions before deploying it
     thinking?: boolean; // chats only: override CLAUDE_CHAT_THINKING
+    partner?: PartnerNames; // the user shares נודניק with a partner: each reminder gets an assignee
+    partnerSystem?: string; // try a change to the partner instructions before deploying it
   } = {},
 ): Promise<{ reminders: ParsedReminder[]; usage: AiUsage | null; candidates?: ChatCandidate[] }> {
   if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
     const m = await fakeModule();
-    return { reminders: await m.heuristicParse(text, now.local, categories), usage: null };
+    const reminders: ParsedReminder[] = await m.heuristicParse(text, now.local, categories);
+    if (opts.partner?.partner) {
+      // Local development only: "תזכיר לדקל …" goes to the partner.
+      const toPartner = text.includes(`ל${opts.partner.partner}`);
+      for (const r of reminders) r.assignee = toPartner ? "partner" : "me";
+    }
+    return { reminders, usage: null };
   }
   const cats = categoryHandles(categories);
   const head = `${describeNow(now)}\n\nThe user's existing categories:\n${cats.text}\n\n`;
@@ -572,19 +634,23 @@ export async function parseNote(
       { type: "text", text: head + note },
     ]
     : head + note;
+  const partner = opts.partner?.partner ? opts.partner : null;
+  const schema = opts.chat ? CHAT_SCHEMA : PARSE_SCHEMA;
   const { data, usage } = await callJson<{ reminders: RawReminder[]; candidates?: ChatCandidate[] }>({
     system: (opts.system ?? PARSE_SYSTEM) + (shared ? SHARED_SYSTEM : "") +
-      (opts.chat ? opts.chatSystem ?? CHAT_SYSTEM : ""),
+      (opts.chat ? opts.chatSystem ?? CHAT_SYSTEM : "") +
+      (partner ? opts.partnerSystem ?? partnerSystem(partner, Boolean(opts.chat)) : ""),
     user,
-    schema: opts.chat ? CHAT_SCHEMA : PARSE_SCHEMA,
+    schema: partner ? withAssignee(schema) : schema,
     effort: opts.effort ?? (opts.chat ? CHAT_EFFORT : PARSE_EFFORT),
     maxTokens: opts.chat ? 32000 : 12000,
     thinking: opts.chat ? opts.thinking ?? CHAT_THINKING : undefined,
   });
-  const reminders = (data.reminders ?? []).map(({ category, ...r }) => ({
+  const reminders = (data.reminders ?? []).map(({ category, assignee, ...r }) => ({
     ...r,
     category_id: category ? cats.toId.get(category.trim()) ?? null : null,
     due_local: rollPastToday(withHebrewDate(r.due_local, r.hebrew_date, now), now),
+    ...(partner ? { assignee: isAssignee(assignee) ? assignee : "me" as Assignee } : {}),
   }));
   return { reminders, usage, candidates: data.candidates };
 }
