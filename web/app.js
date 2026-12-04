@@ -1902,38 +1902,50 @@ function renderProgress() {
       : null);
 
   const body = h("div", { class: "sheet-body" }, note);
+  d.classList.remove("pg-typing");
   if (!finished) {
+    // The big button under the pad sends the update. Done and later are the small ones:
+    // a tap on what sits under the words should never close the reminder by mistake.
     const ta = h("textarea", {
       class: "compose-text hand", id: "progress-text", rows: 3, maxLength: 600,
       placeholder: "למשל: עשיתי חצי, נשאר רק הסיכום. אמשיך בערב",
       "aria-label": "מה התקדם", value: PG.text, readOnly: busy,
     });
-    ta.addEventListener("input", () => {
-      PG.text = ta.value;
-      const btn = $("#progress-send");
-      if (btn) btn.disabled = !PG.text.trim();
-    });
+    const go = h("button", {
+      class: "btn btn-prominent btn-large btn-block progress-go", id: "progress-go", disabled: busy,
+      // Keeps the keyboard up until the tap lands, so nothing moves under the finger.
+      onmousedown: (e) => e.preventDefault(),
+      onclick: () => (PG?.text.trim() ? sendProgress() : ta.focus()),
+    }, busy ? [h("span", { class: "spinner" }), "Claude מעדכן…"] : [icon("send"), "לעדכן"]);
+    const sync = () => {
+      const empty = !PG.text.trim();
+      send.disabled = busy || empty;
+      go.setAttribute("aria-disabled", String(empty));
+    };
+    ta.addEventListener("input", () => { PG.text = ta.value; sync(); });
     ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) sendProgress(); });
+    // While the keyboard is up, the note shrinks to its title so the pad and the button stay above it.
+    ta.addEventListener("focus", () => d.classList.add("pg-typing"));
+    ta.addEventListener("blur", () => d.classList.remove("pg-typing"));
     const add = (chip) => {
       PG.text = PG.text.trim() ? `${PG.text.trim()}, ${chip}` : chip;
       ta.value = PG.text;
-      $("#progress-send").disabled = false;
-      ta.focus();
+      sync(); // no focus: a chip and then the button, without the keyboard in the way
     };
     const snoozeBtn = h("button", { class: "btn btn-tinted", disabled: busy }, icon("clock"), "אחר כך");
     snoozeBtn.addEventListener("click", () => snoozeMenu(snoozeBtn, r.id, closeProgress));
     body.append(
       h("div", { class: "pad progress-pad" }, h("div", { class: "pad-bind", "aria-hidden": "true" }), ta),
-      busy
-        ? h("div", { class: "progress-busy" }, h("span", { class: "spinner" }), h("span", { class: "hand" }, "Claude מעדכן…"))
-        : h("div", { class: "examples progress-chips" }, PROGRESS_CHIPS.map((c) => h("button", { class: "chip", onclick: () => add(c) }, c))),
-      h("p", { class: "hint" }, "Claude יעדכן את הפתק ויקבע מתי להזכיר שוב. אפשר לכתוב גם מתי, או להכתיב עם המיקרופון שבמקלדת."),
+      busy ? null : h("div", { class: "examples progress-chips" }, PROGRESS_CHIPS.map((c) => h("button", { class: "chip", onclick: () => add(c) }, c))),
+      go,
+      h("p", { class: "hint progress-hint" }, "Claude יעדכן את הפתק ויקבע מתי להזכיר שוב. אפשר לכתוב גם מתי, או להכתיב עם המיקרופון שבמקלדת."),
       h("div", { class: "progress-actions" },
-        h("button", { class: "btn btn-success", disabled: busy, onclick: () => { const id = r.id; closeProgress(); setDone(id, true); } },
+        h("button", { class: "btn btn-tinted", disabled: busy, onclick: () => { const id = r.id; closeProgress(); setDone(id, true); } },
           icon("check"), "בוצע"),
         snoozeBtn),
       h("button", { class: "btn btn-plain btn-block progress-open", disabled: busy,
         onclick: () => { const id = r.id; closeProgress(); openDetail(id); } }, "לפתק המלא"));
+    sync();
   } else if (PG.out.done) {
     const next = PG.out.next?.due_at;
     body.append(

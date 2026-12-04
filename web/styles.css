@@ -790,13 +790,20 @@ a.row:active, button.row:active { background: var(--fill); }
 .hero-actions .hero-progress { grid-column: 1 / -1; }
 .progress-pad { margin-block-start: 26px; }
 .progress-pad .compose-text { min-block-size: 126px; }
-.progress-chips { margin-block: 6px 10px; }
-.progress-busy {
-  display: flex; align-items: center; justify-content: center; gap: 10px;
-  min-block-size: 48px; margin: 6px 16px 8px; font-size: 1.45rem; color: var(--pen);
-}
-.progress-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 16px 0; }
+.progress-chips { margin-block: 6px 14px; }
+.progress-go { display: flex; inline-size: calc(100% - 32px); margin: 0 16px; }
+.progress-go[aria-disabled="true"] { opacity: .45; box-shadow: none; }
+.progress-hint { margin-block: 10px 16px; }
+.progress-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 0 16px; }
 .progress-actions .btn-tinted { color: var(--pen); }
+/* The keyboard is up: the note shows only its title, and the chips step aside, so the pad
+   and "לעדכן" fit in the half of the screen the keyboard leaves. */
+.pg-typing .progress-note { margin-block: 14px 0; padding-block: 16px 10px; }
+.pg-typing .progress-note::before { display: none; }
+.pg-typing .progress-note :is(.hero-cat, .hero-status, .progress-last),
+.pg-typing .progress-chips { display: none; }
+.pg-typing .progress-title { font-size: 1.35rem; margin: 0; }
+.pg-typing .progress-pad { margin-block: 14px 12px; }
 .progress-open { display: block; inline-size: auto; margin: 10px auto 0; color: var(--pen); }
 .progress-said { margin: 0 30px 6px; font-size: .92rem; overflow-wrap: anywhere; }
 .progress-result { margin: 8px 24px 22px; text-align: center; }
