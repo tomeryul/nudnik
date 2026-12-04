@@ -142,7 +142,14 @@ tools/make-icons.mjs      יצירת האייקונים
 (שירות חינמי לשימוש אישי) מתקשר בטלגרם ל-`call.user` (‎@username‎ או מספר טלפון) ומקריא את הכותרת פעמיים בעברית (`he-IL-Standard-A`).
 - אישור חד פעמי: שולחים `/start` ל-@CallMeBot_txtbot. אין מפתחות בשרת.
 - השיחה חד כיוונית: בוצע ודחייה נשארים בכפתורים של הודעת הטלגרם ובאפליקציה. אם לא עונים, CallMeBot שולח הודעה (`cc=missed`).
-- שיחה אחת לכל סבב של התעלמות (`reminders.called_at`, מתאפס כשמסמנים, דוחים או משנים זמן), ועד `NUDNIK_CALLS_PER_DAY` ביום (ברירת מחדל 6).
+- כל עוד מתעלמים, השיחה חוזרת כל `call.every` דקות (15, 30 או 60, ברירת מחדל 30; 0 = שיחה אחת לכל סבב). `reminders.called_at`
+  שומר את השיחה האחרונה ומתאפס כשמסמנים, דוחים או משנים זמן.
+- כמה פתקים שמגיעה להם שיחה באותו טיק נקראים בשיחה אחת ("נודניק מזכיר: X. וגם: Y."), אחת לכל אדם.
+- תקציב: רק שיחה שיצאה נספרת, עד `NUDNIK_CALLS_PER_DAY` ביום (ברירת מחדל 12) לפי היום של המשתמש. בין שתי שיחות לאותו אדם
+  עוברות לפחות `NUDNIK_CALL_GAP_SEC` שניות (90), כי CallMeBot עונה "Too many requests" לשיחות צפופות. פתק שלא צלצל
+  (אין תקציב, מוקדם מדי, CallMeBot סירב) שומר את זמן השיחה הקודם, וההתראה הבאה מנסה שוב.
+- לשיחות ניסיון יש תקציב משלהן (`NUDNIK_TEST_CALLS_PER_DAY`, ברירת מחדל 5), כך שלחיצות על "שיחת ניסיון" לא גוזלות את השיחות
+  האמיתיות (זה מה שקרה ב-4.12: שש לחיצות הבוקר, ואף שיחה אמיתית באותו יום). `GET /call/status` ו-`calls` ב-`/state` מראים כמה היו היום.
 - CallMeBot מקבל רק את כותרת הפתק. לפי CallMeBot, באייפון השיחה מצלצלת אבל טלגרם לפעמים לא משמיע את הקול.
 - בבדיקות `NUDNIK_CALLMEBOT_API` מפנה לשרת מזויף (`tests/call_test.ts`). `NUDNIK_CALL_VOICE` מחליף את הקול.
 
@@ -232,7 +239,8 @@ tools/make-icons.mjs      יצירת האייקונים
 createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema.sql -f supabase/migrations/0003_nudnik_share.sql \
   -f supabase/migrations/0004_nudnik_heads_up.sql -f supabase/migrations/0005_nudnik_repeat_places.sql \
   -f supabase/migrations/0006_nudnik_partners.sql -f supabase/migrations/0007_nudnik_escalation.sql \
-  -f supabase/migrations/0008_nudnik_ai_usage.sql -f supabase/migrations/0009_nudnik_progress.sql
+  -f supabase/migrations/0008_nudnik_ai_usage.sql -f supabase/migrations/0009_nudnik_progress.sql \
+  -f supabase/migrations/0010_nudnik_call_budget.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 ./dev/test.sh          # כל הבדיקות, מול שרת מקומי עם Claude, טלגרם ו-CallMeBot מזויפים (./dev/test.sh repeat_test לבדיקה אחת)
 deno check tests/*.ts   # בדיקת טיפוסים

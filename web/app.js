@@ -17,7 +17,7 @@ const DEFAULT_SETTINGS = {
   wrap: { enabled: true, at: "21:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
-  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4 } },
+  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4, every: 30 } },
 };
 const NESTED = ["quiet", "summary", "wrap", "shabbat", "heads_up"];
 /** Settings from the server or the cache, with defaults for anything an older version didn't have. */
@@ -53,6 +53,7 @@ const S = {
   pendingInvite: null, // a code from an invitation link (?invite=…), waiting to be used
   placeEvent: null, // the last place automation that reached the server: { place, at }
   usage: null, // Claude tokens used (GET /usage), loaded when Settings opens
+  calls: null, // Telegram calls today: { today, per_day, tests_left } (only while calls are on)
 };
 const scrollPos = {};
 
@@ -3039,7 +3040,9 @@ function escalationSection(s) {
     rows.push(selectRow("אילו פתקים", e.only_high ? "high" : "all", [["all", "כולם"], ["high", "רק דחופים ‼︎"]],
       (v) => changeSettings({ escalate: { only_high: v === "high" } })));
   }
-  const footer = !linked
+  const footer = !linked && t?.bot
+    ? "הבוט מוכן, אבל הצ׳אט עוד לא מחובר, אז שום דבר לא מגיע לטלגרם. נכנסים ל״טלגרם״, פותחים את הבוט ולוחצים ״התחל״."
+    : !linked
     ? "באייפון אין כפתורים בהתראה, והיא לא מצלצלת במצב שקט. מחברים בוט טלגרם, ופתק שמתעלמים ממנו יגיע גם משם, עם ✓ בוצע ודחייה."
     : !e.enabled
     ? "ההצקות נשארות רק בהתראות של האפליקציה."
@@ -3056,6 +3059,7 @@ function escalationSection(s) {
 // reminder aloud. It needs a one-time /start to @CallMeBot_txtbot, and a
 // Telegram @username or phone number to call. No keys: done stays on the buttons.
 const CALL_AFTER = [[2, "אחרי 2 התראות"], [3, "אחרי 3 התראות"], [4, "אחרי 4 התראות"], [6, "אחרי 6 התראות"], [10, "אחרי 10 התראות"]];
+const CALL_EVERY = [[15, "כל רבע שעה"], [30, "כל חצי שעה"], [60, "כל שעה"], [0, "רק פעם אחת"]];
 
 /** Mirrors the server's check: a Telegram @username, or a phone number (Israeli local numbers too). */
 function normCallee(v) {
@@ -3090,18 +3094,28 @@ function callSection(s) {
         h("span", { class: "row-value" }, h("bdi", { dir: "ltr" }, "/start")), h("span", { class: "row-chevron" }, icon("chevron"))),
       h("label", { class: "row" }, h("span", { class: "row-title" }, "למי להתקשר"), input),
       selectRow("מתי", c.after, CALL_AFTER, (v) => changeSettings({ escalate: { call: { after: Number(v) } } })),
-      h("button", { class: "row action", disabled: !c.user, onclick: testCall, style: c.user ? {} : { opacity: ".4" } }, "שיחת ניסיון"));
+      selectRow("עד שמגיבים", c.every, CALL_EVERY, (v) => changeSettings({ escalate: { call: { every: Number(v) } } })),
+      h("button", { class: "row action", disabled: !c.user || callTesting, onclick: testCall, style: c.user ? {} : { opacity: ".4" } },
+        callTesting ? h("span", { class: "spinner" }) : "שיחת ניסיון"));
   }
+  const used = S.calls ? ` היום ${S.calls.today === 0 ? "עוד לא היו שיחות" : S.calls.today === 1 ? "הייתה שיחה אחת" : `היו ${S.calls.today} שיחות`} מתוך ${S.calls.per_day}.` : "";
   const footer = !c.enabled
     ? "אם גם אחרי זה לא מגיבים, בוט מתקשר אליך בטלגרם ומקריא את הפתק. בחינם, דרך CallMeBot."
-    : "שיחה אחת לכל סבב של התעלמות. CallMeBot הוא שירות חיצוני ומקבל רק את כותרת הפתק. באייפון השיחה מצלצלת, אבל לפעמים טלגרם לא משמיע את הקול. אם אין צלצול, בודקים בטלגרם ← פרטיות ← שיחות.";
+    : `${c.every ? `השיחה חוזרת ${CALL_EVERY.find(([v]) => v === c.every)?.[1] ?? `כל ${c.every} דקות`} כל עוד לא מגיבים` : "שיחה אחת לכל סבב של התעלמות"}, עד ${S.calls?.per_day ?? 12} שיחות ביום. כמה פתקים באותו זמן נקראים בשיחה אחת, ושיחת ניסיון לא נספרת.${used} CallMeBot הוא שירות חיצוני ומקבל רק את כותרת הפתק. באייפון השיחה מצלצלת (במצב שקט רק רוטטת), ולפעמים טלגרם לא משמיע את הקול. אם אין צלצול, בודקים בטלגרם ← פרטיות ← שיחות.`;
   return h("section", { class: "section" }, h("div", { class: "list" }, ...rows), h("p", { class: "list-footer" }, footer));
 }
+let callTesting = false; // one test call at a time: a second tap while CallMeBot is dialing gets "Too many requests"
 async function testCall() {
+  if (callTesting) return;
+  callTesting = true;
+  render();
   try {
-    await api.testCall();
+    const res = await api.testCall();
+    if (res?.calls) S.calls = res.calls;
     toast("מתקשר אליך בטלגרם 📞 זה יכול לקחת דקה");
   } catch (e) { toast(e.message && e.code?.startsWith("call_") ? e.message : errorText(e)); }
+  callTesting = false;
+  render();
 }
 
 let TG = null; // { token, busy, linkUrl, poll }
@@ -3590,6 +3604,7 @@ async function refresh() {
     S.partner = st.partner ?? null;
     S.invite = st.invite ?? null;
     S.placeEvent = st.place_event ?? null;
+    S.calls = st.calls ?? null;
     S.loaded = true;
     saveCache();
     if (!document.querySelector("dialog.sheet[open]") && !isEditing()) render();

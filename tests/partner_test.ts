@@ -115,7 +115,7 @@ for (const p of [tomer, dekel]) {
   await ok(p, "/push/subscribe", "POST", {
     subscription: { endpoint: `http://127.0.0.1:8799/push/${p.name}`, keys: { p256dh: b64u(p.pub), auth: b64u(p.auth) } },
   });
-  await ok(p, "/settings", "PUT", { settings: { quiet: { enabled: false }, summary: { enabled: false } } });
+  await ok(p, "/settings", "PUT", { settings: { quiet: { enabled: false }, summary: { enabled: false }, wrap: { enabled: false } } });
 }
 
 // ------------------------------------------------------------ handing over

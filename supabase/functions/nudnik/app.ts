@@ -44,7 +44,9 @@ import {
   type ButtonAction, type ButtonOutcome, closeLive, type CloseState, escalate, type EscalationRow, handleWebhook, liveMessages,
   makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, tomorrowMorning, unlink,
 } from "./telegram.ts";
-import { CallError, callText, normalizeCallee, placeCall, takeCallSlot } from "./call.ts";
+import {
+  CallError, callText, callUsage, normalizeCallee, placeCall, refundCallSlot, takeCallSlot, TEST_CALLS_PER_DAY,
+} from "./call.ts";
 import { shrinkImage } from "./image.ts";
 import {
   addDays, endOfLocalDay, hmToMinutes, isHm, isLocalDateTime, isValidTz, localDateStr,
@@ -132,17 +134,19 @@ interface Settings {
   heads_up: { enabled: boolean }; // the daily check that adds early heads-ups
   // Ignored reminders also go to Telegram: after `after` notifications without a tap,
   // every further one (all reminders, or only the urgent ‼︎ ones). After `call.after`
-  // a Telegram call too (CallMeBot), once per round of ignoring.
+  // a Telegram call too (CallMeBot), and again every `call.every` minutes while it is
+  // still ignored (0: once per round of ignoring).
   escalate: {
     enabled: boolean;
     after: number;
     only_high: boolean;
-    call: { enabled: boolean; user: string | null; after: number }; // user: "@name" or "+972…"
+    call: { enabled: boolean; user: string | null; after: number; every: number }; // user: "@name" or "+972…"
   };
 }
 
 export const ESCALATE_AFTER = [0, 1, 2, 3, 5] as const;
 export const CALL_AFTER = [2, 3, 4, 6, 10] as const;
+export const CALL_EVERY = [0, 15, 30, 60] as const;
 
 const DEFAULT_SETTINGS: Settings = {
   nag_every_min: 10,
@@ -151,7 +155,7 @@ const DEFAULT_SETTINGS: Settings = {
   wrap: { enabled: true, at: "21:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
-  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4 } },
+  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4, every: 30 } },
 };
 
 function mergeSettings(raw: unknown): Settings {
@@ -186,6 +190,7 @@ function mergeSettings(raw: unknown): Settings {
         enabled: s.escalate?.call?.enabled === true,
         user: normalizeCallee(s.escalate?.call?.user),
         after: CALL_AFTER.includes(s.escalate?.call?.after) ? s.escalate.call.after : DEFAULT_SETTINGS.escalate.call.after,
+        every: CALL_EVERY.includes(s.escalate?.call?.every) ? s.escalate.call.every : DEFAULT_SETTINGS.escalate.call.every,
       },
     },
   };
@@ -499,7 +504,7 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share, telegram, pair, [place]] = await Promise.all([
+  const [categories, reminders, share, telegram, pair, [place], calls] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
@@ -510,6 +515,7 @@ async function routeState(sql: Sql, user: User) {
     telegramInfo(sql, user.id),
     pairInfo(sql, user),
     sql`select last_place_event from nudnik.users where id = ${user.id}`,
+    user.settings.escalate.call.enabled ? callUsage(sql, user.id) : null, // today's calls, for Settings
   ]);
   return json({
     categories,
@@ -520,6 +526,7 @@ async function routeState(sql: Sql, user: User) {
     telegram,
     ...pair,
     place_event: place?.last_place_event ?? null,
+    calls,
     server_time: new Date().toISOString(),
   });
 }
@@ -1932,19 +1939,32 @@ async function telegramNote(sql: Sql, userId: string, text: string, image: { med
 
 // ---------------------------------------------------------------- Telegram call (CallMeBot)
 
+/** CallMeBot's "Too many requests… you have called the API too often". */
+const callBusy = (e: unknown) => e instanceof CallError && (e.status === 429 || /too many|too often/i.test(e.detail));
+
+/**
+ * A test call. It has its own small budget (it never uses up the day's real calls),
+ * and waits a minute and a half after the last call, real or test.
+ */
 async function routeCallTest(sql: Sql, user: User) {
   const callee = user.settings.escalate.call.user;
   if (!callee) throw new HttpError(400, "call_no_user", "קודם כותבים את שם המשתמש בטלגרם או את מספר הטלפון.");
-  if (!(await takeCallSlot(sql, user.id))) throw new HttpError(429, "call_daily_limit", "הגעת למספר השיחות להיום.");
+  const slot = await takeCallSlot(sql, user.id, "test");
+  if (slot === "wait") throw new HttpError(429, "call_wait", "שיחה יצאה ממש עכשיו. אפשר לנסות שוב בעוד דקה וחצי.");
+  if (slot !== "ok") {
+    throw new HttpError(429, "call_test_limit", `אפשר ${TEST_CALLS_PER_DAY()} שיחות ניסיון ביום. השיחות האמיתיות לא נפגעות מזה.`);
+  }
   try {
     await placeCall(callee, "זו שיחת ניסיון מנודניק. ככה תישמע תזכורת שמתעלמים ממנה.");
   } catch (e) {
-    console.error("call test", e);
+    console.error("call test", e instanceof CallError ? `${e.status} ${e.detail}` : e);
+    await refundCallSlot(sql, user.id, "test");
+    if (callBusy(e)) throw new HttpError(503, "call_busy", "CallMeBot עמוס כרגע ולא הוציא את השיחה. זה לא נספר, ואפשר לנסות שוב בעוד כמה דקות.");
     throw new HttpError(502, "call_failed", e instanceof CallError
       ? `השיחה לא יצאה: ${e.detail}. אם עוד לא אישרת את CallMeBot, שולחים \u2066/start\u2069 ל-\u2066@CallMeBot_txtbot\u2069 בטלגרם.`
       : "השיחה לא יצאה.");
   }
-  return json({ ok: true });
+  return json({ ok: true, calls: await callUsage(sql, user.id) });
 }
 
 // ---------------------------------------------------------------- tick
@@ -1983,11 +2003,21 @@ export function shouldEscalate(r: { link_chat: unknown; priority: string; ignore
     r.ignored_nags >= s.escalate.after;
 }
 
-/** Whether this nag also rings: still ignored after `call.after`, and not called yet this round. */
-export function shouldCall(r: { priority: string; ignored_nags: number; called_at: unknown }, s: Settings): boolean {
+/**
+ * Whether this nag also rings: still ignored after `call.after`, and either not
+ * called yet this round or the last call was `call.every` minutes ago (0: once a round).
+ */
+export function shouldCall(
+  r: { priority: string; ignored_nags: number; called_at: unknown },
+  s: Settings,
+  now = new Date(),
+): boolean {
   const c = s.escalate.call;
-  return c.enabled && Boolean(c.user) && (!s.escalate.only_high || r.priority === "high") &&
-    r.ignored_nags >= c.after && !r.called_at;
+  if (!c.enabled || !c.user || (s.escalate.only_high && r.priority !== "high") || r.ignored_nags < c.after) return false;
+  if (!r.called_at) return true;
+  const last = new Date(r.called_at as string | Date).getTime();
+  // A little slack: the nag that should ring may come a few seconds before the full interval.
+  return c.every > 0 && now.getTime() - last >= c.every * 60_000 - 30_000;
 }
 
 /** The title as the phone reads it: no emoji, no symbols that TTS spells out. */
@@ -2024,7 +2054,7 @@ async function escalateIgnored(sql: Sql, due: any[], now: Date, rest: Map<string
     left join nudnik.telegram_links t on t.user_id = x.uid
     left join nudnik.telegram_messages m on m.reminder_id = x.rid and m.user_id = x.uid`;
   const toTelegram: (EscalationRow & { nag: string })[] = [];
-  const toCall: { id: string; user_id: string; title: string; callee: string }[] = [];
+  const toCall: CallRow[] = [];
   for (const p of people) {
     const { r, uid } = pairs[Number(p.i) - 1];
     const s = mergeSettings(p.settings);
@@ -2036,41 +2066,66 @@ async function escalateIgnored(sql: Sql, due: any[], now: Date, rest: Map<string
         tg_chat_id: p.tg_chat_id, tg_message_id: p.tg_message_id, nag: nagBody(r, nagFrom(r, uid)),
       });
     }
-    if (shouldCall(r, s)) toCall.push({ id: r.id, user_id: uid, title: r.title, callee: s.escalate.call.user! });
+    if (shouldCall(r, s, now)) {
+      toCall.push({ id: r.id, user_id: uid, title: r.title, callee: s.escalate.call.user!, called_at: r.called_at ?? null });
+    }
   }
   const telegram = await escalate(sql, toTelegram, (r) => (r as EscalationRow & { nag: string }).nag, now)
     .catch((e) => {
       console.error("telegram escalate", e);
       return { sent: 0, failed: toTelegram.length };
     });
-  const calls = await escalateByPhone(sql, toCall).catch((e) => {
+  const calls = await escalateByPhone(sql, toCall, now).catch((e) => {
     console.error("call escalate", e);
     return 0;
   });
   return { telegram: telegram.sent, calls };
 }
 
-/** One call per reminder per round of ignoring (to each person due one), within each one's daily cap. */
-async function escalateByPhone(sql: Sql, rows: { id: string; user_id: string; title: string; callee: string }[]) {
+type CallRow = { id: string; user_id: string; title: string; callee: string; called_at: Date | null };
+
+/**
+ * The calls this tick: one call per person, which reads every reminder of theirs
+ * that is due one ("נודניק מזכיר: X. וגם: Y."), within their daily budget.
+ * A reminder that didn't ring for anyone (no budget left, too soon after the last
+ * call, CallMeBot refused) keeps its old call time, so the next nag tries again.
+ */
+async function escalateByPhone(sql: Sql, rows: CallRow[], now = new Date()) {
+  // Claim each reminder first, so overlapping ticks can't call twice for the same one.
+  const stamp = new Date(Math.floor(now.getTime() / 1000) * 1000);
+  const claimed = new Map<string, Date | null>(); // reminder id → its call time before this tick
+  for (const r of rows) {
+    if (claimed.has(r.id)) continue;
+    const [row] = await sql`
+      update nudnik.reminders set called_at = ${stamp}
+      where id = ${r.id} and (called_at is null or called_at < ${stamp}::timestamptz - interval '1 minute')
+      returning id`;
+    if (row) claimed.set(r.id, r.called_at);
+  }
+  const byPerson = new Map<string, CallRow[]>();
+  for (const r of rows) {
+    if (claimed.has(r.id)) byPerson.set(r.user_id, [...(byPerson.get(r.user_id) ?? []), r]);
+  }
   let placed = 0;
-  const byReminder = new Map<string, typeof rows>();
-  for (const r of rows) byReminder.set(r.id, [...(byReminder.get(r.id) ?? []), r]);
-  for (const [id, people] of byReminder) {
-    // Claim it first, so overlapping ticks can't call twice for the same round.
-    const [claimed] = await sql`
-      update nudnik.reminders set called_at = now() where id = ${id} and called_at is null returning id`;
-    if (!claimed) continue;
-    for (const p of people) {
-      if (!(await takeCallSlot(sql, p.user_id))) {
-        console.log("call: daily cap reached");
-        continue;
-      }
-      try {
-        await placeCall(p.callee, callText(spokenTitle(p.title)));
-        placed++;
-      } catch (e) {
-        console.error("call failed", e instanceof CallError ? `${e.status} ${e.detail}` : e);
-      }
+  const rang = new Set<string>();
+  for (const [uid, list] of byPerson) {
+    const slot = await takeCallSlot(sql, uid, "real");
+    if (slot !== "ok") {
+      console.log(`call: ${slot === "cap" ? "daily cap reached" : slot === "wait" ? "too soon after the last call" : slot}`);
+      continue;
+    }
+    try {
+      await placeCall(list[0].callee, callText(list.map((r) => spokenTitle(r.title))));
+      placed++;
+      for (const r of list) rang.add(r.id);
+    } catch (e) {
+      await refundCallSlot(sql, uid, "real");
+      console.error("call failed", e instanceof CallError ? `${e.status} ${e.detail}` : e);
+    }
+  }
+  for (const [id, before] of claimed) {
+    if (!rang.has(id)) {
+      await sql`update nudnik.reminders set called_at = ${before} where id = ${id} and called_at = ${stamp}`;
     }
   }
   return placed;
@@ -2866,6 +2921,7 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/share-code" && (m === "POST" || m === "DELETE")) return await routeShareCode(sql, req, user);
     if (parts[0] === "telegram" && parts.length === 2) return await routeTelegram(sql, req, user, parts[1]);
     if (path === "/call/test" && m === "POST") return await routeCallTest(sql, user);
+    if (path === "/call/status" && m === "GET") return json({ calls: await callUsage(sql, user.id) });
     if (path === "/partner/invite" && (m === "POST" || m === "DELETE")) return await routeInvite(sql, req, user);
     if (path === "/partner" && m === "DELETE") return await routeUnlink(sql, user);
     if (path === "/transcribe" && m === "POST") return await routeTranscribe(req);

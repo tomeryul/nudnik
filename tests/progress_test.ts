@@ -214,7 +214,7 @@ check(/^✓ סומן בוצע\. כל הכבוד! הפעם הבאה /.test(res.da
 check(prompts.at(-2)!.user.includes("Repeats: "), "Claude is told it repeats", prompts.at(-2)!.user);
 
 // 6. Still ahead, getting ready: Claude keeps its time.
-const test = await make({ title: "טסט לאוטו", due_at: iso(minutes(26 * 60)) });
+const test = await make({ title: "טסט לאוטו", due_at: iso(minutes(24 * 60)) }); // tomorrow, whatever the hour now
 answers.push({ done: false, status: "הרישיון מוכן", next_local: null });
 res = await api(`/reminders/${test.id}/progress`, "POST", { text: "הכנתי את הרישיון והביטוח" });
 check(res.data.kept === true && iso(res.data.reminder.due_at) === iso(test.due_at), "a reminder still ahead keeps its time", res.data);

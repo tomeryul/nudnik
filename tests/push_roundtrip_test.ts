@@ -60,9 +60,9 @@ const created = await api("/reminders", "POST", {
 });
 const rid = created.reminders[0].id;
 
-// Quiet hours and the morning summary would interfere; turn them off for this test.
+// Quiet hours, the morning summary and the evening wrap-up would interfere; turn them off for this test.
 const before = (await api("/state")).settings;
-await api("/settings", "PUT", { settings: { quiet: { enabled: false }, summary: { enabled: false } } });
+await api("/settings", "PUT", { settings: { quiet: { enabled: false }, summary: { enabled: false }, wrap: { enabled: false } } });
 
 const [{ value: secret }] = await sql`select value from nudnik.config where key = 'cron_secret'`;
 const tick = async () => {
