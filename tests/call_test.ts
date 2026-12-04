@@ -50,6 +50,10 @@ const fake = Deno.serve({ port: 8797, hostname: "127.0.0.1", onListen() {} }, (r
   calls.push(u.searchParams);
   const page = (body: string) => new Response(`<html><script>gtag("x")</script><body>${body}</body></html>`, { headers: { "content-type": "text/html" } });
   if (u.searchParams.get("user") === "@not_allowed") return page("Error: You need to authorize CallMeBot to call you.");
+  if (u.searchParams.get("user") === "@not_authorized") {
+    // What CallMeBot really answers (HTTP 200) when the person never allowed it, Dec 4 2026.
+    return page("Checking Authorization for @not_authorized... Using bot: @CallMeBot_API Authorization for user @not_authorized is not received. Warning! User not authorized. Click here to authorize CallMeBot to contact you.");
+  }
   if (busy) {
     return new Response("<html><body>Oops! Too many requests... You have called to the API to often. Please review your script/code/app.</body></html>",
       { status: 503, headers: { "content-type": "text/html" } });
@@ -149,7 +153,7 @@ await nagNow();
 await nagNow(rid2);
 const tBoth = await tick();
 const both = calls.at(-1)?.get("text") ?? "";
-check(tBoth.calls === 1 && calls.length === 4 && /לשלם ארנונה/.test(both) && /וגם: להתקשר לאמא/.test(both), "two reminders, one call", { tBoth, both });
+check(tBoth.calls === 1 && calls.length === 4 && /לשלם ארנונה/.test(both) && /להתקשר לאמא/.test(both) && /\. וגם: /.test(both), "two reminders, one call (in either order)", { tBoth, both });
 const [r1, r2] = [await reminder(), await reminder(rid2)];
 check(Boolean(r1.called_at && r2.called_at), "both count as called", { r1, r2 });
 
@@ -198,12 +202,28 @@ check(tooMany.status === 503 && tooMany.error === "call_busy" && (await user()).
 await api("/settings", "PUT", { settings: { escalate: { call: { user: "@not_allowed" } } } });
 await gapOver();
 const denied = await api("/call/test", "POST", {}, false);
-check(denied.status === 502 && /CallMeBot_txtbot/.test(denied.message), "CallMeBot's error comes back with how to allow it", denied);
+check(denied.status === 502 && /api2\.callmebot\.com/.test(denied.message), "CallMeBot's error comes back with how to allow it", denied);
+// An unauthorized user: HTTP 200 from CallMeBot, but nothing rings. It is a failure, not counted, with the link.
+await api("/settings", "PUT", { settings: { escalate: { call: { user: "@not_authorized" } } } });
+await gapOver();
+const testsBefore = (await user()).test_call_count;
+const unauth = await api("/call/test", "POST", {}, false);
+check(unauth.status === 409 && unauth.error === "call_not_authorized" && /api2\.callmebot\.com\/txt\/auth\.php/.test(unauth.message), "unauthorized (HTTP 200 from CallMeBot): a failure with the link", unauth);
+check((await user()).test_call_count === testsBefore, "…and it isn't counted");
+await sql`update nudnik.users set call_count = 0 where id = ${UID}`;
+const rid4 = (await api("/reminders", "POST", {
+  items: [{ title: "לשלם ביטוח", due_at: new Date(Date.now() - 60_000).toISOString(), nag_every_min: 10 }],
+})).reminders[0].id;
+await sql`update nudnik.reminders set ignored_nags = 5 where id = ${rid4}`;
+await gapOver();
+await nagNow(rid4);
+const tUnauth = await tick();
+check(tUnauth.calls === 0 && (await user()).call_count === 0 && (await reminder(rid4)).called_at === null, "a real call to an unauthorized user isn't counted either", { tUnauth, u: await user() });
 await sql`update nudnik.users set test_call_day = (now() at time zone tz)::date, test_call_count = 5, last_call_at = null where id = ${UID}`;
 const capped = await api("/call/test", "POST", {}, false);
 check(capped.status === 429 && capped.error === "call_test_limit", "test calls have a daily limit of their own", capped);
 const status = await api("/call/status");
-check(status.calls?.tests_left === 0 && status.calls?.today === 12, "GET /call/status", status);
+check(status.calls?.tests_left === 0 && status.calls?.today === 0, "GET /call/status", status);
 
 await sql`delete from nudnik.users where id = encode(sha256(${KEY}::bytea), 'hex')`;
 if (signupBefore) await sql`update nudnik.config set value = ${signupBefore.value} where key = 'signup_mode'`;

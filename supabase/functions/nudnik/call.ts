@@ -3,9 +3,9 @@
 // rings the person on Telegram and reads the reminder aloud. A call rings for
 // much longer than a notification and is hard to miss.
 //
-// No keys or account on the server: the person allows CallMeBot once (send
-// /start to @CallMeBot_txtbot) and gives their Telegram @username or phone
-// number in Settings. CallMeBot reads the reminder's text, so only the title
+// No keys or account on the server: the person allows CallMeBot once (the login
+// page below, or /start to @CallMeBot_API, the bot that places the calls) and
+// gives their Telegram @username or phone number in Settings. CallMeBot reads the reminder's text, so only the title
 // is sent. It is one-way: done/snooze stay on the Telegram buttons and in the app.
 // On iPhone the call rings, but CallMeBot says Telegram may not play the voice.
 //
@@ -63,11 +63,20 @@ export function callText(titles: string | string[]): string {
   return text;
 }
 
+/** Where the person allows CallMeBot to contact them (a Telegram login), once. */
+export const AUTH_URL = "https://api2.callmebot.com/txt/auth.php";
+
 export class CallError extends Error {
-  constructor(public status: number, public detail: string) {
+  constructor(public status: number, public detail: string, public unauthorized = false) {
     super(`callmebot ${status}: ${detail}`);
   }
 }
+
+/**
+ * CallMeBot answers 200 (not an error) when the person never allowed it:
+ * "Authorization for user @x is not received. Warning! User not authorized."
+ */
+const NOT_AUTHORIZED = /not authorized|authorization\b.{0,80}\bnot received/i;
 
 /**
  * Starts the call. CallMeBot answers with a small HTML page; a failure says "Error: …".
@@ -86,6 +95,7 @@ export async function placeCall(callee: string, text: string): Promise<string> {
     .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&")
     .replace(/\s+/g, " ").trim();
   console.log(`callmebot ${res.status}: ${page.slice(0, 300)}`);
+  if (NOT_AUTHORIZED.test(page)) throw new CallError(res.status, "User not authorized", true);
   const error = /\bError:?\s*([^.]{0,160})/i.exec(page);
   if (!res.ok || error) throw new CallError(res.status, (error?.[1] ?? page).slice(0, 200));
   return page.slice(0, 300);

@@ -45,7 +45,7 @@ import {
   makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, tomorrowMorning, unlink,
 } from "./telegram.ts";
 import {
-  CallError, callText, callUsage, normalizeCallee, placeCall, refundCallSlot, takeCallSlot, TEST_CALLS_PER_DAY,
+  AUTH_URL, CallError, callText, callUsage, normalizeCallee, placeCall, refundCallSlot, takeCallSlot, TEST_CALLS_PER_DAY,
 } from "./call.ts";
 import { shrinkImage } from "./image.ts";
 import {
@@ -1960,9 +1960,13 @@ async function routeCallTest(sql: Sql, user: User) {
   } catch (e) {
     console.error("call test", e instanceof CallError ? `${e.status} ${e.detail}` : e);
     await refundCallSlot(sql, user.id, "test");
+    if (e instanceof CallError && e.unauthorized) {
+      throw new HttpError(409, "call_not_authorized",
+        `CallMeBot עוד לא אישר את ${callee}. מאשרים פעם אחת ב\u2066${AUTH_URL}\u2069 (התחברות עם טלגרם), ואז מנסים שוב. זה לא נספר.`);
+    }
     if (callBusy(e)) throw new HttpError(503, "call_busy", "CallMeBot עמוס כרגע ולא הוציא את השיחה. זה לא נספר, ואפשר לנסות שוב בעוד כמה דקות.");
     throw new HttpError(502, "call_failed", e instanceof CallError
-      ? `השיחה לא יצאה: ${e.detail}. אם עוד לא אישרת את CallMeBot, שולחים \u2066/start\u2069 ל-\u2066@CallMeBot_txtbot\u2069 בטלגרם.`
+      ? `השיחה לא יצאה: ${e.detail}. אם עוד לא אישרת את CallMeBot, מאשרים ב\u2066${AUTH_URL}\u2069.`
       : "השיחה לא יצאה.");
   }
   // CallMeBot's own words ("queued", or why it won't ring): the app shows them under the toast.

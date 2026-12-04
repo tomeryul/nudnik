@@ -140,7 +140,10 @@ tools/make-icons.mjs      יצירת האייקונים
 
 השלב האחרון: אם גם אחרי `settings.escalate.call.after` התראות (ברירת מחדל 4) לא הגיבו, [CallMeBot](https://www.callmebot.com/telegram-call-api/)
 (שירות חינמי לשימוש אישי) מתקשר בטלגרם ל-`call.user` (‎@username‎ או מספר טלפון) ומקריא את הכותרת פעמיים בעברית (`he-IL-Standard-A`).
-- אישור חד פעמי: שולחים `/start` ל-@CallMeBot_txtbot. אין מפתחות בשרת.
+- אישור חד פעמי: התחברות עם טלגרם ב-https://api2.callmebot.com/txt/auth.php (או `/start` ל-@CallMeBot_API, הבוט שמתקשר בפועל;
+  `/start` ל-@CallMeBot_txtbot לא מספיק, כך נוכחנו ב-4.12). אין מפתחות בשרת.
+- משתמש שלא אושר מקבל מ-CallMeBot תשובה 200 עם "Authorization for user @x is not received. Warning! User not authorized."
+  (לא "Error"). `placeCall` מזהה אותה ככישלון: השיחה לא נספרת, ושיחת הניסיון מחזירה `call_not_authorized` עם הקישור.
 - השיחה חד כיוונית: בוצע ודחייה נשארים בכפתורים של הודעת הטלגרם ובאפליקציה. אם לא עונים, CallMeBot שולח הודעה (`cc=missed`).
 - כל עוד מתעלמים, השיחה חוזרת כל `call.every` דקות (15, 30 או 60, ברירת מחדל 30; 0 = שיחה אחת לכל סבב). `reminders.called_at`
   שומר את השיחה האחרונה ומתאפס כשמסמנים, דוחים או משנים זמן.
