@@ -13,6 +13,7 @@
 // the bot, which is saved as a note like the iPhone Shortcut does.
 import type { Sql } from "./db.ts";
 import { addDays, localDateStr, partsInTz, zonedToUtc } from "./time.ts";
+import { MAX_PIXELS, shrinkImage } from "./image.ts";
 
 export class TgError extends Error {
   constructor(public status: number, public description: string) {
@@ -559,19 +560,31 @@ function forwardName(msg: any): string | null {
 
 const MAX_PHOTO = 3_700_000;
 
+/**
+ * Telegram keeps each photo in a few sizes. Claude bills a picture by its pixels, so
+ * this takes the biggest one near MAX_PIXELS (shrunk the rest of the way), not the original.
+ */
+export function photoSize<T extends { width: number; height: number; file_size?: number }>(sizes: T[]): T | null {
+  const fit = sizes.filter((s) => !s.file_size || s.file_size <= MAX_PHOTO).sort((a, b) => b.width * b.height - a.width * a.height);
+  return fit.find((s) => s.width * s.height <= MAX_PIXELS * 1.5) ?? fit.at(-1) ?? null;
+}
+
 async function downloadPhoto(bot: Bot, sizes: any[]): Promise<{ media_type: string; data: string } | null> {
-  const fit = [...sizes].filter((s) => !s.file_size || s.file_size <= MAX_PHOTO).sort((a, b) => b.width * b.height - a.width * a.height)[0];
+  const fit = photoSize(sizes);
   if (!fit) return null;
   const file = await tgTry(bot.token, "getFile", { file_id: fit.file_id });
   if (!file?.file_path) return null;
   try {
     const res = await fetch(`${apiBase()}/file/bot${bot.token}/${file.file_path}`, { signal: AbortSignal.timeout(15000) });
     if (!res.ok) return null;
-    const bytes = new Uint8Array(await res.arrayBuffer());
+    let bytes: Uint8Array = new Uint8Array(await res.arrayBuffer());
     if (bytes.length > MAX_PHOTO) return null;
+    let media_type = "image/jpeg"; // Telegram re-encodes photos as JPEG
+    const small = await shrinkImage(bytes, media_type);
+    if (small) ({ bytes, media_type } = small);
     let bin = "";
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    return { media_type: "image/jpeg", data: btoa(bin) }; // Telegram re-encodes photos as JPEG
+    return { media_type, data: btoa(bin) };
   } catch {
     return null;
   }

@@ -44,6 +44,7 @@ import {
   makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, tomorrowMorning, unlink,
 } from "./telegram.ts";
 import { CallError, callText, normalizeCallee, placeCall, takeCallSlot } from "./call.ts";
+import { shrinkImage } from "./image.ts";
 import {
   addDays, endOfLocalDay, hmToMinutes, isHm, isLocalDateTime, isValidTz, localDateStr,
   localDateTimeStr, localMinutes, partsInTz, quietWindowEnd, zonedToUtc,
@@ -1355,6 +1356,16 @@ export function rtfToText(rtf: string): string {
   return out.replace(/[\u0000-\u0008\u000B-\u001F]/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+/** A shared picture as Claude will get it: shrunk to MAX_PIXELS when it is bigger (see image.ts). */
+export async function smallerPicture(bytes: Uint8Array, kind: string): Promise<{ bytes: Uint8Array; media_type: string }> {
+  const started = performance.now();
+  const small = await shrinkImage(bytes, kind);
+  if (!small) return { bytes, media_type: kind };
+  console.log("picture shrunk", `${small.from.width}x${small.from.height} -> ${small.width}x${small.height}`,
+    `${bytes.length} -> ${small.bytes.length}b`, `${Math.round(performance.now() - started)}ms`);
+  return small;
+}
+
 function toBase64(bytes: Uint8Array): string {
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -1374,11 +1385,12 @@ export async function readShare(req: Request): Promise<SharedInput> {
   const type = req.headers.get("content-type") ?? "";
   const out: SharedInput = { token: "", text: "", image: null, problem: null };
   const addText = (t: string) => { if (t.trim()) out.text = [out.text, t.trim()].filter(Boolean).join("\n"); };
-  const addImage = (bytes: Uint8Array, kind: string) => {
+  const addImage = async (bytes: Uint8Array, kind: string) => {
     if (out.image) return;
-    if (kind === "image/heic" || kind === "image/heif") out.problem = "heic";
-    else if (bytes.length > MAX_SHARE_IMAGE) out.problem = "big";
-    else out.image = { media_type: kind as ImageType, data: toBase64(bytes) };
+    if (kind === "image/heic" || kind === "image/heif") { out.problem = "heic"; return; }
+    const picture = await smallerPicture(bytes, kind);
+    if (picture.bytes.length > MAX_SHARE_IMAGE) out.problem = "big";
+    else out.image = { media_type: picture.media_type as ImageType, data: toBase64(picture.bytes) };
   };
 
   if (type.includes("application/json")) {
@@ -1387,7 +1399,7 @@ export async function readShare(req: Request): Promise<SharedInput> {
     if (typeof b.text === "string") addText(b.text);
     if (typeof b.image === "string" && b.image) {
       const bytes = Uint8Array.from(atob(b.image.replace(/\s+/g, "")), (ch) => ch.charCodeAt(0));
-      addImage(bytes, sniffImage(bytes) ?? String(b.media_type ?? "image/jpeg"));
+      await addImage(bytes, sniffImage(bytes) ?? String(b.media_type ?? "image/jpeg"));
     }
     return out;
   }
@@ -1411,7 +1423,7 @@ export async function readShare(req: Request): Promise<SharedInput> {
     if (file.size > MAX_SHARE_UPLOAD) { out.problem = "big"; continue; }
     const bytes = new Uint8Array(await file.arrayBuffer());
     const kind = sniffImage(bytes) ?? (file.type.startsWith("image/") ? file.type : null);
-    if (kind) { addImage(bytes, kind); continue; }
+    if (kind) { await addImage(bytes, kind); continue; }
     // WhatsApp's "Export Chat" on iPhone: a zip with the chat in _chat.txt (and media, if chosen).
     if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
       const t = chatFromZip(bytes);
@@ -2368,9 +2380,19 @@ async function routeAiCheck(sql: Sql, req: Request) {
   const note = noteForModel(str(b.text, MAX_INPUT) ?? "");
   const chat = typeof b.chat === "boolean" ? b.chat : note.chat;
   const text = note.text;
-  const image = b.image && SHARE_IMAGE_TYPES.includes(b.image.media_type) && typeof b.image.data === "string"
-    ? { media_type: b.image.media_type as ImageType, data: b.image.data }
-    : undefined;
+  // A picture is shrunk as a shared one would be; "shrink": false sends it as it is (to compare).
+  let image: SharedImage | undefined;
+  let shrunk: { from: string; to: string } | undefined;
+  if (b.image && SHARE_IMAGE_TYPES.includes(b.image.media_type) && typeof b.image.data === "string") {
+    image = { media_type: b.image.media_type as ImageType, data: b.image.data };
+    if (b.shrink !== false) {
+      const small = await shrinkImage(Uint8Array.from(atob(b.image.data), (ch) => ch.charCodeAt(0)), image.media_type);
+      if (small) {
+        image = { media_type: small.media_type, data: toBase64(small.bytes) };
+        shrunk = { from: `${small.from.width}x${small.from.height}`, to: `${small.width}x${small.height}` };
+      }
+    }
+  }
   if (!text && !image) throw new HttpError(400, "bad_request", "text is required");
   const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
   const chatSystem = str(b.chat_system, 40000) ?? undefined;
@@ -2385,7 +2407,7 @@ async function routeAiCheck(sql: Sql, req: Request) {
       effort, system, shared: b.shared === true, image, chat, chatSystem, thinking, partner, partnerSystem, needs,
       meter: meter(sql, null, "check"),
     });
-    return { ...meta, now: now.local, chat, cut: note.cut, ms: Date.now() - started, ...out };
+    return { ...meta, now: now.local, chat, cut: note.cut, shrunk, ms: Date.now() - started, ...out };
   };
   if (!chat) return json(await run());
   // The same slow answer the app gets for a chat, so a check also shows that it streams.
