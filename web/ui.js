@@ -245,14 +245,23 @@ export function makeSheet(dialog, { onRequestClose } = {}) {
   dialog.addEventListener("cancel", (e) => { e.preventDefault(); requestClose(); });
   dialog.addEventListener("click", (e) => { if (e.target === dialog) requestClose(); });
 }
+// The page can't scroll under a sheet, so it should be where it was when the sheet
+// closes. iPhone sometimes moves it anyway (back to the top), so it's put back.
+let pageAt = null;
 export function openSheet(dialog) {
+  if (!document.querySelector("dialog.sheet[open]")) pageAt = { y: scrollY, view: document.querySelector(".view.active") };
   document.querySelectorAll("dialog.sheet[open]").forEach((d) => d !== dialog && d.close());
   if (!dialog.open) dialog.showModal();
   document.documentElement.style.overflow = "hidden";
 }
 export function closeSheet(dialog) {
   if (dialog.open) dialog.close();
-  if (!document.querySelector("dialog.sheet[open]")) document.documentElement.style.overflow = "";
+  if (document.querySelector("dialog.sheet[open]")) return;
+  document.documentElement.style.overflow = "";
+  if (pageAt && pageAt.view === document.querySelector(".view.active") && Math.abs(scrollY - pageAt.y) >= 1) {
+    scrollTo(0, pageAt.y);
+  }
+  pageAt = null;
 }
 
 /**
