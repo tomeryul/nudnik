@@ -190,6 +190,18 @@ check(hu(dekel).length === 2 && hu(dekel).some((b) => b.startsWith("לקנות �
 check(hu(tomer).length === 1 && hu(tomer)[0].startsWith("להתקשר לבנק") && hu(tomer)[0].includes("ביחד עם דקל"),
   "tomer gets only the one for both", hu(tomer));
 
+// A repeating task handed over stays with the partner: the next time is tomer's reminder, dekel's to do.
+const [plants] = (await ok(tomer, "/reminders", "POST", {
+  items: [{ title: "להשקות עציצים", due_at: past, who: "partner", repeat: { freq: "daily", every: 1 } }],
+})).reminders;
+const watered = await ok(dekel, `/reminders/${plants.id}`, "PATCH", { done: true });
+check(watered.next && watered.next.who === "me" && watered.next.mine === false && watered.next.id !== plants.id,
+  "dekel waters the plants, and the next time is again dekel's", watered.next);
+const nextPlants = (await ok(tomer, "/state")).reminders.find((r: any) => r.id === watered.next?.id);
+check(nextPlants?.who === "partner" && nextPlants.mine === true, "for tomer the next time still waits on dekel", nextPlants);
+const unwatered = await ok(dekel, `/reminders/${plants.id}`, "PATCH", { done: false });
+check(unwatered.removed === watered.next?.id, "undo by dekel takes the next time back");
+
 // The parser (fake AI locally) hands "תזכיר לדקל…" to the partner.
 const parsed = await ok(tomer, "/parse", "POST", { text: "תזכיר לדקל לקנות פרחים מחר בבוקר" });
 check(parsed.items[0]?.who === "partner", "a note for dekel goes to dekel", parsed.items);

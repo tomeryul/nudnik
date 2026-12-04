@@ -179,6 +179,18 @@ const liveId = nextMessageId;
 await api(`/reminders/${r3}`, "DELETE");
 check(sentTo("deleteMessage").at(-1)?.body.message_id === liveId, "deleting in the app deletes the Telegram message", sentTo("deleteMessage").at(-1)?.body);
 
+// 8c. ✓ from Telegram on a repeating reminder makes its next time, like the app does.
+const daily = (await api("/reminders", "POST", {
+  items: [{ title: "לקחת כדור", due_at: new Date(Date.now() - 60_000).toISOString(), repeat: { freq: "daily" } }],
+})).reminders[0].id;
+await sql`update nudnik.reminders set ignored_nags = 2, next_nag_at = now() - interval '1 second' where id = ${daily}`;
+await tick();
+await hook({ update_id: 61, callback_query: { id: "cq-daily", data: `d:${daily.replaceAll("-", "")}`, message: { message_id: nextMessageId, chat: { id: CHAT } } } });
+const [series] = await sql`
+  select r.done_at, n.due_at as next_due, n.done_at as next_done
+  from nudnik.reminders r left join nudnik.reminders n on n.id = r.series_next where r.id = ${daily}`;
+check(series?.done_at && series.next_due > new Date() && series.next_done === null, "✓ on a daily reminder makes tomorrow's", series);
+
 // 9. A note sent to the bot is saved.
 await hook({ update_id: 7, message: { message_id: 9, chat: { id: CHAT, type: "private" }, text: "מחר בשמונה להתקשר לאמא" } });
 const saved = await sql`select title, source from nudnik.reminders where user_id = ${userId} and source = 'telegram'`;

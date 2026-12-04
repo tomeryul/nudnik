@@ -1,5 +1,5 @@
 // נודניק — main app: state, views, sheets.
-import { api, ApiError, deviceTz, getKey, isDemo, newKey, setKey, shareUrl } from "./api.js";
+import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, newKey, placeUrl, setKey, shareUrl } from "./api.js";
 import {
   closeSheet, copyText, dayDiff, formatAgo, formatDue, formatTime, formatToday, h, icon, isIOS,
   isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, presetTime, toast, toLocalInput,
@@ -13,8 +13,19 @@ const DEFAULT_SETTINGS = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
+  wrap: { enabled: true, at: "21:00" },
+  shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
   escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4 } },
+};
+const NESTED = ["quiet", "summary", "wrap", "shabbat", "heads_up"];
+/** Settings from the server or the cache, with defaults for anything an older version didn't have. */
+const withDefaults = (st) => {
+  const out = { ...DEFAULT_SETTINGS, ...(st || {}) };
+  for (const k of NESTED) out[k] = { ...DEFAULT_SETTINGS[k], ...((st || {})[k] || {}) };
+  const e = (st || {}).escalate || {};
+  out.escalate = { ...DEFAULT_SETTINGS.escalate, ...e, call: { ...DEFAULT_SETTINGS.escalate.call, ...(e.call || {}) } };
+  return out;
 };
 const COLORS = ["red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray"];
 
@@ -38,6 +49,7 @@ const S = {
   partner: null, // { name, since } once linked
   invite: null, // an invitation still open: { name, created_at, expires_at }
   pendingInvite: null, // a code from an invitation link (?invite=…), waiting to be used
+  placeEvent: null, // the last place automation that reached the server: { place, at }
 };
 const scrollPos = {};
 
@@ -76,6 +88,58 @@ const myOpen = () => S.reminders.filter((r) => !r.done_at && toDo(r));
 const WHO_LABEL = () => ({ me: "אני", partner: partnerName(), both: "שנינו" });
 /** After handing it back, a reminder from the partner is no longer on this phone. */
 const stillVisible = (r) => isMine(r) || r.who !== "partner";
+// Repeating reminders: the choices offered in the app. The server keeps the full rule and its label.
+const REPEAT_CHOICES = [
+  ["", "לא חוזר"],
+  ["daily", "כל יום"],
+  ["weekly", "כל שבוע"],
+  ["biweekly", "כל שבועיים"],
+  ["monthly", "כל חודש"],
+  ["yearly", "כל שנה"],
+  ["hebrew", "כל שנה, בתאריך העברי"],
+];
+function repeatKey(rep) {
+  if (!rep) return "";
+  if (rep.cal === "hebrew") return "hebrew";
+  const oneDay = (rep.weekdays?.length ?? 1) <= 1;
+  if (rep.freq === "weekly" && rep.every === 2 && oneDay) return "biweekly";
+  if ((rep.every ?? 1) === 1 && (rep.freq !== "weekly" || oneDay)) return rep.freq;
+  return "custom"; // "בימים א׳, ג׳", "כל 3 חודשים": shown by its label
+}
+function repeatFromKey(key) {
+  return ({
+    daily: { freq: "daily", every: 1 },
+    weekly: { freq: "weekly", every: 1 },
+    biweekly: { freq: "weekly", every: 2 },
+    monthly: { freq: "monthly", every: 1 },
+    yearly: { freq: "yearly", every: 1 },
+    hebrew: { freq: "yearly", every: 1, cal: "hebrew" },
+  })[key] || null;
+}
+const repeatText = (rep) => rep?.label || REPEAT_CHOICES.find(([k]) => k === repeatKey(rep))?.[1] || "";
+/** The choices for a select; the current one is named by its own label ("כל יום שלישי", "כל חודש ב־5"). */
+function repeatOptions(rep) {
+  const key = repeatKey(rep);
+  if (key === "custom") return [REPEAT_CHOICES[0], ["custom", repeatText(rep)], ...REPEAT_CHOICES.slice(1)];
+  return REPEAT_CHOICES.map(([k, l]) => [k, k && k === key && rep?.label ? rep.label : l]);
+}
+
+// Reminders that wait for a place: an iPhone Shortcuts automation tells the server when it happens.
+const PLACES = [
+  ["arrive:home", "כשמגיעים הביתה"],
+  ["leave:home", "כשיוצאים מהבית"],
+  ["arrive:work", "כשמגיעים לעבודה"],
+  ["leave:work", "כשיוצאים מהעבודה"],
+  ["car", "כשנכנסים לאוטו"],
+];
+const placeText = (p) => PLACES.find(([k]) => k === p)?.[1] || "";
+const waitsForPlace = (r) => Boolean(r.place && !r.due_at && !r.done_at);
+
+const SHABBAT_CITIES = [
+  ["jerusalem", "ירושלים"], ["tel-aviv", "תל אביב"], ["haifa", "חיפה"], ["beer-sheva", "באר שבע"],
+  ["ashdod", "אשדוד"], ["petach-tikvah", "פתח תקווה"], ["eilat", "אילת"],
+];
+
 const byDue = (a, b) =>
   (a.due_at ? new Date(a.due_at).getTime() : Infinity) - (b.due_at ? new Date(b.due_at).getTime() : Infinity) ||
   new Date(a.created_at) - new Date(b.created_at);
@@ -117,7 +181,7 @@ function saveCache() {
   try {
     localStorage.setItem(CACHE, JSON.stringify({
       categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share, telegram: S.telegram,
-      me: S.me, partner: S.partner, invite: S.invite,
+      me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent,
     }));
   } catch { /* storage full or blocked */ }
 }
@@ -125,7 +189,7 @@ function loadCache() {
   if (isDemo) return;
   try {
     const c = JSON.parse(localStorage.getItem(CACHE));
-    if (c) Object.assign(S, c, { loaded: true });
+    if (c) Object.assign(S, c, { settings: withDefaults(c.settings), loaded: true });
   } catch { /* ignore */ }
 }
 function upsertReminder(r) {
@@ -227,6 +291,8 @@ function reminderRow(r, now, { showCategory = true, when = null, showWho = true 
   if (r.done_at && dayDiff(new Date(r.done_at), now) !== 0) meta.push(h("span", { class: "meta" }, `הושלם ${formatDue(r.done_at, now)}`));
   else if (overdue) meta.push(h("span", { class: "meta overdue" }, `באיחור של ${formatAgo(r.due_at, now)}`));
   else if (r.due_at && !r.done_at && !when) meta.push(h("span", { class: "meta" }, icon("clock"), formatDue(r.due_at, now)));
+  if (waitsForPlace(r)) meta.push(h("span", { class: "meta place" }, icon("pin"), placeText(r.place)));
+  if (r.repeat && !r.done_at) meta.push(h("span", { class: "meta" }, icon("repeat"), repeatText(r.repeat)));
   if (!r.done_at && r.nag_count > 0) {
     meta.push(h("span", { class: "pill nag", "aria-label": `נדנדתי ${r.nag_count} פעמים` }, icon("bell"), String(r.nag_count)));
   }
@@ -325,13 +391,20 @@ async function setDone(id, done, rowEl) {
   } else {
     render();
   }
-  if (done) toast(`בוצע: ${r.title}`, { label: "ביטול", run: () => setDone(id, false) });
+  const undo = { label: "ביטול", run: () => setDone(id, false) };
+  if (done && !r.repeat) toast(`בוצע: ${r.title}`, undo);
   updateBadge();
   saveCache();
   try {
     const res = await api.updateReminder(id, { done });
     upsertReminder(res.reminder);
+    if (res.next) upsertReminder(res.next); // a repeating reminder: its next time
+    if (res.removed) S.reminders = S.reminders.filter((x) => x.id !== res.removed); // undone: taken back
     saveCache();
+    if (done && r.repeat) {
+      toast(res.next ? `בוצע. הפעם הבאה: ${formatDue(res.next.due_at)}` : `בוצע: ${r.title}`, undo);
+      setTimeout(render, 760);
+    }
     if (!done) render();
   } catch (e) {
     Object.assign(r, prev);
@@ -406,7 +479,11 @@ async function deleteReminder(id, rowEl) {
 
 function snoozeMenu(anchor, id, after) {
   const at = (d) => ({ snooze_until: d.toISOString() });
-  openMenu(anchor, [
+  const r = S.reminders.find((x) => x.id === id);
+  const skip = r?.repeat
+    ? [{ label: "לדלג לפעם הבאה", icon: "repeat", run: () => { snooze(id, { skip: true }, "יחזור בפעם הבאה"); after?.(); } }]
+    : [];
+  openMenu(anchor, [...skip,
     { label: "עוד 10 דקות", icon: "clock", run: () => { snooze(id, { snooze_min: 10 }, "בעוד 10 דקות"); after?.(); } },
     { label: "עוד 30 דקות", icon: "clock", run: () => { snooze(id, { snooze_min: 30 }, "בעוד חצי שעה"); after?.(); } },
     { label: "עוד שעה", icon: "clock", run: () => { snooze(id, { snooze_min: 60 }, "בעוד שעה"); after?.(); } },
@@ -418,17 +495,17 @@ function snoozeMenu(anchor, id, after) {
 // ============================================================ home: the fridge and the notebook
 function groupReminders(now) {
   const isToday = (iso) => Boolean(iso) && dayDiff(new Date(iso), now) === 0;
-  const g = { fridge: [], today: [], tomorrow: [], later: [], undated: [], doneToday: [], away: [] };
+  const g = { fridge: [], today: [], tomorrow: [], later: [], places: [], undated: [], doneToday: [], away: [] };
   for (const r of myOpen()) {
     // Overdue and urgent-today notes go on the fridge, where they can't be missed.
     if (isOverdue(r, now) || (r.priority === "high" && isToday(r.due_at))) g.fridge.push(r);
-    else if (!r.due_at) g.undated.push(r);
+    else if (!r.due_at) (r.place ? g.places : g.undated).push(r);
     else {
       const d = dayDiff(new Date(r.due_at), now);
       (d === 0 ? g.today : d === 1 ? g.tomorrow : g.later).push(r);
     }
   }
-  for (const k of ["today", "tomorrow", "later", "undated"]) g[k].sort(byDue);
+  for (const k of ["today", "tomorrow", "later", "places", "undated"]) g[k].sort(byDue);
   g.fridge.sort((a, b) => Number(isOverdue(b, now)) - Number(isOverdue(a, now)) || byDue(a, b));
   g.doneToday = S.reminders.filter((r) => r.done_at && isToday(r.done_at) && toDo(r))
     .sort((a, b) => new Date(a.done_at) - new Date(b.done_at));
@@ -517,6 +594,11 @@ function banners() {
   } else if (S.push === "denied") {
     out.push(banner("bell", "var(--c-gray)", "ההתראות חסומות", "אפשר להפעיל אותן בהגדרות המכשיר ← התראות ← נודניק."));
   }
+  if (S.loaded && S.joined && !keySaved() && S.reminders.length >= 3) {
+    out.push(banner("key", "var(--c-yellow)", "לגבות את הקוד האישי",
+      "שומרים אותו במחזיק המפתחות, ואז שום תזכורת לא הולכת לאיבוד כשמחליפים אייפון.",
+      { label: "גיבוי", run: openKeySheet }));
+  }
   if (S.config && S.config.ai === false) {
     out.push(banner("sparkles", "var(--c-indigo)", "Claude עוד לא מחובר",
       "הפתקים יישמרו כמו שהם עד שיוגדר מפתח ה־API בשרת."));
@@ -561,6 +643,7 @@ function renderHome() {
       { title: g.fridge.length ? "עוד היום" : "היום", items: [...g.today, ...g.doneToday], when: "time" },
       { title: "מחר", items: g.tomorrow, when: "time" },
       { title: "בהמשך", items: g.later, when: "day" },
+      { title: "לפי מקום", items: g.places },
       { title: "מתי שיתאפשר", items: g.undated },
       { title: `אצל ${partnerName()}`, items: g.away, when: "day", showWho: false },
     ], now, doneToggle(olderDone, now)));
@@ -737,22 +820,19 @@ const settingIcon = (name, color) => h("span", { class: "row-icon", style: { bac
 
 let settingsTimer = 0;
 function changeSettings(patch) {
-  S.settings = {
-    ...S.settings, ...patch,
-    quiet: { ...S.settings.quiet, ...(patch.quiet || {}) },
-    summary: { ...S.settings.summary, ...(patch.summary || {}) },
-    heads_up: { ...S.settings.heads_up, ...(patch.heads_up || {}) },
-    escalate: {
-      ...DEFAULT_SETTINGS.escalate, ...S.settings.escalate, ...(patch.escalate || {}),
-      call: { ...DEFAULT_SETTINGS.escalate.call, ...S.settings.escalate?.call, ...(patch.escalate?.call || {}) },
-    },
+  const next = { ...S.settings, ...patch };
+  for (const k of NESTED) next[k] = { ...S.settings[k], ...(patch[k] || {}) };
+  next.escalate = {
+    ...DEFAULT_SETTINGS.escalate, ...S.settings.escalate, ...(patch.escalate || {}),
+    call: { ...DEFAULT_SETTINGS.escalate.call, ...S.settings.escalate?.call, ...(patch.escalate?.call || {}) },
   };
+  S.settings = next;
   render();
   clearTimeout(settingsTimer);
   settingsTimer = setTimeout(async () => {
     try {
       const res = await api.saveSettings(S.settings, S.tz);
-      S.settings = res.settings;
+      S.settings = withDefaults(res.settings);
       saveCache();
     } catch (e) { toast(errorText(e)); }
   }, 400);
@@ -760,7 +840,7 @@ function changeSettings(patch) {
 
 function renderSettings() {
   const v = $(VIEWS.settings);
-  const s = S.settings || DEFAULT_SETTINGS;
+  const s = withDefaults(S.settings);
   const pushLabel = {
     on: "פעילות", off: "כבויות", default: "כבויות", denied: "חסומות",
     "needs-install": "דורש התקנה", unsupported: "לא נתמך", unknown: "…",
@@ -797,10 +877,23 @@ function renderSettings() {
       h("p", { class: "list-footer" }, "בשעות השקט ההצקות החוזרות מחכות לבוקר. תזכורת שנקבעה לשעה מסוימת עדיין תגיע בזמן.")),
 
     h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "בוקר וערב"),
       h("div", { class: "list" },
-        switchRow("סיכום בוקר", s.summary.enabled, (on) => changeSettings({ summary: { enabled: on } }), settingIcon("sun", "var(--c-yellow)")),
-        s.summary.enabled ? timeRow("בשעה", s.summary.at, (val) => changeSettings({ summary: { at: val } })) : null),
-      h("p", { class: "list-footer" }, "הודעה אחת בבוקר עם כל מה שמחכה היום.")),
+        switchRow("תוכנית בוקר", s.summary.enabled, (on) => changeSettings({ summary: { enabled: on } }), settingIcon("sun", "var(--c-yellow)")),
+        s.summary.enabled ? timeRow("בשעה", s.summary.at, (val) => changeSettings({ summary: { at: val } })) : null,
+        switchRow("סיכום ערב", s.wrap.enabled, (on) => changeSettings({ wrap: { enabled: on } }), settingIcon("moon", "var(--c-purple)")),
+        s.wrap.enabled ? timeRow("בשעה", s.wrap.at, (val) => changeSettings({ wrap: { at: val } })) : null),
+      h("p", { class: "list-footer" },
+        "בבוקר: מה שמחכה היום, ומה שעוד בלי מועד כדי לתת לו זמן. בערב: מה שנשאר פתוח, לסמן מה נעשה ולהעביר את השאר הלאה בהקשה.")),
+
+    h("section", { class: "section" },
+      h("div", { class: "list" },
+        switchRow("מצב שבת", s.shabbat.enabled, (on) => changeSettings({ shabbat: { enabled: on } }), settingIcon("flame", "var(--c-orange)")),
+        s.shabbat.enabled
+          ? selectRow("זמני הדלקת נרות לפי", s.shabbat.city, SHABBAT_CITIES, (val) => changeSettings({ shabbat: { city: val } }))
+          : null),
+      h("p", { class: "list-footer" },
+        "מהדלקת נרות ועד הבדלה, בשבת ובחגים, נודניק לא שולח התראות. מה שהיה אמור להגיע אז מגיע במוצאי שבת או החג.")),
 
     h("section", { class: "section" },
       h("div", { class: "list" },
@@ -837,16 +930,25 @@ function renderSettings() {
         h("button", { class: "row", onclick: openShareSheet }, settingIcon("share", "var(--c-teal)"),
           h("span", { class: "row-title" }, "שמירה מ״שתף״ ומסירי"),
           h("span", { class: "row-value" }, S.share ? "מחובר" : "לא מחובר"),
+          h("span", { class: "row-chevron" }, icon("chevron"))),
+        h("button", { class: "row", onclick: () => openShareSheet("places") }, settingIcon("pin", "var(--c-green)"),
+          h("span", { class: "row-title" }, "תזכורות לפי מקום"),
+          h("span", { class: "row-value" }, S.placeEvent ? "פעיל" : "להגדרה"),
           h("span", { class: "row-chevron" }, icon("chevron")))),
-      h("p", { class: "list-footer" }, "שומרים הודעה, מייל או צילום מסך מכל אפליקציה, או אומרים לסירי, בלי לפתוח את נודניק.")));
+      h("p", { class: "list-footer" },
+        "שומרים הודעה, מייל או צילום מסך מכל אפליקציה, או אומרים לסירי, בלי לפתוח את נודניק. ועם אוטומציה בקיצורים, נודניק מזכיר כשמגיעים הביתה, כשיוצאים מהעבודה או כשנכנסים לאוטו.")));
     sections.push(h("section", { class: "section" },
       h("h3", { class: "list-header" }, "המכשירים שלי"),
       h("div", { class: "list" },
         h("div", { class: "row" }, settingIcon("link", "var(--c-gray)"), h("span", { class: "row-title nowrap" }, "הקוד האישי"),
           h("span", { class: "row-value", dir: "ltr" }, key ? `${key.slice(0, 5)}…${key.slice(-4)}` : "—"),
           h("button", { class: "btn btn-tinted btn-small", onclick: () => copyText(key).then(() => toast("הקוד הועתק")) }, "העתקה")),
+        h("button", { class: "row", onclick: openKeySheet }, settingIcon("key", "var(--c-yellow)"),
+          h("span", { class: "row-title" }, "גיבוי הקוד"),
+          h("span", { class: "row-value" }, keySaved() ? "נשמר" : "לא נשמר"),
+          h("span", { class: "row-chevron" }, icon("chevron"))),
         h("button", { class: "row action", onclick: () => openJoinSheet() }, "חיבור לחשבון ממכשיר אחר")),
-      h("p", { class: "list-footer" }, "כדאי לשמור את הקוד במקום בטוח. איתו מחברים מכשיר נוסף או משחזרים את התזכורות.")));
+      h("p", { class: "list-footer" }, "הקוד הוא המפתח לתזכורות. איתו מחברים מכשיר נוסף או משחזרים הכל אחרי החלפת אייפון.")));
   }
   sections.push(h("p", { class: "list-footer", style: { textAlign: "center", marginBlockEnd: "24px" } },
     `נודניק 1.0${isDemo ? " · מצב הדגמה" : ""}`));
@@ -881,7 +983,9 @@ async function onTestPush() {
 // ============================================================ compose sheet
 let C = null;
 function freshCompose() {
-  return { phase: "input", text: "", items: [], source: "text", aiNote: null, voice: null, base: "", chat: false, fallback: false };
+  return {
+    phase: "input", text: "", items: [], actions: [], source: "text", aiNote: null, voice: null, base: "", chat: false, fallback: false,
+  };
 }
 
 // A pasted conversation (WhatsApp and the like) rather than a note. The server
@@ -912,7 +1016,7 @@ function closeCompose() {
   if (C?.voice && C.phase === "listening") C.voice.cancel();
   if (C && C.phase === "listening") C.phase = "input";
   closeSheet($("#sheet-compose"));
-  if (C && (C.text.trim() || C.items.length) && C.phase !== "saving") toast("הטיוטה נשמרה");
+  if (C && (C.text.trim() || C.items.length || C.actions.length) && C.phase !== "saving") toast("הטיוטה נשמרה");
   else C = null;
 }
 
@@ -936,7 +1040,7 @@ function renderCompose() {
     h("div", { class: "sheet-grabber" }),
     h("div", { class: "sheet-bar" },
       h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeCompose }, icon("xmark")),
-      h("h2", { id: "compose-title" }, reviewing && n > 1 ? `${n} פתקים` : "פתק חדש"),
+      h("h2", { id: "compose-title" }, reviewing && !n && C.actions.length ? "עדכון פתקים" : reviewing && n > 1 ? `${n} פתקים` : "פתק חדש"),
       done));
   const body = h("div", { class: "sheet-body" });
   if (!reviewing) {
@@ -973,15 +1077,20 @@ function renderCompose() {
           h("button", { class: "chip", onclick: () => { C.text = ex; renderCompose(); $("#compose-text")?.focus(); } }, ex))));
     }
   } else {
-    body.append(
+    body.append(...[
       h("div", { class: "scrap" },
         h("p", { class: `hand ${C.chat ? "clamp" : ""}` }, C.text.trim()),
-        h("button", { class: "btn btn-plain btn-small", onclick: () => { C.phase = "input"; C.items = []; renderCompose(); } }, "עריכה")),
-      h("p", { class: "label" }, icon("sparkles"), C.fallback ? "בלי Claude הפעם" : C.chat
+        h("button", { class: "btn btn-plain btn-small", onclick: () => { C.phase = "input"; C.items = []; C.actions = []; renderCompose(); } }, "עריכה")),
+      C.actions.length ? h("p", { class: "label" }, icon("sparkles"),
+        C.actions.length === 1 ? "Claude הבין שצריך לעדכן פתק קיים" : `Claude הבין שצריך לעדכן ${C.actions.length} פתקים קיימים`) : null,
+      C.actions.length ? h("div", { class: "actions-list" }, C.actions.map((a, i) => actionCard(a, i))) : null,
+      n ? h("p", { class: "label" }, icon("sparkles"), C.fallback ? "בלי Claude הפעם" : C.chat
         ? (n === 1 ? "Claude מצא בשיחה משימה אחת" : `Claude מצא בשיחה ${n} משימות`)
-        : (n > 1 ? `Claude פיצל ל־${n} פתקים` : "Claude סידר את הפתק")),
-      h("div", { class: "proposals" }, C.items.map((it, i) => proposalRow(it, i))),
-      h("p", { class: "ai-note" }, C.aiNote || "אפשר לשנות הכל לפני השמירה"));
+        : C.actions.length ? (n > 1 ? `ועוד ${n} פתקים חדשים` : "ועוד פתק חדש")
+        : (n > 1 ? `Claude פיצל ל־${n} פתקים` : "Claude סידר את הפתק")) : null,
+      n ? h("div", { class: "proposals" }, C.items.map((it, i) => proposalRow(it, i))) : null,
+      h("p", { class: "ai-note" }, C.aiNote || "אפשר לשנות הכל לפני השמירה"),
+    ].filter(Boolean));
   }
   d.replaceChildren(head, body);
   syncComposeDone();
@@ -991,7 +1100,9 @@ function syncComposeDone() {
   const btn = $("#compose-done");
   if (!btn || !C) return;
   const busy = ["thinking", "transcribing", "saving", "listening"].includes(C.phase);
-  const ok = C.phase === "review" ? C.items.some((it) => it.title.trim()) : C.text.trim().length > 0;
+  const ok = C.phase === "review"
+    ? C.items.some((it) => it.title.trim()) || C.actions.length > 0
+    : C.text.trim().length > 0;
   btn.disabled = busy || !ok;
 }
 
@@ -1004,11 +1115,39 @@ function proposalRow(it, i) {
     value: it.due_at ? toLocalInput(new Date(it.due_at)) : "" });
   timeInput.addEventListener("change", () => {
     it.due_at = timeInput.value ? new Date(timeInput.value).toISOString() : null;
+    if (it.due_at) it.place = null; // a time replaces a place
+    // The rule's day ("כל יום חמישי", "ב־5 לחודש") follows the new date; a several-day rule stays.
+    const key = repeatKey(it.repeat);
+    if (key && key !== "custom") it.repeat = repeatFromKey(key);
     renderCompose();
   });
   const overdue = it.due_at && new Date(it.due_at) <= now;
   const timeChip = h("label", { class: `chip ${it.due_at ? "" : "accent"} ${overdue ? "warn" : ""}` },
     icon("clock"), h("span", {}, it.due_at ? formatDue(it.due_at, now) : "הוספת זמן"), timeInput);
+
+  // Repeating: a chip with its rule, or a small ghost chip to add one.
+  const repSel = h("select", { class: "overlay-input", "aria-label": "חזרה" },
+    repeatOptions(it.repeat).map(([v, l]) => h("option", { value: v, selected: v === repeatKey(it.repeat) }, l)));
+  repSel.addEventListener("change", () => {
+    if (repSel.value !== "custom") it.repeat = repeatFromKey(repSel.value);
+    if (it.repeat) it.place = null;
+    renderCompose();
+  });
+  const repChip = it.repeat
+    ? h("label", { class: "chip" }, icon("repeat"), h("span", {}, repeatText(it.repeat)), repSel)
+    : h("label", { class: "chip ghost", title: "חזרה" }, icon("repeat"), repSel);
+
+  // A place instead of a time: fires when the iPhone automation reports it.
+  const placeSel = h("select", { class: "overlay-input", "aria-label": "לפי מקום" },
+    [["", it.place ? "בלי מקום" : "לפי מקום…"], ...PLACES].map(([v, l]) => h("option", { value: v, selected: v === (it.place || "") }, l)));
+  placeSel.addEventListener("change", () => {
+    it.place = placeSel.value || null;
+    if (it.place) { it.due_at = null; it.repeat = null; }
+    renderCompose();
+  });
+  const placeChip = it.place
+    ? h("label", { class: "chip accent" }, icon("pin"), h("span", {}, placeText(it.place)), placeSel)
+    : h("label", { class: "chip ghost", title: "לפי מקום" }, icon("pin"), placeSel);
 
   const catOptions = [
     ...(it.new_category ? [["new", `✨ ${it.new_category.emoji || ""} ${it.new_category.name} (מגירה חדשה)`]] : []),
@@ -1043,11 +1182,68 @@ function proposalRow(it, i) {
 
   return h("div", { class: "proposal", style: { "--c": chosen ? `var(--c-${chosen.color || "gray"})` : "var(--c-gray)", "--tilt": i % 2 ? ".7deg" : "-.6deg" } },
     h("div", { class: "proposal-main" }, title,
-      h("div", { class: "proposal-chips" }, whoChip, timeChip, catChip, it.due_at ? nagChip : null,
-        it.priority === "high" ? h("span", { class: "chip warn" }, "‼︎ דחוף") : null)),
+      h("div", { class: "proposal-chips" }, whoChip,
+        it.place ? placeChip : timeChip,
+        it.place ? null : repChip,
+        catChip, it.due_at ? nagChip : null,
+        it.priority === "high" ? h("span", { class: "chip warn" }, "‼︎ דחוף") : null,
+        !it.place && !it.due_at && !it.repeat ? placeChip : null)),
     C.items.length > 1
       ? h("button", { class: "proposal-x", "aria-label": `להסיר: ${it.title}`, onclick: () => { C.items.splice(i, 1); renderCompose(); } }, icon("xmark"))
       : null);
+}
+
+// "סיימתי עם…", "תזיז את…", "תמחק את…": actions on reminders that already exist, applied on save.
+const ACTION_LOOK = {
+  done: { icon: "check", color: "var(--c-green)", verb: "לסמן בוצע" },
+  move: { icon: "clock", color: "var(--c-blue)", verb: "להזיז" },
+  delete: { icon: "trash", color: "var(--c-red)", verb: "למחוק" },
+};
+function actionCard(a, i) {
+  const look = ACTION_LOOK[a.action];
+  const r = S.reminders.find((x) => x.id === a.reminder_id);
+  let when = null;
+  if (a.action === "move") {
+    const input = h("input", { type: "datetime-local", class: "overlay-input", "aria-label": "המועד החדש",
+      value: a.due_at ? toLocalInput(new Date(a.due_at)) : "" });
+    input.addEventListener("change", () => {
+      if (input.value) { a.due_at = new Date(input.value).toISOString(); renderCompose(); }
+    });
+    when = h("label", { class: "chip" }, icon("clock"), h("span", {}, formatDue(a.due_at)), input);
+  } else if (a.action === "done" && r?.repeat) {
+    when = h("span", { class: "chip ghost-text" }, icon("repeat"), "יחזור בפעם הבאה");
+  }
+  return h("div", { class: `action-card ${a.action}` },
+    h("span", { class: "row-icon", style: { background: look.color } }, icon(look.icon)),
+    h("div", { class: "action-main" },
+      h("span", { class: "action-verb" }, look.verb),
+      h("span", { class: "action-title hand" }, a.title),
+      when ? h("div", { class: "proposal-chips" }, when) : null),
+    h("button", {
+      class: "proposal-x", "aria-label": `לא ${look.verb}: ${a.title}`,
+      onclick: () => { C.actions.splice(i, 1); renderCompose(); },
+    }, icon("xmark")));
+}
+
+/** Applies the reviewed actions; returns how many of each went through. */
+async function applyComposeActions(actions) {
+  const count = { done: 0, move: 0, delete: 0 };
+  for (const a of actions) {
+    try {
+      if (a.action === "delete") {
+        await api.deleteReminder(a.reminder_id);
+        S.reminders = S.reminders.filter((x) => x.id !== a.reminder_id);
+      } else {
+        const res = await api.updateReminder(a.reminder_id, a.action === "done" ? { done: true } : { due_at: a.due_at });
+        upsertReminder(res.reminder);
+        if (res.next) upsertReminder(res.next);
+      }
+      count[a.action]++;
+    } catch (e) {
+      if (e?.status !== 404) throw e; // already gone: nothing to do
+    }
+  }
+  return count;
 }
 
 function fallbackItems(text) {
@@ -1082,8 +1278,9 @@ async function submitCompose() {
       C.items = (res.items || []).map((it) => ({
         ...it, catChoice: it.category_id || (it.new_category ? "new" : ""),
       }));
-      C.fallback = !C.items.length;
-      if (!C.items.length) C.items = fallbackItems(text);
+      C.actions = (res.actions || []).filter((a) => ACTION_LOOK[a.action]);
+      C.fallback = !C.items.length && !C.actions.length;
+      if (C.fallback) C.items = fallbackItems(text);
       C.aiNote = !res.cut ? null : C.chat
         ? "השיחה ארוכה, אז נקרא רק החלק האחרון שלה. אפשר לשנות הכל לפני השמירה"
         : "הטקסט ארוך, אז נקרא רק החלק הראשון שלו. אפשר לשנות הכל לפני השמירה";
@@ -1102,6 +1299,8 @@ async function submitCompose() {
       due_at: it.due_at,
       category_id: it.catChoice && it.catChoice !== "new" ? it.catChoice : null,
       new_category: it.catChoice === "new" ? it.new_category : null,
+      repeat: it.place ? null : it.repeat || null,
+      place: it.place || null,
       priority: it.priority,
       nag_every_min: it.nag_every_min ?? S.settings.nag_every_min,
       nag_lines: it.nag_lines || [],
@@ -1109,19 +1308,31 @@ async function submitCompose() {
       raw_text: C.text,
       who: S.partner ? it.who || "me" : "me",
     }));
-    if (!items.length) return;
+    const actions = C.actions;
+    if (!items.length && !actions.length) return;
     C.phase = "saving";
     renderCompose();
     try {
-      const res = await api.createReminders(items);
-      res.reminders.forEach(upsertReminder);
-      S.categories = res.categories;
+      const parts = [];
+      if (actions.length) {
+        const n = await applyComposeActions(actions);
+        C.actions = []; // done: a retry after an error below won't apply them twice
+        if (n.done) parts.push(n.done === 1 ? "סומן בוצע" : `${n.done} סומנו בוצע`);
+        if (n.move) parts.push(n.move === 1 ? "פתק הוזז" : `${n.move} הוזזו`);
+        if (n.delete) parts.push(n.delete === 1 ? "פתק נמחק" : `${n.delete} נמחקו`);
+      }
+      if (items.length) {
+        const res = await api.createReminders(items);
+        res.reminders.forEach(upsertReminder);
+        S.categories = res.categories;
+        const first = res.reminders[0];
+        const handed = res.reminders.filter((r) => r.who !== "me").length;
+        parts.unshift(res.reminders.length > 1
+          ? `נוספו ${res.reminders.length} תזכורות${handed ? `, ${handed} מהן ${toP()}` : ""}`
+          : `נוסף${first.who === "partner" ? ` ${toP()}` : ""}: ${first.title}${first.due_at ? " · " + formatDue(first.due_at) : first.place ? " · " + placeText(first.place) : ""}`);
+      }
       saveCache();
-      const first = res.reminders[0];
-      const handed = res.reminders.filter((r) => r.who !== "me").length;
-      const msg = res.reminders.length > 1
-        ? `נוספו ${res.reminders.length} תזכורות${handed ? `, ${handed} מהן ${toP()}` : ""}`
-        : `נוסף${first.who === "partner" ? ` ${toP()}` : ""}: ${first.title}${first.due_at ? " · " + formatDue(first.due_at) : ""}`;
+      const msg = parts.join(" · ") || "נשמר";
       C = null;
       closeSheet($("#sheet-compose"));
       render();
@@ -1188,7 +1399,8 @@ function openDetail(id) {
   if (!r) { toast("התזכורת לא נמצאה"); return; }
   D = {
     id, title: r.title, notes: r.notes || "", due_at: r.due_at, category_id: r.category_id || "",
-    nag_every_min: r.nag_every_min, priority: r.priority, who: r.who || "me", heads_up: headsUpValue(r),
+    nag_every_min: r.nag_every_min, priority: r.priority, who: r.who || "me",
+    repeat: r.repeat || null, place: waitsForPlace(r) ? r.place : null, heads_up: headsUpValue(r),
   };
   renderDetail();
   openSheet($("#sheet-detail"));
@@ -1232,6 +1444,8 @@ function detailDirty() {
   if ((D.category_id || null) !== (r.category_id || null)) patch.category_id = D.category_id || null;
   if (D.nag_every_min !== r.nag_every_min) patch.nag_every_min = D.nag_every_min;
   if (D.priority !== r.priority) patch.priority = D.priority;
+  if (repeatKey(D.repeat) !== repeatKey(r.repeat)) patch.repeat = D.repeat;
+  if ((D.place || null) !== (waitsForPlace(r) ? r.place : null)) patch.place = D.place || null;
   if (D.who !== (r.who || "me")) patch.who = D.who;
   if (!isMine(r)) delete patch.category_id;
   if (D.due_at && D.heads_up !== headsUpValue(r)) patch.heads_up = D.heads_up;
@@ -1295,7 +1509,9 @@ function renderDetail() {
     hero = h("div", { class: `hero tone-${overdue ? "yellow" : theirs ? "pink" : toneOf(rc)}` },
       rc || whose ? h("div", { class: "hero-cat" }, rc ? catTag(rc) : null, rc && whose ? " · " : null, whose) : null,
       h("div", { class: `hero-status hand ${overdue ? "" : "ok"}` },
-        overdue ? `באיחור של ${formatAgo(r.due_at, now)}` : r.due_at ? formatDue(r.due_at, now) : "בלי מועד"),
+        overdue ? `באיחור של ${formatAgo(r.due_at, now)}` : r.due_at ? formatDue(r.due_at, now)
+          : waitsForPlace(r) ? placeText(r.place) : "בלי מועד"),
+      r.repeat ? h("div", { class: "hero-nag hand" }, icon("repeat"), " ", repeatText(r.repeat)) : null,
       nagInfo ? h("div", { class: "hero-nag hand" }, nagInfo) : null,
       h("div", { class: "hero-actions" },
         h("button", { class: "btn btn-success", onclick: () => { closeSheet(d); D = null; setDone(r.id, true); } }, icon("check"), "בוצע"),
@@ -1312,7 +1528,12 @@ function renderDetail() {
   const dueInput = h("input", { type: "datetime-local", class: "overlay-input", "aria-label": "תאריך ושעה",
     value: D.due_at ? toLocalInput(new Date(D.due_at)) : "" });
   dueInput.addEventListener("change", () => {
-    if (dueInput.value) { D.due_at = new Date(dueInput.value).toISOString(); renderDetail(); }
+    if (!dueInput.value) return;
+    D.due_at = new Date(dueInput.value).toISOString();
+    // A one-day rule follows the new date (the server re-anchors it); show it plainly until saved.
+    const key = repeatKey(D.repeat);
+    if (key && key !== "custom") D.repeat = repeatFromKey(key);
+    renderDetail();
   });
 
   const cats = [["", "בלי מגירה"], ...S.categories.map((c) => [c.id, `${c.emoji || ""} ${c.name}`.trim()])];
@@ -1324,10 +1545,19 @@ function renderDetail() {
       h("div", { class: "list" },
         switchRow("תזכורת בזמן", hasDue, (on) => {
           D.due_at = on ? (r.due_at || presetTime("hour").toISOString()) : null;
+          if (on) D.place = null; else D.repeat = null;
           renderDetail();
         }, settingIcon("clock", "var(--c-red)")),
         hasDue ? h("label", { class: "row" }, h("span", { class: "row-title" }, "מתי"),
           h("span", { class: "time-pill" }, formatDue(D.due_at, now), dueInput)) : null,
+        hasDue ? selectRow("חוזר", repeatKey(D.repeat), repeatOptions(D.repeat), (v) => {
+          if (v !== "custom") D.repeat = repeatFromKey(v);
+          renderDetail();
+        }, settingIcon("calendar", "var(--c-blue)")) : null,
+        hasDue ? null : selectRow("לפי מקום", D.place || "", [["", "לא"], ...PLACES], (v) => {
+          D.place = v || null;
+          renderDetail();
+        }, settingIcon("pin", "var(--c-green)")),
         selectRow("להציק", D.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "פעם אחת" : nagLabel(n)]),
           (v) => { D.nag_every_min = Number(v); renderDetail(); }, settingIcon("repeat", "var(--c-orange)")))),
     S.partner ? h("section", { class: "section" },
@@ -1486,9 +1716,24 @@ async function saveCategory() {
 
 // ============================================================ join (another device)
 function joinForm(onDone) {
-  const input = h("input", { class: "field", placeholder: "nd-…", "aria-label": "הקוד האישי", autocomplete: "off", autocapitalize: "off", spellcheck: false });
-  const btn = h("button", { class: "btn btn-prominent btn-large btn-block", style: { marginBlockStart: "14px" } }, "חיבור");
-  btn.addEventListener("click", async () => {
+  // Looks like a login to iOS, so a code saved in iCloud Keychain is offered above the keyboard.
+  const input = h("input", {
+    class: "field mono", type: "password", name: "password", placeholder: "nd-…", "aria-label": "הקוד האישי",
+    autocomplete: "current-password", autocapitalize: "off", spellcheck: false, dir: "ltr",
+  });
+  const show = h("button", { class: "field-eye", type: "button", "aria-label": "הצגת הקוד", "aria-pressed": "false" }, icon("eye"));
+  show.addEventListener("click", () => {
+    const on = input.type === "password";
+    input.type = on ? "text" : "password";
+    show.setAttribute("aria-pressed", String(on));
+  });
+  const btn = h("button", { class: "btn btn-prominent btn-large btn-block", type: "submit", style: { marginBlockStart: "14px" } }, "חיבור");
+  const form = h("form", { class: "join-form", autocomplete: "on" },
+    h("input", { class: "sr-only", type: "text", name: "username", autocomplete: "username", value: "נודניק", tabindex: "-1", "aria-hidden": "true" }),
+    h("div", { class: "field-wrap" }, input, show),
+    btn);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
     const code = input.value.trim();
     if (code.length < 32) { toast("הקוד קצר מדי"); return; }
     btn.disabled = true;
@@ -1496,6 +1741,7 @@ function joinForm(onDone) {
       await api.session(S.tz, { join: true, key: code });
       setKey(code);
       localStorage.removeItem(CACHE);
+      try { localStorage.setItem(KEY_SAVED, "1"); } catch { /* it came from somewhere safe */ }
       onDone();
       location.replace(location.pathname);
     } catch (e) {
@@ -1503,7 +1749,7 @@ function joinForm(onDone) {
       toast(e.code === "unknown_code" ? "הקוד לא נמצא" : errorText(e));
     }
   });
-  return [input, btn];
+  return [form];
 }
 const BROWSER_OK = "nudnik.browser-ok";
 const browserOk = () => { try { return localStorage.getItem(BROWSER_OK) === "1"; } catch { return false; } };
@@ -1608,10 +1854,12 @@ function openJoinSheet() {
 let SH = null; // { code, busy }
 const dayMonth = new Intl.DateTimeFormat("he-IL", { day: "numeric", month: "numeric" });
 
-function openShareSheet() {
+function openShareSheet(focus = null) {
   SH = { code: null, busy: false };
   renderShareSheet();
-  openSheet($("#sheet-share"));
+  const d = $("#sheet-share");
+  openSheet(d);
+  if (focus) requestAnimationFrame(() => d.querySelector(`#share-${focus}`)?.scrollIntoView({ block: "start" }));
 }
 
 // Replacing or removing the code stops the Shortcut already set up, so both ask first.
@@ -1715,7 +1963,45 @@ function renderShareSheet() {
       step(3, "מוסיפים פעולה ", b("הפעלת קיצור דרך"), " ", en("Run Shortcut"), ", בוחרים ", b("שמירה בנודניק"),
         ", ובקלט שלה בוחרים ", b("טקסט מוכתב"), " ", en("Dictated Text"), "."),
       step(4, "״היי סירי, נודניק״, ואחרי הצליל אומרים מה להזכיר, למשל ״מחר בשמונה להתקשר לאמא״.")),
-    h("p", { class: "list-footer" }, "הקיצור הזה שולח דרך ״שמירה בנודניק״, אז בונים קודם את הקיצור שלמעלה."));
+    h("p", { class: "list-footer" }, "אפשר גם לעדכן מה שכבר קיים: ״סיימתי להתקשר לאמא״, ״תזיז את החלב למחר״ או ״תמחק את הארנונה״. ",
+      "הקיצור הזה שולח דרך ״שמירה בנודניק״, אז בונים קודם את הקיצור שלמעלה."));
+
+  // Places: an iPhone Shortcuts automation (arrive at / leave a place, CarPlay) tells the server.
+  const PLACE_EVENTS = [
+    ["arrive:home", "הגעה הביתה", "arrive", "home"],
+    ["leave:home", "יציאה מהבית", "leave", "home"],
+    ["arrive:work", "הגעה לעבודה", "arrive", "work"],
+    ["leave:work", "יציאה מהעבודה", "leave", "work"],
+    ["car", "כניסה לאוטו", "arrive", "car"],
+  ];
+  const last = S.placeEvent
+    ? h("div", { class: "row" }, settingIcon("check", "var(--c-green)"),
+      h("span", { class: "row-title" }, "האירוע האחרון שהגיע"),
+      h("span", { class: "row-value" }, `${placeText(S.placeEvent.place)} · לפני ${formatAgo(S.placeEvent.at)}`))
+    : null;
+  const placeSteps = h("section", { class: "section", id: "share-places" },
+    h("h3", { class: "list-header" }, "לפי מקום"),
+    h("p", { class: "share-intro" },
+      "״להוציא כביסה כשמגיעים הביתה״, ״לקנות חלב כשיוצאים מהעבודה״: הפתק מחכה בלי שעה, ומצלצל ברגע שהאייפון מגיע למקום. בונים אוטומציה אחת לכל מקום שרוצים:"),
+    h("ol", { class: "install-steps" },
+      step(1, "בקיצורים עוברים ל", b("אוטומציה"), " ", en("Automation"), ", מקישים ", b("+"), " ובוחרים ", b("הגעה"), " ", en("Arrive"),
+        " או ", b("עזיבה"), " ", en("Leave"), " ובוחרים את המיקום. לאוטו בוחרים ", b("CarPlay"), " או ", b("Bluetooth"), " של הרכב."),
+      step(2, "מסמנים ", b("הפעלה מיידית"), " ", en("Run Immediately"), ", כדי שזה ירוץ בלי לשאול."),
+      step(3, "מוסיפים פעולה ", b("קבלת תוכן של כתובת URL"), " עם הכתובת של המקום מהרשימה כאן, ובה ", b("POST"), ", גוף ", b("טופס"),
+        " ושדה טקסט בשם ", mono("token"), " עם קוד החיבור (אותו קוד כמו למעלה)."),
+      step(4, "מוסיפים ", b("הצג התראה"), " עם ", b("תוכן של כתובת URL"), ". אם יש פתקים שמחכים למקום, תופיע התראה מנודניק.")),
+    h("div", { class: "list place-urls" },
+      PLACE_EVENTS.map(([key, label, event, place]) => {
+        const u = placeUrl(event, place);
+        return h("div", { class: "row place-url" },
+          h("span", { class: "row-title" }, label,
+            h("span", { class: "mono place-url-text", dir: "ltr" }, u.replace(/^https?:\/\/[^/]+/, "…"))),
+          copyBtn(u, `הכתובת של ״${label}״ הועתקה`));
+      }),
+      last),
+    h("p", { class: "list-footer" }, S.placeEvent
+      ? "כדי לבדוק אוטומציה: מריצים אותה ידנית מהרשימה באפליקציה קיצורים, ובודקים שהשורה למעלה התעדכנה."
+      : "אחרי שבונים אוטומציה, מריצים אותה פעם אחת ידנית ובודקים שהיא מופיעה כאן."));
 
   d.replaceChildren(
     h("div", { class: "sheet-head" },
@@ -1727,7 +2013,187 @@ function renderShareSheet() {
     h("div", { class: "sheet-body" },
       h("p", { class: "share-intro" },
         "משתפים הודעה, מייל או צילום מסך ישר לנודניק, או אומרים לסירי מה להזכיר. Claude מבין מה צריך לעשות ומתי, והפתק נשמר מיד, בלי לפתוח את האפליקציה."),
-      codeSection, shareSteps, siriSteps));
+      codeSection, shareSteps, siriSteps, placeSteps));
+}
+
+// ============================================================ morning plan / evening wrap-up
+// The morning push opens ?plan=1: notes without a time, to give each one a slot.
+// The evening push opens ?wrap=1: what is still open from today, to close or move on.
+let T = null; // { mode: "plan" | "wrap", ids: [] }
+
+function triageItems(mode, now = new Date()) {
+  const end = new Date(now); end.setHours(23, 59, 59, 999);
+  const open = myOpen(); // what is mine to do, not what waits on the partner
+  if (mode === "plan") return open.filter((r) => !r.due_at && !r.place).sort(byDue);
+  return open.filter((r) => r.due_at && new Date(r.due_at) <= end).sort(byDue);
+}
+function openTriage(mode) {
+  T = { mode, ids: triageItems(mode).map((r) => r.id) };
+  renderTriage();
+  openSheet($("#sheet-triage"));
+}
+function closeTriage() { closeSheet($("#sheet-triage")); T = null; }
+
+/** The same time of day (or 09:00 for a note without one), `days` days from today. */
+function laterDay(r, days) {
+  const d = r.due_at ? new Date(r.due_at) : null;
+  const out = new Date();
+  out.setDate(out.getDate() + days);
+  out.setHours(d ? d.getHours() : 9, d ? d.getMinutes() : 0, 0, 0);
+  return out;
+}
+/** The next round hour at least 45 minutes away, today (from 09:00); null late at night. */
+function todaySlot(now = new Date()) {
+  const d = new Date(now.getTime() + 45 * 60_000);
+  if (d.getMinutes() > 0) d.setHours(d.getHours() + 1);
+  d.setMinutes(0, 0, 0);
+  if (d.getHours() < 9) d.setHours(9);
+  return d.getDate() === now.getDate() && d.getHours() <= 22 ? d : null;
+}
+
+async function triageAct(r, act, rowEl) {
+  rowEl?.classList.add("leaving");
+  T.ids = T.ids.filter((x) => x !== r.id);
+  setTimeout(() => T && renderTriage(), 300);
+  if (act === "done") return setDone(r.id, true);
+  if (act === "delete") return deleteReminder(r.id);
+  if (act === "skip") return snooze(r.id, { skip: true }, "יחזור בפעם הבאה");
+  const at = act === "today" ? todaySlot() : laterDay(r, act === "week" ? 7 : 1);
+  const label = act === "today" ? `היום ב־${formatTime(at)}` : act === "week" ? "בעוד שבוע" : "מחר";
+  try {
+    const res = await api.updateReminder(r.id, { due_at: at.toISOString() });
+    upsertReminder(res.reminder);
+    saveCache();
+    render();
+    updateBadge();
+    toast(`${r.title}: ${label}`);
+  } catch (e) { toast(errorText(e)); }
+}
+
+async function triageAllTomorrow() {
+  const list = T.ids.map((id) => S.reminders.find((x) => x.id === id)).filter((r) => r && !r.done_at);
+  T.ids = [];
+  renderTriage();
+  let n = 0;
+  for (const r of list) {
+    try {
+      const res = await api.updateReminder(r.id, r.repeat ? { skip: true } : { due_at: laterDay(r, 1).toISOString() });
+      upsertReminder(res.reminder);
+      n++;
+    } catch { /* the rest still move */ }
+  }
+  saveCache();
+  render();
+  updateBadge();
+  toast(n === 1 ? "פתק אחד עבר הלאה" : `${n} פתקים עברו הלאה`);
+}
+
+function renderTriage() {
+  const d = $("#sheet-triage");
+  if (!T) return;
+  const now = new Date();
+  const plan = T.mode === "plan";
+  const items = T.ids.map((id) => S.reminders.find((x) => x.id === id)).filter((r) => r && !r.done_at);
+  const slot = todaySlot(now);
+  const chip = (label, iconName, run, cls = "", aria = null) =>
+    h("button", { class: `chip ${cls}`, onclick: run, "aria-label": aria }, iconName ? icon(iconName) : null, label ? h("span", {}, label) : null);
+  const rows = items.map((r) => {
+    const row = h("div", { class: "triage-row" });
+    const act = (a) => () => triageAct(r, a, row);
+    const late = isOverdue(r, now);
+    const when = r.due_at ? (late ? `באיחור של ${formatAgo(r.due_at, now)}` : formatDue(r.due_at, now)) : "בלי מועד";
+    row.append(
+      h("button", { class: "triage-title", onclick: () => { closeTriage(); openDetail(r.id); } },
+        h("span", { class: "hand" }, r.title),
+        h("span", { class: `triage-when ${late ? "late" : ""}` }, when, r.repeat ? ` · ${repeatText(r.repeat)}` : "")),
+      h("div", { class: "proposal-chips" },
+        chip("בוצע", "check", act("done"), "done"),
+        plan && slot ? chip(`היום ${formatTime(slot)}`, "clock", act("today")) : null,
+        r.repeat ? chip("לדלג לפעם הבאה", "repeat", act("skip")) : chip("מחר", "sun", act("tomorrow")),
+        r.repeat ? null : chip("עוד שבוע", "calendar", act("week")),
+        isMine(r) ? chip("", "trash", act("delete"), "icon-only danger", `למחוק: ${r.title}`) : null));
+    return row;
+  });
+  const body = h("div", { class: "sheet-body" });
+  if (!items.length) {
+    body.append(h("div", { class: "empty" },
+      h("div", { class: "sticky tone-green triage-done", style: { "--tilt": "-2deg" } },
+        h("p", { class: "sticky-title hand" }, plan ? "הכל מתוזמן" : "היום סגור!")),
+      h("p", {}, plan ? "לכל הפתקים יש זמן. נודניק כבר יזכיר." : "אין פתקים פתוחים מהיום. לילה טוב 🌙")));
+  } else {
+    body.append(
+      h("p", { class: "hint", style: { marginBlockStart: "4px" } }, plan
+        ? "אלה פתקים בלי מועד. נותנים לכל אחד זמן, ונודניק כבר יזכיר."
+        : "מה שנשאר פתוח מהיום. מסמנים מה נעשה ומעבירים את השאר הלאה."),
+      h("div", { class: "triage-list" }, rows),
+      !plan && items.length > 1
+        ? h("button", { class: "btn btn-tinted btn-block triage-all", onclick: triageAllTomorrow },
+          icon("sun"), "להעביר הכל למחר")
+        : "");
+  }
+  d.replaceChildren(
+    h("div", { class: "sheet-head" },
+      h("div", { class: "sheet-grabber" }),
+      h("div", { class: "sheet-bar" },
+        h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeTriage }, icon("xmark")),
+        h("h2", { id: "triage-title" }, plan ? "התוכנית להיום" : "סוגרים את היום"),
+        h("button", { class: "circle-btn primary", "aria-label": "סיום", onclick: closeTriage }, icon("check")))),
+    body);
+}
+
+// ============================================================ backing up the personal code
+// The personal code is the account. iOS offers to keep a "password" in iCloud
+// Keychain when a login-like form is sent, and then fills it in on any device.
+const KEY_SAVED = "nudnik.key-saved";
+const keySaved = () => { try { return localStorage.getItem(KEY_SAVED) === "1"; } catch { return false; } };
+function markKeySaved() {
+  try { localStorage.setItem(KEY_SAVED, "1"); } catch { /* ignore */ }
+  if (!document.querySelector("dialog.sheet[open]")) render();
+}
+
+function openKeySheet() {
+  const d = $("#sheet-key");
+  const key = getKey() || "";
+  const frame = h("iframe", { name: "keychain-sink", title: "", hidden: true, tabindex: "-1" });
+  // A real form with a username and a password field, sent for real (into the hidden frame).
+  const form = h("form", { class: "key-form", method: "post", action: keychainUrl(), target: "keychain-sink", autocomplete: "on" },
+    h("input", { class: "sr-only", type: "text", name: "username", autocomplete: "username", value: "נודניק", tabindex: "-1", "aria-hidden": "true" }),
+    h("label", { class: "key-field" },
+      h("span", { class: "key-label" }, "הקוד האישי"),
+      h("input", { class: "field mono", type: "password", name: "password", autocomplete: "new-password", value: key, readOnly: true, dir: "ltr", "aria-label": "הקוד האישי" })),
+    h("button", { class: "btn btn-prominent btn-large btn-block", type: "submit" }, icon("key"), "שמירה במחזיק המפתחות"));
+  form.addEventListener("submit", () => {
+    setTimeout(() => { markKeySaved(); toast("כשהאייפון שואל, בוחרים ״שמירת סיסמה״"); }, 600);
+  });
+  const sendSelf = navigator.share
+    ? h("button", { class: "row action", onclick: async () => {
+      try {
+        await navigator.share({ title: "הקוד האישי של נודניק", text: `הקוד האישי של נודניק (לשמור, לא לשתף):\n${key}` });
+        markKeySaved();
+      } catch { /* cancelled */ }
+    } }, "שליחה לעצמי (פתקים, מייל…)")
+    : null;
+  d.replaceChildren(
+    h("div", { class: "sheet-head" },
+      h("div", { class: "sheet-grabber" }),
+      h("div", { class: "sheet-bar" },
+        h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: () => { closeSheet(d); render(); } }, icon("xmark")),
+        h("h2", { id: "key-title" }, "גיבוי הקוד האישי"),
+        h("span", {}))),
+    h("div", { class: "sheet-body" },
+      h("div", { class: "center-card", style: { paddingBlockStart: "8px" } },
+        h("span", { class: "row-icon key-glyph", style: { background: "var(--c-yellow)" } }, icon("key")),
+        h("p", { style: { color: "var(--label-2)", margin: "12px 0 18px" } },
+          "אין לנודניק סיסמה או מייל: הקוד האישי הוא החשבון. אם מוחקים את האפליקציה או מחליפים אייפון, איתו מחזירים את כל התזכורות.")),
+      h("section", { class: "section" }, form, frame,
+        h("p", { class: "list-footer" },
+          "האייפון ישאל אם לשמור את הסיסמה. במכשיר חדש, מקישים על שדה הקוד במסך החיבור ובוחרים את הסיסמה של נודניק.")),
+      h("section", { class: "section" },
+        h("div", { class: "list" },
+          sendSelf,
+          h("button", { class: "row action", onclick: () => copyText(key).then(() => { markKeySaved(); toast("הקוד הועתק"); }) }, "העתקת הקוד"))),
+      keySaved() ? h("p", { class: "list-footer", style: { textAlign: "center" } }, "✓ הקוד גובה מהמכשיר הזה") : null));
+  openSheet(d);
 }
 
 // ============================================================ escalation to Telegram
@@ -2279,6 +2745,12 @@ function handleDeepLink(href = location.href) {
     navigate(() => { S.tab = "cats"; S.catId = "partner"; });
     return;
   }
+  const mode = u.searchParams.has("plan") ? "plan" : u.searchParams.has("wrap") ? "wrap" : null;
+  if (mode) {
+    history.replaceState(null, "", location.pathname);
+    openTriage(mode);
+    return;
+  }
   const id = u.searchParams.get("r");
   if (!id) return;
   const action = u.searchParams.get("action");
@@ -2294,12 +2766,13 @@ async function refresh() {
     const st = await api.state();
     S.categories = st.categories;
     S.reminders = st.reminders;
-    S.settings = st.settings || DEFAULT_SETTINGS;
+    S.settings = withDefaults(st.settings);
     S.share = st.share ?? null;
     S.telegram = st.telegram ?? null;
     S.me = st.me || S.me;
     S.partner = st.partner ?? null;
     S.invite = st.invite ?? null;
+    S.placeEvent = st.place_event ?? null;
     S.loaded = true;
     saveCache();
     if (!document.querySelector("dialog.sheet[open]")) render();
@@ -2373,6 +2846,8 @@ async function boot() {
   makeSheet($("#sheet-share"), { onRequestClose: () => { closeSheet($("#sheet-share")); SH = null; } });
   makeSheet($("#sheet-telegram"), { onRequestClose: closeTelegramSheet });
   makeSheet($("#sheet-partner"), { onRequestClose: closePartnerSheet });
+  makeSheet($("#sheet-triage"), { onRequestClose: closeTriage });
+  makeSheet($("#sheet-key"), { onRequestClose: () => { closeSheet($("#sheet-key")); render(); } });
 
   loadCache();
   readInviteParam();

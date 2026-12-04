@@ -24,14 +24,19 @@
 //   POST/DELETE /partner/invite  נודניק לשניים: make or cancel an invitation code for a partner
 //   POST /partner/join           accept an invitation (makes the account when this device has none)
 //   DELETE /partner              unlink: every shared reminder goes back to whoever made it
+//   POST /place                  iPhone Shortcuts automation: arrived at / left a place (fires waiting reminders)
+//   POST /keychain               no-op target of the "save the personal code" form (iCloud Keychain)
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, type Sql } from "./db.ts";
 import {
-  AiError, aiConfigured, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, HEADS_UP_EFFORT, type HeadsUpItem,
-  type ImageType, isAssignee, isEffort, isLead, type Lead, leadLocal, leadsThatFit, MODEL, NAG_CHOICES, noteForModel,
-  type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT, type ParsedReminder, parseNote, type PartnerNames,
-  planHeadsUps, type OrganizePlan, type SharedImage,
+  AiError, aiConfigured, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, type CommandAction, type ExistingReminder,
+  HEADS_UP_EFFORT, type HeadsUpItem, type ImageType, isAssignee, isEffort, isLead, type Lead, leadLocal, leadsThatFit,
+  looksLikeCommand, MODEL, NAG_CHOICES, noteForModel, type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT,
+  type ParsedReminder, parseNote, type PartnerNames, planHeadsUps, type OrganizePlan, type Place, PLACES, readCommands,
+  type SharedImage,
 } from "./ai.ts";
+import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
+import { asRepeat, latestDue, makeRepeat, nextLocal, type Repeat } from "./repeat.ts";
 import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
   type ButtonAction, type ButtonOutcome, closeLive, escalate, type EscalationRow, handleWebhook, liveMessages,
@@ -86,7 +91,7 @@ function errorInfo(e: unknown): { status: number; body: { error: string; message
 function slowResponse(kind: "json" | "text", work: () => Promise<string>): Response {
   const enc = new TextEncoder();
   const filler = enc.encode(kind === "json" ? " " : "\u200f");
-  let timer: number | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       const send = (bytes: Uint8Array) => {
@@ -119,6 +124,8 @@ interface Settings {
   nag_every_min: number;
   quiet: { enabled: boolean; from: string; to: string };
   summary: { enabled: boolean; at: string };
+  wrap: { enabled: boolean; at: string }; // evening wrap-up: what's left of today
+  shabbat: { enabled: boolean; city: string }; // hold notifications from candle lighting to havdalah
   heads_up: { enabled: boolean }; // the daily check that adds early heads-ups
   // Ignored reminders also go to Telegram: after `after` notifications without a tap,
   // every further one (all reminders, or only the urgent ‼︎ ones). After `call.after`
@@ -138,6 +145,8 @@ const DEFAULT_SETTINGS: Settings = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
+  wrap: { enabled: true, at: "21:00" },
+  shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
   escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4 } },
 };
@@ -155,6 +164,14 @@ function mergeSettings(raw: unknown): Settings {
       enabled: typeof s.summary?.enabled === "boolean" ? s.summary.enabled : DEFAULT_SETTINGS.summary.enabled,
       at: isHm(s.summary?.at) ? s.summary.at : DEFAULT_SETTINGS.summary.at,
     },
+    wrap: {
+      enabled: typeof s.wrap?.enabled === "boolean" ? s.wrap.enabled : DEFAULT_SETTINGS.wrap.enabled,
+      at: isHm(s.wrap?.at) ? s.wrap.at : DEFAULT_SETTINGS.wrap.at,
+    },
+    shabbat: {
+      enabled: typeof s.shabbat?.enabled === "boolean" ? s.shabbat.enabled : DEFAULT_SETTINGS.shabbat.enabled,
+      city: s.shabbat?.city in SHABBAT_CITIES ? s.shabbat.city : DEFAULT_SETTINGS.shabbat.city,
+    },
     heads_up: {
       enabled: typeof s.heads_up?.enabled === "boolean" ? s.heads_up.enabled : DEFAULT_SETTINGS.heads_up.enabled,
     },
@@ -169,6 +186,13 @@ function mergeSettings(raw: unknown): Settings {
       },
     },
   };
+}
+
+/** When Shabbat mode is on and it is Shabbat or a holiday now: when it ends. Cached per tick. */
+function restEnd(s: Settings, now: Date, cache = new Map<string, Date | null>()): Date | null {
+  if (!s.shabbat.enabled) return null;
+  if (!cache.has(s.shabbat.city)) cache.set(s.shabbat.city, restWindowEnd(now, s.shabbat.city));
+  return cache.get(s.shabbat.city)!;
 }
 
 // ---------------------------------------------------------------- helpers
@@ -225,7 +249,7 @@ const REMINDER_COLS = (sql: Sql, viewer: string) =>
       user_id = ${viewer} as mine,
       case when together then 'both' when coalesce(assignee_id, user_id) = ${viewer} then 'me' else 'partner' end as who,
       case when done_by is null then null when done_by = ${viewer} then 'me' else 'partner' end as done_by,
-      heads_up_at, heads_up_lead, heads_up_note, heads_up_state`;
+      repeat, place, place_fired_at, heads_up_at, heads_up_lead, heads_up_note, heads_up_state`;
 
 /** Reminders `viewer` sees: the ones they made, and the ones their partner handed them or made for both. */
 const VISIBLE_TO = (sql: Sql, viewer: string) => sql`(user_id = ${viewer} or assignee_id = ${viewer})`;
@@ -270,6 +294,7 @@ async function countAiCall(sql: Sql, user: User) {
   if (row.ai_calls > limit) throw new HttpError(429, "ai_daily_limit");
 }
 
+const holidayCache = new Map<string, string[]>();
 function nowInfo(tz: string, now = new Date()): NowInfo {
   const p = partsInTz(now, tz);
   const today = localDateStr(now, tz);
@@ -277,7 +302,48 @@ function nowInfo(tz: string, now = new Date()): NowInfo {
     const date = addDays(today, i + 1);
     return { date, weekday: (p.weekday + i + 1) % 7 };
   });
-  return { local: localDateTimeStr(now, tz), weekday: p.weekday, tz, upcoming };
+  if (!holidayCache.has(today)) {
+    holidayCache.clear();
+    holidayCache.set(today, holidayLines(today, 400));
+  }
+  return {
+    local: localDateTimeStr(now, tz), weekday: p.weekday, tz, upcoming,
+    hebrew: hebrewDateText(today), holidays: holidayCache.get(today),
+  };
+}
+
+const isPlace = (v: unknown): v is Place => PLACES.includes(v as Place);
+
+/** The local "YYYY-MM-DDTHH:mm" of an instant in the user's zone. */
+const localOf = (d: Date | string, tz: string) => localDateTimeStr(new Date(d), tz);
+
+/**
+ * A repeat rule for a reminder due at `dueLocal` (or, with none, the first
+ * fitting day from now at 09:00). The time moves to the first day the rule
+ * allows ("every Tuesday" saved on a Thursday starts next Tuesday).
+ */
+function repeatFor(input: unknown, dueLocal: string | null, tz: string): { rule: Repeat; dueLocal: string } | null {
+  const nowLocal = localDateTimeStr(new Date(), tz);
+  let first = dueLocal ?? `${nowLocal.slice(0, 10)}T09:00`;
+  if (!dueLocal && first <= nowLocal) first = `${addDays(nowLocal.slice(0, 10), 1)}T09:00`;
+  const rule = makeRepeat(input, first);
+  if (!rule) return null;
+  if (rule.freq === "weekly" && rule.weekdays?.length) {
+    const fits = nextLocal(rule, addDays(first.slice(0, 10), -1));
+    if (fits !== first) {
+      const moved = makeRepeat(input, fits)!;
+      return { rule: moved, dueLocal: fits };
+    }
+  }
+  return { rule, dueLocal: first };
+}
+
+/** The next time of a series that is later than now. */
+function nextAfterNow(rule: Repeat, dueLocal: string, tz: string): string {
+  const nowLocal = localDateTimeStr(new Date(), tz);
+  let n = nextLocal(rule, dueLocal.slice(0, 10));
+  for (let i = 0; i < 1000 && n <= nowLocal; i++) n = nextLocal(rule, n.slice(0, 10));
+  return n;
 }
 
 async function userCategories(sql: Sql, userId: string) {
@@ -343,7 +409,7 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share, telegram, pair] = await Promise.all([
+  const [categories, reminders, share, telegram, pair, [place]] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
@@ -353,6 +419,7 @@ async function routeState(sql: Sql, user: User) {
     shareInfo(sql, user.id),
     telegramInfo(sql, user.id),
     pairInfo(sql, user),
+    sql`select last_place_event from nudnik.users where id = ${user.id}`,
   ]);
   return json({
     categories,
@@ -362,6 +429,7 @@ async function routeState(sql: Sql, user: User) {
     share,
     telegram,
     ...pair,
+    place_event: place?.last_place_event ?? null,
     server_time: new Date().toISOString(),
   });
 }
@@ -378,14 +446,20 @@ async function routeParse(sql: Sql, req: Request, user: User) {
   const known = new Set(categories.map((c) => c.id));
   const partner = await partnerNames(sql, user);
   const run = async () => {
-    const { reminders: parsed } = await parseNote(
-      note.text,
-      nowInfo(tz),
-      categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
-      { chat: note.chat, partner },
-    );
+    const now = nowInfo(tz);
+    // "סיימתי עם…", "להזיז את…": actions on existing reminders, shown for review like new ones.
+    const { actions, rest } = note.chat ? { actions: [], rest: note.text } : await commandsIn(sql, user, note.text, now);
+    const { reminders: parsed } = rest
+      ? await parseNote(
+        rest,
+        now,
+        categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
+        { chat: note.chat, partner },
+      )
+      : { reminders: [] };
     return {
       items: cleanParsed(parsed, known, tz, user, note.chat ? 40 : 20),
+      actions,
       chat: note.chat,
       cut: note.cut,
       model: MODEL,
@@ -401,6 +475,82 @@ async function routeParse(sql: Sql, req: Request, user: User) {
   });
 }
 
+/** The user's open reminders, as the command reader sees them. */
+async function openForCommands(sql: Sql, user: User): Promise<(ExistingReminder & { due_at: string | null })[]> {
+  const rows = await sql`
+    select id, title, due_at, repeat, place from nudnik.reminders
+    where ${TO_DO_BY(sql, user.id)} and done_at is null
+    order by due_at asc nulls last, created_at desc limit 80`;
+  const now = new Date();
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    due_at: r.due_at ? new Date(r.due_at).toISOString() : null,
+    due_local: r.due_at ? localOf(r.due_at, user.tz) : null,
+    overdue: Boolean(r.due_at && new Date(r.due_at) <= now),
+    repeat: asRepeat(r.repeat)?.label ?? null,
+    place: r.place ?? null,
+  }));
+}
+
+export interface ActionItem {
+  reminder_id: string;
+  action: CommandAction["action"];
+  title: string;
+  due_at: string | null; // move: the new time
+  due_local: string | null;
+}
+
+/**
+ * Reads a note for actions on existing reminders when it sounds like one.
+ * Returns the actions (not applied) and the rest of the text, for the parser.
+ */
+async function commandsIn(
+  sql: Sql,
+  user: User,
+  text: string,
+  now: NowInfo,
+): Promise<{ actions: ActionItem[]; rest: string | null }> {
+  if (!looksLikeCommand(text)) return { actions: [], rest: text };
+  const open = await openForCommands(sql, user);
+  if (!open.length) return { actions: [], rest: text };
+  const { actions, new_note } = await readCommands(text, now, open);
+  const byId = new Map(open.map((r) => [r.id, r]));
+  return {
+    actions: actions.map((a) => ({
+      reminder_id: a.reminder_id,
+      action: a.action,
+      title: byId.get(a.reminder_id)!.title,
+      due_local: a.due_local,
+      due_at: a.due_local ? zonedToUtc(a.due_local, user.tz).toISOString() : null,
+    })),
+    rest: new_note,
+  };
+}
+
+/** Applies actions at once (Siri and the share sheet); returns one notification line for each. */
+async function applyActions(sql: Sql, user: User, actions: ActionItem[], now: NowInfo): Promise<string[]> {
+  const lines: string[] = [];
+  for (const a of actions) {
+    try {
+      if (a.action === "delete") {
+        const gone = await sql`delete from nudnik.reminders where id = ${a.reminder_id} and user_id = ${user.id} returning id`;
+        if (gone.length) lines.push(`🗑 נמחק: ${a.title}`);
+      } else if (a.action === "done") {
+        const { next } = await updateReminder(sql, user, a.reminder_id, { done: true });
+        const again = next?.due_at ? ` (הפעם הבאה ${whenText(localOf(next.due_at, user.tz), now)})` : "";
+        lines.push(`✓ סומן בוצע: ${a.title}${again}`);
+      } else if (a.action === "move" && a.due_at && a.due_local) {
+        await updateReminder(sql, user, a.reminder_id, { due_at: a.due_at });
+        lines.push(`→ הוזז: ${a.title} · ${whenText(a.due_local, now)}`);
+      }
+    } catch (e) {
+      console.error("share: action failed", a.action, e);
+    }
+  }
+  return lines;
+}
+
 /** Longest text taken in: a long chat export is cut to its latest part before the model reads it. */
 const MAX_INPUT = 2_000_000;
 
@@ -410,13 +560,22 @@ function cleanParsed(parsed: ParsedReminder[], known: Set<string>, tz: string, u
     .filter((r) => str(r.title, 300))
     .slice(0, max)
     .map((r) => {
-      const dueLocal = isLocalDateTime(r.due_local) ? r.due_local : null;
+      const place = isPlace(r.place) ? r.place : null;
+      let dueLocal = !place && isLocalDateTime(r.due_local) ? r.due_local : null;
+      let repeat: Repeat | null = null;
+      if (!place && r.repeat) {
+        const cal = r.repeat.hebrew && r.repeat.freq === "yearly" ? "hebrew" : undefined;
+        const out = repeatFor({ ...r.repeat, cal }, dueLocal, tz);
+        if (out) ({ rule: repeat, dueLocal } = out);
+      }
       const categoryId = r.category_id && known.has(r.category_id) ? r.category_id : null;
       return {
         title: str(r.title, 300)!,
         notes: str(r.notes, 2000),
         due_local: dueLocal,
         due_at: dueLocal ? zonedToUtc(dueLocal, tz).toISOString() : null,
+        repeat,
+        place,
         category_id: categoryId,
         new_category: !categoryId && r.new_category && str(r.new_category.name, 40)
           ? {
@@ -460,10 +619,19 @@ async function insertReminders(sql: Sql, user: User, items: Record<string, any>[
       let categoryId: string | null = null;
       if (it.category_id && await ownsCategory(tx, user.id, it.category_id)) categoryId = it.category_id;
       else if (it.new_category) categoryId = await ensureCategory(tx, user.id, it.new_category);
-      const due = isoOrNull(it.due_at, "due_at");
+      let due = isoOrNull(it.due_at, "due_at");
       const doneAt = isoOrNull(it.done_at, "done_at");
       const nagLines = (Array.isArray(it.nag_lines) ? it.nag_lines : [])
         .map((l: unknown) => str(l, 140)).filter(Boolean).slice(0, 6);
+      const place = isPlace(it.place) && !due ? it.place : null;
+      let repeat: Repeat | null = null;
+      if (it.repeat && !place) {
+        const out = repeatFor(it.repeat, due ? localOf(due, user.tz) : null, user.tz);
+        if (out) {
+          repeat = out.rule;
+          due = zonedToUtc(out.dueLocal, user.tz);
+        }
+      }
       const row = {
         user_id: user.id,
         category_id: categoryId,
@@ -478,6 +646,8 @@ async function insertReminders(sql: Sql, user: User, items: Record<string, any>[
         source: ["voice", "share", "telegram"].includes(it.source) ? it.source : "text",
         raw_text: str(it.raw_text, 4000),
         ...assignment(user, isAssignee(it.who) ? it.who : "me"),
+        repeat: repeat ? tx.json(repeat as any) : null,
+        place,
       };
       // An undo after delete re-creates the same row with its old id.
       const withId = isUuid(it.id) ? { ...row, id: it.id } : row;
@@ -506,8 +676,10 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
   return json(await updateReminder(sql, user, id, await body(req)));
 }
 
-/** Edit, complete, undo, snooze, hand over or move one reminder (from the app, or a Telegram button). */
+/** Edit, complete, undo, snooze, skip, hand over or move one reminder (from the app, or a Telegram button). */
 async function updateReminder(sql: Sql, user: User, id: string, b: Record<string, any>) {
+  let nextOne: any = null; // a repeating reminder marked done: its next time
+  let removedId: string | null = null; // undone: the next time that was taken back
   // The partner it was handed to may edit, close, snooze or hand it back; only its owner deletes it or files it.
   const [cur]: any[] = await sql`
     select * from nudnik.reminders where id = ${id} and ${VISIBLE_TO(sql, user.id)}`;
@@ -527,6 +699,7 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
   if (mine && b.new_category) set.category_id = await ensureCategory(sql, user.id, b.new_category);
 
   const now = new Date();
+  const curRepeat = asRepeat(cur.repeat);
   if (b.due_at !== undefined) {
     const due = isoOrNull(b.due_at, "due_at");
     set.due_at = due;
@@ -535,6 +708,44 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
     set.last_nagged_at = null;
     set.ignored_nags = 0;
     set.called_at = null;
+    if (due) {
+      set.place = null; // a time replaces a place
+      set.place_fired_at = null;
+    }
+    // A repeating reminder moved by hand: the series follows (a one-day rule follows to the new weekday).
+    if (curRepeat && b.repeat === undefined) {
+      if (!due) set.repeat = null;
+      else {
+        const weekdays = curRepeat.weekdays && curRepeat.weekdays.length > 1 ? curRepeat.weekdays : undefined;
+        set.repeat = sql.json(makeRepeat({ ...curRepeat, weekdays }, localOf(due, user.tz)) as any);
+      }
+    }
+  }
+  if (b.repeat !== undefined) {
+    if (!b.repeat) set.repeat = null;
+    else {
+      const baseDue = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
+      const out = repeatFor(b.repeat, baseDue ? localOf(baseDue, user.tz) : null, user.tz);
+      if (out) {
+        set.repeat = sql.json(out.rule as any);
+        const due = zonedToUtc(out.dueLocal, user.tz);
+        if (!baseDue || due.getTime() !== new Date(baseDue).getTime()) {
+          Object.assign(set, { due_at: due, next_nag_at: due, nag_count: 0, last_nagged_at: null, place: null, ignored_nags: 0, called_at: null });
+        }
+      }
+    }
+  }
+  if (b.place !== undefined) {
+    if (isPlace(b.place)) {
+      Object.assign(set, {
+        place: b.place, place_fired_at: null, due_at: null, next_nag_at: null, nag_count: 0, repeat: null,
+      });
+    } else if (b.place === null) set.place = null;
+  }
+  // Skip this time: a repeating reminder jumps to its next time without being marked done.
+  if (b.skip === true && curRepeat && cur.due_at && !cur.done_at) {
+    const due = zonedToUtc(nextAfterNow(curRepeat, localOf(cur.due_at, user.tz), user.tz), user.tz);
+    Object.assign(set, { due_at: due, next_nag_at: due, nag_count: 0, last_nagged_at: null, ignored_nags: 0, called_at: null });
   }
   const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
   if (b.heads_up !== undefined) {
@@ -563,11 +774,35 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
     set.ignored_nags = 0;
     set.called_at = null;
     set.done_by = user.id;
+    // A repeating reminder: the next one is made now, and kept on this row so an undo can take it back.
+    if (curRepeat && cur.due_at) {
+      const dueLocal = nextAfterNow(curRepeat, localOf(cur.due_at, user.tz), user.tz);
+      const due = zonedToUtc(dueLocal, user.tz);
+      const [next] = await sql`
+        insert into nudnik.reminders ${sql({
+          user_id: cur.user_id, assignee_id: cur.assignee_id, together: cur.together, category_id: cur.category_id, title: cur.title, notes: cur.notes, due_at: due,
+          priority: cur.priority, nag_every_min: cur.nag_every_min, nag_lines: cur.nag_lines, next_nag_at: due,
+          source: cur.source, raw_text: cur.raw_text, repeat: sql.json(curRepeat as any),
+          ...nextHeadsUp(cur, due, user.tz, now),
+        } as any)}
+        returning ${REMINDER_COLS(sql, user.id)}`;
+      set.series_next = next.id;
+      nextOne = next;
+    }
   } else if (b.done === false && cur.done_at) {
     set.done_at = null;
     set.done_by = null;
     const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
     set.next_nag_at = due ? (due > now ? due : new Date(now.getTime() + 60_000)) : null;
+    // Undo: the next one of the series goes away again, unless it was already touched.
+    if (cur.series_next) {
+      const gone = await sql`
+        delete from nudnik.reminders
+        where id = ${cur.series_next} and user_id = ${cur.user_id} and done_at is null and nag_count = 0
+        returning id`;
+      if (gone.length) removedId = gone[0].id;
+      set.series_next = null;
+    }
   }
   if (b.snooze_min !== undefined || b.snooze_until !== undefined) {
     const until = b.snooze_until !== undefined
@@ -624,7 +859,27 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
   if (handedTo && !r.done_at) {
     await later(notifyHanded(sql, user, handedTo, [{ id, title: r.title, due_at: r.due_at }], handedTo === cur.user_id));
   }
-  return { reminder: r, categories: b.new_category ? await userCategories(sql, user.id) : undefined };
+  return {
+    reminder: r,
+    next: nextOne ?? undefined,
+    removed: removedId ?? undefined,
+    categories: b.new_category ? await userCategories(sql, user.id) : undefined,
+  };
+}
+
+/**
+ * The heads-up of the next time of a repeating reminder: one the user switched off stays off,
+ * one with a lead moves to the new date, and anything else waits for the next daily check.
+ */
+function nextHeadsUp(cur: any, due: Date, tz: string, now: Date) {
+  if (cur.heads_up_state === "off") return { heads_up_state: "off" };
+  if (["set", "sent"].includes(cur.heads_up_state) && isLead(cur.heads_up_lead)) {
+    const at = headsUpAt(due, cur.heads_up_lead, tz, now);
+    if (at) {
+      return { heads_up_state: "set", heads_up_lead: cur.heads_up_lead, heads_up_at: at, heads_up_note: cur.heads_up_note };
+    }
+  }
+  return { heads_up_state: null };
 }
 
 /** A ✓ or snooze button in Telegram, tapped by `userId`: the same change as in the app. */
@@ -685,7 +940,7 @@ async function routeDeleteReminder(sql: Sql, user: User, id: string) {
   const live = await liveMessages(sql, id); // the delete takes them with the reminder
   const [r]: any[] = await sql`
     delete from nudnik.reminders where id = ${id} and user_id = ${user.id}
-    returning id, category_id, title, notes, due_at, priority, nag_every_min, nag_lines, done_at, source,
+    returning id, category_id, title, notes, due_at, priority, nag_every_min, nag_lines, done_at, source, repeat, place,
       case when together then 'both' when assignee_id is null then 'me' else 'partner' end as who`;
   if (!r) {
     // A reminder from the partner can be handed back, not deleted.
@@ -865,6 +1120,8 @@ async function routeSettings(sql: Sql, req: Request, user: User) {
     ...incoming,
     quiet: { ...user.settings.quiet, ...(incoming.quiet ?? {}) },
     summary: { ...user.settings.summary, ...(incoming.summary ?? {}) },
+    wrap: { ...user.settings.wrap, ...(incoming.wrap ?? {}) },
+    shabbat: { ...user.settings.shabbat, ...(incoming.shabbat ?? {}) },
     heads_up: { ...user.settings.heads_up, ...(incoming.heads_up ?? {}) },
     escalate: {
       ...user.settings.escalate,
@@ -1120,7 +1377,15 @@ export function whenText(dueLocal: string, now: NowInfo): string {
   return `ב-${Number(d)}.${Number(m)} ב-${time}`;
 }
 
-type ShareItem = { title: string; due_local: string | null; who?: Assignee };
+type ShareItem = { title: string; due_local: string | null; who?: Assignee; place?: string | null; repeat?: Repeat | null };
+
+const PLACE_TEXT: Record<Place, string> = {
+  "arrive:home": "כשמגיעים הביתה",
+  "leave:home": "כשיוצאים מהבית",
+  "arrive:work": "כשמגיעים לעבודה",
+  "leave:work": "כשיוצאים מהעבודה",
+  car: "כשנכנסים לאוטו",
+};
 
 /** The Shortcut's notification: what was saved, for whom, and when it will nag. */
 export function shareReply(
@@ -1131,7 +1396,9 @@ export function shareReply(
   const whose = (it: ShareItem) =>
     !opts.partner ? "" : it.who === "partner" ? ` · ${toName(opts.partner)}` : it.who === "both" ? " · ביחד" : "";
   const line = (it: ShareItem) =>
-    `${it.title}${whose(it)} · ${it.due_local ? whenText(it.due_local, now) : "בלי שעה"}`;
+    `${it.title}${whose(it)} · ${
+      it.place && isPlace(it.place) ? PLACE_TEXT[it.place] : it.due_local ? whenText(it.due_local, now) : "בלי שעה"
+    }${it.repeat ? ` · ${it.repeat.label}` : ""}`;
   const cut = !opts.cut ? "" : opts.chat
     ? "\nהשיחה ארוכה, אז נקרא רק החלק האחרון שלה."
     : "\nהטקסט ארוך, אז נקרא רק החלק הראשון שלו.";
@@ -1177,16 +1444,8 @@ async function routeShare(sql: Sql, req: Request) {
   if (token.length < 20 || token.length > 200) {
     return plain(401, `חסר קוד חיבור. יוצרים אותו בנודניק: ${SETTINGS_PATH}, ומדביקים בשדה token בקיצור הדרך.`);
   }
-  const [link] = await sql`
-    update nudnik.share_tokens set last_used_at = now()
-    where token_hash = ${await sha256hex(token)}
-    returning user_id`;
-  if (!link) return plain(401, `קוד החיבור לא תקף. יוצרים קוד חדש בנודניק: ${SETTINGS_PATH}.`);
-  const [u] = await sql`
-    update nudnik.users set last_seen_at = now() where id = ${link.user_id}
-    returning ${USER_COLS(sql)}`;
-  if (!u) return plain(401, `קוד החיבור לא תקף. יוצרים קוד חדש בנודניק: ${SETTINGS_PATH}.`);
-  const user: User = { ...(u as any), settings: mergeSettings(u.settings) };
+  const user = await userByShareToken(sql, token);
+  if (!user) return plain(401, `קוד החיבור לא תקף. יוצרים קוד חדש בנודניק: ${SETTINGS_PATH}.`);
 
   const note = noteForModel(share.text); // a chat is read from its latest part
   const text = note.text;
@@ -1223,14 +1482,21 @@ async function readAndSave(
   note: { text: string; chat: boolean; cut: boolean },
   source: "share" | "telegram" = "share",
 ): Promise<{ status: number; text: string }> {
-  const text = note.text;
+  let text = note.text;
   const now = nowInfo(user.tz);
   let items: Record<string, any>[];
   let raw = false;
   let partner: PartnerNames | undefined;
+  let done: string[] = []; // lines for actions on existing reminders ("סיימתי עם…")
   try {
     if (!aiConfigured()) throw new AiError("ai_unavailable");
     await countAiCall(sql, user);
+    if (!note.chat && !share.image && text) {
+      const { actions, rest } = await commandsIn(sql, user, text, now);
+      done = await applyActions(sql, user, actions, now);
+      if (actions.length && !rest) return { status: 200, text: done.join("\n") || "לא מצאתי את התזכורת הזאת." };
+      text = rest ?? text;
+    }
     const categories = await userCategories(sql, user.id);
     partner = await partnerNames(sql, user);
     const { reminders } = await parseNote(
@@ -1248,7 +1514,10 @@ async function readAndSave(
     items = [note.chat ? { ...rawShareItem(text), title: "לעבור על השיחה ששותפה" } : rawShareItem(text)];
     raw = true;
   }
-  if (!items.length) return { status: 200, text: "לא מצאתי מה לשמור. אפשר לנסות שוב, עם כמה מילים על מה להזכיר." };
+  if (!items.length) {
+    if (done.length) return { status: 200, text: done.join("\n") };
+    return { status: 200, text: "לא מצאתי מה לשמור. אפשר לנסות שוב, עם כמה מילים על מה להזכיר." };
+  }
   const rawText = share.image ? ["[צילום מסך]", text].filter(Boolean).join("\n") : text;
   await insertReminders(sql, user, items.map((it) => ({ ...it, source, raw_text: rawText })));
   if (raw) {
@@ -1257,10 +1526,75 @@ async function readAndSave(
       text: `✓ נשמר בנודניק כמו שהוא: ${items[0].title}\nClaude לא היה זמין, אז אין שעה. אפשר לקבוע אותה באפליקציה.`,
     };
   }
-  return {
-    status: 200,
-    text: shareReply(items as ShareItem[], now, { ...note, partner: partner?.partner }),
+  const saved = shareReply(items as ShareItem[], now, { ...note, partner: partner?.partner });
+  return { status: 200, text: [...done, saved].join("\n") };
+}
+
+/** The account a Shortcut's connection code belongs to, or null. */
+async function userByShareToken(sql: Sql, token: string): Promise<User | null> {
+  const [link] = await sql`
+    update nudnik.share_tokens set last_used_at = now()
+    where token_hash = ${await sha256hex(token)}
+    returning user_id`;
+  if (!link) return null;
+  const [u] = await sql`
+    update nudnik.users set last_seen_at = now() where id = ${link.user_id}
+    returning ${USER_COLS(sql)}`;
+  return u ? { ...(u as any), settings: mergeSettings(u.settings) } : null;
+}
+
+// ---------------------------------------------------------------- places (iPhone Shortcuts automations)
+//
+// A web app can't watch where the phone is, but the Shortcuts app can: a personal
+// automation ("when I arrive home", "when I leave work", "when CarPlay connects")
+// runs on its own and posts here with the connection code. The reminders waiting
+// for that place fire at once.
+//
+//   POST /place?event=arrive&place=home   form or JSON body: { token }
+//   (event and place may also come in the body; place=car needs no event)
+
+async function routePlace(sql: Sql, req: Request) {
+  const url = new URL(req.url);
+  const got: Record<string, string> = {
+    token: "",
+    event: url.searchParams.get("event") ?? "",
+    place: url.searchParams.get("place") ?? "",
   };
+  const type = req.headers.get("content-type") ?? "";
+  try {
+    if (type.includes("application/json")) {
+      const b = await body(req);
+      for (const k of Object.keys(got)) if (typeof b[k] === "string" && b[k]) got[k] = b[k];
+    } else if (type.includes("form")) {
+      const f = await req.formData();
+      for (const k of Object.keys(got)) {
+        const v = f.get(k);
+        if (typeof v === "string" && v) got[k] = v;
+      }
+    }
+  } catch { /* an empty body: the code is missing, said below */ }
+  const token = got.token.trim();
+  if (token.length < 20 || token.length > 200 || token.startsWith("nd-")) {
+    return plain(401, `חסר קוד חיבור. יוצרים אותו בנודניק: ${SETTINGS_PATH}, ומדביקים בשדה token.`);
+  }
+  const place = got.place.trim().toLowerCase();
+  const key = place === "car" ? "car" : `${got.event.trim().toLowerCase()}:${place}`;
+  if (!isPlace(key)) return plain(400, "הכתובת צריכה לכלול event=arrive או leave ו־place=home, work או car.");
+  const user = await userByShareToken(sql, token);
+  if (!user) return plain(401, `קוד החיבור לא תקף. יוצרים קוד חדש בנודניק: ${SETTINGS_PATH}.`);
+  await sql`
+    update nudnik.users set last_place_event = ${sql.json({ place: key, at: new Date().toISOString() })}
+    where id = ${user.id}`;
+  const fired = await sql`
+    update nudnik.reminders
+    set due_at = now(), next_nag_at = now(), nag_count = 0, last_nagged_at = null, ignored_nags = 0, called_at = null,
+        place_fired_at = now(), updated_at = now()
+    where ${TO_DO_BY(sql, user.id)} and done_at is null and place = ${key}
+      and due_at is null and place_fired_at is null
+    returning title`;
+  if (fired.length) await runTick(sql); // send them now, not at the next minute
+  if (!fired.length) return plain(200, `נודניק קיבל: ${PLACE_TEXT[key]}. אין תזכורות שמחכות לזה.`);
+  return plain(200, fired.length === 1 ? `🔔 ${fired[0].title}` : `🔔 ${fired.length} תזכורות: ${names(fired)}`);
 }
 
 async function shareInfo(sql: Sql, userId: string) {
@@ -1443,7 +1777,7 @@ function nagFrom(
  * who does one, by that person's own settings, the nag also comes from the
  * Telegram bot (with buttons), and later a Telegram call.
  */
-async function escalateIgnored(sql: Sql, due: any[], now: Date) {
+async function escalateIgnored(sql: Sql, due: any[], now: Date, rest: Map<string, Date | null>) {
   const pairs = due.flatMap((r) => doersOf(r).map((uid) => ({ r, uid })));
   if (!pairs.length) return { telegram: 0, calls: 0 };
   const people = await sql`
@@ -1457,6 +1791,7 @@ async function escalateIgnored(sql: Sql, due: any[], now: Date) {
   for (const p of people) {
     const { r, uid } = pairs[Number(p.i) - 1];
     const s = mergeSettings(p.settings);
+    if (restEnd(s, now, rest)) continue; // their Shabbat mode: nothing until havdalah
     if (shouldEscalate({ ...r, link_chat: p.link_chat }, s)) {
       toTelegram.push({
         id: r.id, user_id: uid, title: r.title, emoji: r.emoji, priority: r.priority, due_at: r.due_at,
@@ -1504,8 +1839,38 @@ async function escalateByPhone(sql: Sql, rows: { id: string; user_id: string; ti
   return placed;
 }
 
+/**
+ * A repeating reminder that was never done when its next time comes: it becomes
+ * the new one (yesterday's "לקחת כדור" turns into today's), and nags afresh.
+ */
+async function rollMissedRepeats(sql: Sql, now: Date) {
+  const rows = await sql`
+    select r.id, r.due_at, r.repeat, u.tz
+    from nudnik.reminders r join nudnik.users u on u.id = r.user_id
+    where r.done_at is null and r.repeat is not null and r.due_at < ${now}
+    limit 500`;
+  let rolled = 0;
+  for (const r of rows) {
+    const rule = asRepeat(r.repeat);
+    if (!rule) continue;
+    const dueLocal = localOf(r.due_at, r.tz);
+    const latest = latestDue(rule, dueLocal, localOf(now, r.tz));
+    if (latest === dueLocal) continue;
+    const due = zonedToUtc(latest, r.tz);
+    await sql`
+      update nudnik.reminders
+      set due_at = ${due}, next_nag_at = ${due}, nag_count = 0, last_nagged_at = null, ignored_nags = 0, called_at = null,
+          updated_at = now()
+      where id = ${r.id} and done_at is null`;
+    rolled++;
+  }
+  return rolled;
+}
+
 export async function runTick(sql: Sql) {
   const now = new Date();
+  const rolled = await rollMissedRepeats(sql, now);
+  const rest = new Map<string, Date | null>();
   const due: any[] = await sql.begin(async (tx: any) => {
     // The quiet hours and time zone are those of whoever does it (for "both", the partner it was handed to).
     const rows = await tx`
@@ -1524,6 +1889,12 @@ export async function runTick(sql: Sql) {
     const out = [];
     for (const r of rows) {
       const s = mergeSettings(r.settings);
+      // Shabbat mode: nothing goes out until havdalah, not even the first notification.
+      const restUntil = restEnd(s, now, rest);
+      if (restUntil) {
+        await tx`update nudnik.reminders set next_nag_at = ${restUntil} where id = ${r.id}`;
+        continue;
+      }
       if (r.nag_count > 0 && s.quiet.enabled) {
         const end = quietWindowEnd(now, r.tz, s.quiet.from, s.quiet.to);
         if (end) {
@@ -1567,14 +1938,15 @@ export async function runTick(sql: Sql) {
     }
   }
 
-  // Ignored for a while: Telegram with buttons, then a Telegram call.
-  const { telegram, calls } = await escalateIgnored(sql, due, now).catch((e) => {
+  // Ignored for a while: Telegram with buttons, then a Telegram call (not on Shabbat, for whoever keeps it).
+  const { telegram, calls } = await escalateIgnored(sql, due, now, rest).catch((e) => {
     console.error("escalate", e);
     return { telegram: 0, calls: 0 };
   });
 
-  const headsUps = await sendHeadsUps(sql, now);
-  const summaries = await sendSummaries(sql, now);
+  const headsUps = await sendHeadsUps(sql, now, rest);
+  const summaries = await sendSummaries(sql, now, rest);
+  const wraps = await sendWraps(sql, now, rest);
   // The daily check calls Claude, which can take longer than the cron waits for an answer.
   const check = dailyHeadsUpCheck(sql, now).catch((e) => {
     console.error("heads-up check failed:", e);
@@ -1583,15 +1955,15 @@ export async function runTick(sql: Sql) {
   const runtime = (globalThis as any).EdgeRuntime;
   if (runtime?.waitUntil) {
     runtime.waitUntil(check);
-    return { nags: due.length, pushes: sent, telegram, calls, heads_ups: headsUps, summaries, heads_up_check: "background" };
+    return { nags: due.length, pushes: sent, telegram, calls, heads_ups: headsUps, summaries, wraps, rolled, heads_up_check: "background" };
   }
-  return { nags: due.length, pushes: sent, telegram, calls, heads_ups: headsUps, summaries, heads_up_check: await check };
+  return { nags: due.length, pushes: sent, telegram, calls, heads_ups: headsUps, summaries, wraps, rolled, heads_up_check: await check };
 }
 
 // ---------------------------------------------------------------- early heads-ups
 
 /** Sends the heads-ups whose time came: one quiet notification each, never a nag. */
-async function sendHeadsUps(sql: Sql, now: Date) {
+async function sendHeadsUps(sql: Sql, now: Date, rest: Map<string, Date | null>) {
   const ready: any[] = await sql.begin(async (tx: any) => {
     const rows = await tx`
       select r.id, r.user_id, r.assignee_id, r.together, r.title, r.heads_up_note, r.due_at, c.emoji, u.tz, u.settings,
@@ -1610,7 +1982,7 @@ async function sendHeadsUps(sql: Sql, now: Date) {
     for (const r of rows) {
       const due: Date | null = r.due_at;
       const s = mergeSettings(r.settings);
-      const end = s.quiet.enabled ? quietWindowEnd(now, r.tz, s.quiet.from, s.quiet.to) : null;
+      const end = restEnd(s, now, rest) ?? (s.quiet.enabled ? quietWindowEnd(now, r.tz, s.quiet.from, s.quiet.to) : null);
       // In the quiet hours it waits for the morning, if the morning still comes well before the reminder.
       if (end && due && due.getTime() - end.getTime() >= HEADS_UP_MIN_GAP) {
         await tx`update nudnik.reminders set heads_up_at = ${end} where id = ${r.id}`;
@@ -1738,44 +2110,93 @@ async function checkHeadsUps(sql: Sql, user: User, now: Date) {
   return { user: user.id.slice(0, 8), checked: items.length, set };
 }
 
-async function sendSummaries(sql: Sql, now: Date) {
+/** Users with push, whose daily message (summary or wrap-up) is due now and not yet sent today. */
+async function dueDaily(
+  sql: Sql,
+  now: Date,
+  rest: Map<string, Date | null>,
+  kind: "summary" | "wrap",
+): Promise<{ id: string; tz: string; s: Settings }[]> {
   const users = await sql`
-    select u.id, u.tz, u.settings, u.summary_sent_on::text as sent_on
+    select u.id, u.tz, u.settings, u.summary_sent_on::text as summary_on, u.wrap_sent_on::text as wrap_on
     from nudnik.users u
     where exists (select 1 from nudnik.push_subscriptions p where p.user_id = u.id)`;
-  let count = 0;
+  const out = [];
   for (const u of users) {
     const s = mergeSettings(u.settings);
-    if (!s.summary.enabled) continue;
+    const cfg = kind === "summary" ? s.summary : s.wrap;
+    if (!cfg.enabled) continue;
     const today = localDateStr(now, u.tz);
-    if (u.sent_on === today) continue;
+    if ((kind === "summary" ? u.summary_on : u.wrap_on) === today) continue;
     const mins = localMinutes(now, u.tz);
-    const at = hmToMinutes(s.summary.at);
+    const at = hmToMinutes(cfg.at);
     if (mins < at || mins > at + 180) continue;
-    const claimed = await sql`
-      update nudnik.users set summary_sent_on = ${today}
-      where id = ${u.id} and summary_sent_on is distinct from ${today}::date
-      returning id`;
-    if (!claimed.length) continue;
+    if (restEnd(s, now, rest)) continue; // Shabbat mode: skip this one
+    const claimed = kind === "summary"
+      ? await sql`
+        update nudnik.users set summary_sent_on = ${today}
+        where id = ${u.id} and summary_sent_on is distinct from ${today}::date returning id`
+      : await sql`
+        update nudnik.users set wrap_sent_on = ${today}
+        where id = ${u.id} and wrap_sent_on is distinct from ${today}::date returning id`;
+    if (claimed.length) out.push({ id: u.id, tz: u.tz, s });
+  }
+  return out;
+}
+
+const names = (rows: readonly any[], n = 3) =>
+  rows.slice(0, n).map((r) => r.title).join(", ") + (rows.length > n ? ` ועוד ${rows.length - n}` : "");
+
+/** The morning: what's on today, and the notes with no time, to plan. Tapping opens the planning sheet. */
+async function sendSummaries(sql: Sql, now: Date, rest: Map<string, Date | null>) {
+  let count = 0;
+  for (const u of await dueDaily(sql, now, rest, "summary")) {
     const endToday = endOfLocalDay(now, u.tz);
     const rows = await sql`
-      select title, due_at from nudnik.reminders
+      select title, due_at, place from nudnik.reminders
       where ${TO_DO_BY(sql, u.id)} and done_at is null and (due_at is null or due_at < ${endToday})
-      order by due_at asc nulls last limit 30`;
+      order by due_at asc nulls last, priority = 'high' desc, created_at asc limit 60`;
     const timed = rows.filter((r) => r.due_at);
-    if (timed.length === 0) continue;
+    const undated = rows.filter((r) => !r.due_at && !r.place);
+    if (!timed.length && !undated.length) continue;
     const overdue = timed.filter((r) => r.due_at <= now).length;
-    const names = timed.slice(0, 3).map((r) => r.title).join(", ");
-    const more = timed.length > 3 ? ` ועוד ${timed.length - 3}` : "";
-    const head = timed.length === 1 ? "תזכורת אחת להיום" : `${timed.length} תזכורות להיום`;
+    const head = !timed.length
+      ? "אין שום דבר מתוזמן להיום"
+      : `${timed.length === 1 ? "תזכורת אחת להיום" : `${timed.length} תזכורות להיום`}${overdue ? ` (${overdue} באיחור)` : ""}: ${names(timed)}`;
+    const plan = undated.length
+      ? `\n${undated.length === 1 ? "פתק אחד בלי מועד" : `${undated.length} פתקים בלי מועד`} (${names(undated, 2)}). לתכנן אותם להיום?`
+      : "";
     await pushToUser(sql, u.id, {
       kind: "summary",
       title: "☀️ בוקר טוב",
-      body: `${head}${overdue ? ` (${overdue} באיחור)` : ""}: ${names}${more}`,
+      body: head + plan,
       tag: "summary",
-      url: "./",
+      url: undated.length ? "./?plan=1" : "./",
       badge: overdue,
     }, "summary");
+    count++;
+  }
+  return count;
+}
+
+/** The evening: what's still open from today, to close or move in one go. */
+async function sendWraps(sql: Sql, now: Date, rest: Map<string, Date | null>) {
+  let count = 0;
+  for (const u of await dueDaily(sql, now, rest, "wrap")) {
+    const rows = await sql`
+      select title from nudnik.reminders
+      where ${TO_DO_BY(sql, u.id)} and done_at is null and due_at is not null and due_at <= ${now}
+      order by priority = 'high' desc, due_at asc limit 30`;
+    if (!rows.length) continue;
+    const head = rows.length === 1 ? "נשאר פתק אחד פתוח מהיום" : `נשארו ${rows.length} פתקים פתוחים`;
+    await pushToUser(sql, u.id, {
+      kind: "summary",
+      title: "🌙 סוגרים את היום",
+      body: `${head}: ${names(rows)}. מסמנים מה נעשה ומעבירים את השאר למחר?`,
+      tag: "wrap",
+      url: "./?wrap=1",
+      badge: rows.length,
+    }, "wrap");
     count++;
   }
   return count;
@@ -1806,6 +2227,21 @@ async function routeAiCheck(sql: Sql, req: Request) {
     model: MODEL,
     defaults: { parse: PARSE_EFFORT, chat: CHAT_EFFORT, chat_thinking: CHAT_THINKING, organize: ORGANIZE_EFFORT, heads_up: HEADS_UP_EFFORT },
   };
+  if (b.mode === "command") {
+    // { text, reminders: [{ title, due_local?, overdue?, repeat? }], now_local? }
+    const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
+    const reminders = (Array.isArray(b.reminders) ? b.reminders : []).slice(0, 80).map((r: any, i: number) => ({
+      id: `rem-${i + 1}`,
+      title: str(r?.title, 300) ?? "",
+      due_local: isLocalDateTime(r?.due_local) ? r.due_local : null,
+      overdue: r?.overdue === true,
+      repeat: str(r?.repeat, 60),
+      place: str(r?.place, 20),
+    }));
+    const text = str(b.text, 600) ?? "";
+    const out = await readCommands(text, now, reminders, { effort, system });
+    return json({ ...meta, now: now.local, hinted: looksLikeCommand(text), ms: Date.now() - started, ...out });
+  }
   if (b.mode === "heads_up") {
     const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
     const items = (Array.isArray(b.reminders) ? b.reminders : []).slice(0, 60)
@@ -2115,6 +2551,13 @@ export async function handle(req: Request): Promise<Response> {
       return await handleWebhook(sql, req, {
         saveNote: (userId, text, image) => telegramNote(sql, userId, text, image),
         update: (userId, id, action) => telegramButton(sql, userId, id, action),
+      });
+    }
+    if (path === "/place" && m === "POST") return await routePlace(sql, req);
+    if (path === "/keychain" && m === "POST") {
+      // The "save the personal code" form posts here so iOS offers to keep it in iCloud Keychain. Nothing is read.
+      return new Response("<!doctype html><title>נודניק</title>", {
+        headers: { ...CORS, "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       });
     }
     if (path === "/session" && m === "POST") return await routeSession(sql, req);

@@ -1,10 +1,12 @@
 // Demo backend: same interface as the real API, stored in localStorage.
 // Used when no server is configured (e.g. a design preview).
-import { heuristicParse, heuristicOrganize } from "./parse-heuristic.js";
+import { heuristicCommands, heuristicOrganize, heuristicParse } from "./parse-heuristic.js";
 import { leadTime, nowLocal, toLocalInput } from "./ui.js";
 
 const STORE = "nudnik.demo";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// The app changes what it gets (optimistic updates), so it gets copies, as from a server.
+const copy = (x) => (x === undefined ? x : JSON.parse(JSON.stringify(x)));
 const uuid = () => crypto.randomUUID?.() ??
   "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
     (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16));
@@ -13,8 +15,39 @@ const DEFAULT_SETTINGS = {
   nag_every_min: 10,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
+  wrap: { enabled: true, at: "21:00" },
+  shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
 };
+const NESTED = ["quiet", "summary", "wrap", "shabbat", "heads_up"];
+
+// Repeating reminders, roughly: the server keeps the real rule (repeat.ts).
+const DAY_NAMES = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
+function demoRule(input, dueIso) {
+  if (!input?.freq) return null;
+  const d = dueIso ? new Date(dueIso) : new Date();
+  const every = Math.max(1, Number(input.every) || 1);
+  const cal = input.cal === "hebrew" || input.hebrew ? "hebrew" : undefined;
+  const label = cal ? "כל שנה, בתאריך העברי"
+    : input.freq === "daily" ? (every === 2 ? "כל יומיים" : "כל יום")
+    : input.freq === "weekly" ? (every === 2 ? `כל שבועיים, ביום ${DAY_NAMES[d.getDay()]}` : `כל יום ${DAY_NAMES[d.getDay()]}`)
+    : input.freq === "monthly" ? `כל חודש ב־${d.getDate()}`
+    : `כל שנה ב־${d.getDate()}.${d.getMonth() + 1}`;
+  return { freq: input.freq, every, cal, weekdays: input.freq === "weekly" ? [d.getDay()] : undefined, label };
+}
+function demoNext(rule, dueIso) {
+  const d = new Date(dueIso);
+  const now = new Date();
+  do {
+    if (rule.freq === "daily") d.setDate(d.getDate() + rule.every);
+    else if (rule.freq === "weekly") d.setDate(d.getDate() + 7 * rule.every);
+    else if (rule.freq === "monthly") d.setMonth(d.getMonth() + rule.every);
+    else d.setFullYear(d.getFullYear() + rule.every);
+  } while (d <= now);
+  return d.toISOString();
+}
+/** The first time of a new series with no time given: tomorrow at 09:00. */
+const tomorrowNine = () => { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); return d.toISOString(); };
 
 function seed() {
   const now = Date.now();
@@ -40,6 +73,8 @@ function seed() {
       r("לקנות חלב וביצים", 0, todayAt(18, 30), { notes: "חלב 3%, תריסר ביצים L" }),
       r("לשלוח הצעת מחיר ללקוח", 2, todayAt(16), { priority: "high" }),
       r("לקבוע טסט לרכב", 3, tomorrowAt(9)),
+      r("להוציא את הזבל", null, tomorrowAt(20), { repeat: demoRule({ freq: "weekly" }, tomorrowAt(20)) }),
+      r("להוציא כביסה מהמכונה", null, null, { place: "arrive:home" }),
       r("לקנות מתנה ליום הולדת של נועה", 1, tomorrowAt(19)),
       r("להחליף פילטר במזגן", null, null),
       r("לאסוף כביסה מהמכבסה", null, at(-300), { done_at: at(-200), next_nag_at: null }),
@@ -66,35 +101,50 @@ export class MockApi {
   async session() { return { created: false, tz: "Asia/Jerusalem", settings: this.db.settings }; }
   async state() {
     await wait(120);
-    return {
+    return copy({
       categories: this.cats(), reminders: this.db.reminders, settings: this.db.settings, tz: "Asia/Jerusalem",
       me: { name: this.db.name || null }, partner: null, invite: this.db.invite || null,
-    };
+    });
   }
   async parse(text) {
     await wait(900);
-    const items = heuristicParse(text, nowLocal(), this.db.categories).map((p) => ({
-      ...p,
-      due_at: p.due_local ? new Date(p.due_local).toISOString() : null,
+    const open = this.db.reminders.filter((r) => !r.done_at).map((r) => ({
+      id: r.id, title: r.title, due_local: r.due_at ? toLocalInput(new Date(r.due_at)) : null,
     }));
-    return { items, model: "demo" };
+    const COMMAND = /(?:סיימתי|עשיתי|קניתי|שילמתי|התקשרתי|בוצע|תזיז|להזיז|תדחה|לדחות|תמחק|למחוק|תבטל|לבטל)/;
+    const cmd = COMMAND.test(text) ? heuristicCommands(text, open, nowLocal()) : { actions: [], new_note: text };
+    const actions = cmd.actions.map((a) => ({
+      ...a, title: open.find((r) => r.id === a.reminder_id)?.title || "",
+      due_at: a.due_local ? new Date(a.due_local).toISOString() : null,
+    }));
+    const items = (cmd.new_note ? heuristicParse(cmd.new_note, nowLocal(), this.db.categories) : []).map((p) => {
+      let due_at = p.place ? null : p.due_local ? new Date(p.due_local).toISOString() : null;
+      const repeat = p.place ? null : demoRule(p.repeat, due_at ?? tomorrowNine());
+      if (repeat && !due_at) due_at = tomorrowNine();
+      return { ...p, due_at, repeat };
+    });
+    return { items, actions, model: "demo" };
   }
   async createReminders(items) {
     const out = [];
     for (const it of items) {
       const category_id = it.category_id || (it.new_category ? this.ensureCat(it.new_category) : null);
+      const place = it.place && !it.due_at ? it.place : null;
+      let due = it.due_at ?? null;
+      const repeat = place ? null : demoRule(it.repeat, due ?? tomorrowNine());
+      if (repeat && !due) due = tomorrowNine();
       const r = {
         id: it.id || uuid(), title: it.title, notes: it.notes ?? null, category_id,
-        due_at: it.due_at ?? null, priority: it.priority || "normal",
+        due_at: due, repeat, place, priority: it.priority || "normal",
         nag_every_min: it.nag_every_min ?? this.db.settings.nag_every_min, nag_count: 0, last_nagged_at: null,
-        next_nag_at: it.done_at ? null : it.due_at ?? null, done_at: it.done_at ?? null,
+        next_nag_at: it.done_at ? null : due, done_at: it.done_at ?? null,
         source: it.source || "text", created_at: new Date().toISOString(), nag_lines: it.nag_lines || [],
       };
       this.db.reminders.push(r);
       out.push(r);
     }
     this.save();
-    return { reminders: out, categories: this.cats() };
+    return copy({ reminders: out, categories: this.cats() });
   }
   async updateReminder(id, patch) {
     const r = this.db.reminders.find((x) => x.id === id);
@@ -102,19 +152,51 @@ export class MockApi {
     const now = new Date();
     for (const k of ["title", "notes", "priority", "nag_every_min", "category_id"]) if (patch[k] !== undefined) r[k] = patch[k];
     if (patch.new_category) r.category_id = this.ensureCat(patch.new_category);
-    if (patch.due_at !== undefined) { r.due_at = patch.due_at; r.next_nag_at = patch.due_at; r.nag_count = 0; }
+    let next, removed;
+    if (patch.due_at !== undefined) {
+      r.due_at = patch.due_at; r.next_nag_at = patch.due_at; r.nag_count = 0;
+      if (patch.due_at) r.place = null;
+      if (r.repeat && patch.repeat === undefined) r.repeat = patch.due_at ? demoRule(r.repeat, patch.due_at) : null;
+    }
+    if (patch.repeat !== undefined) {
+      if (!r.due_at && patch.repeat) { r.due_at = tomorrowNine(); r.next_nag_at = r.due_at; }
+      r.repeat = demoRule(patch.repeat, r.due_at);
+      if (r.repeat) r.place = null;
+    }
+    if (patch.place !== undefined) {
+      r.place = patch.place || null;
+      if (r.place) Object.assign(r, { due_at: null, next_nag_at: null, repeat: null, nag_count: 0 });
+    }
     if (patch.heads_up === "off" || patch.heads_up === "auto") {
       Object.assign(r, { heads_up_state: patch.heads_up === "off" ? "off" : null, heads_up_at: null });
     } else if (patch.heads_up) {
       Object.assign(r, { heads_up_state: "set", heads_up_lead: patch.heads_up, heads_up_at: leadTime(r.due_at, patch.heads_up).toISOString() });
     }
-    if (patch.done === true) { r.done_at = now.toISOString(); r.next_nag_at = null; }
-    if (patch.done === false) { r.done_at = null; r.next_nag_at = r.due_at; }
+    if (patch.done === true && !r.done_at) {
+      r.done_at = now.toISOString(); r.next_nag_at = null;
+      if (r.repeat && r.due_at) {
+        const due = demoNext(r.repeat, r.due_at);
+        next = { ...r, id: uuid(), due_at: due, next_nag_at: due, done_at: null, nag_count: 0, created_at: now.toISOString() };
+        this.db.reminders.push(next);
+        r.series_next = next.id;
+      }
+    }
+    if (patch.done === false && r.done_at) {
+      r.done_at = null; r.next_nag_at = r.due_at;
+      if (r.series_next) {
+        const n = this.db.reminders.find((x) => x.id === r.series_next);
+        if (n && !n.done_at && !n.nag_count) { this.db.reminders = this.db.reminders.filter((x) => x !== n); removed = n.id; }
+        r.series_next = null;
+      }
+    }
+    if (patch.skip && r.repeat && r.due_at) {
+      r.due_at = demoNext(r.repeat, r.due_at); r.next_nag_at = r.due_at; r.nag_count = 0;
+    }
     if (patch.snooze_min) r.next_nag_at = new Date(now.getTime() + patch.snooze_min * 60000).toISOString();
     if (patch.snooze_until) r.next_nag_at = patch.snooze_until;
     if ((patch.snooze_min || patch.snooze_until) && !r.due_at) r.due_at = r.next_nag_at;
     this.save();
-    return { reminder: r, categories: this.cats() };
+    return copy({ reminder: r, next, removed, categories: this.cats() });
   }
   async deleteReminder(id) {
     const r = this.db.reminders.find((x) => x.id === id);
@@ -158,12 +240,9 @@ export class MockApi {
   async unsubscribe() { return { ok: true }; }
   async testPush() { return { sent: 0, failed: 0, removed: 0, errors: ["demo"] }; }
   async saveSettings(settings) {
-    this.db.settings = {
-      ...this.db.settings, ...settings,
-      quiet: { ...this.db.settings.quiet, ...(settings.quiet || {}) },
-      summary: { ...this.db.settings.summary, ...(settings.summary || {}) },
-      heads_up: { ...this.db.settings.heads_up, ...(settings.heads_up || {}) },
-    };
+    const next = { ...DEFAULT_SETTINGS, ...this.db.settings, ...settings };
+    for (const k of NESTED) next[k] = { ...DEFAULT_SETTINGS[k], ...(this.db.settings[k] || {}), ...(settings[k] || {}) };
+    this.db.settings = next;
     this.save();
     return { settings: this.db.settings };
   }

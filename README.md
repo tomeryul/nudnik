@@ -135,6 +135,38 @@ tools/make-icons.mjs      יצירת האייקונים
 - התשובה היא טקסט עברי פשוט שהקיצור מציג כהתראה ("✓ נשמר בנודניק: … · מחר ב-08:00"). אם Claude לא זמין, הטקסט נשמר כמו שהוא בלי שעה.
 - סירי: קיצור נפרד בשם "נודניק" שמכתיב טקסט ומפעיל את "שמירה בנודניק". ההוראות המלאות מופיעות באפליקציה.
 
+## תזכורות חוזרות, לוח השנה העברי ומצב שבת
+
+- **חוזרות** (`reminders.repeat`, jsonb, ב-`repeat.ts`): כל יום / כמה ימים, ימים בשבוע, כל חודש ביום מסוים, כל שנה,
+  וכל שנה לפי התאריך העברי (יום הולדת, אזכרה). החוק נספר מהמופע הראשון בשעה מקומית קבועה, אז 09:00 נשאר 09:00 גם במעבר שעון,
+  ו"ה־31" חוזר ל־31 אחרי חודש קצר. כשמסמנים "בוצע" נוצרת השורה של הפעם הבאה (`series_next`), ו"ביטול" מוחק אותה אם לא נגעו בה.
+  "לדלג לפעם הבאה" מזיז את אותה שורה. מופע שהוחמץ מתגלגל למופע האחרון בכל tick.
+- **לוח השנה** (`calendar.ts`, `@hebcal/core`, בלי מפתח): Claude מקבל את התאריך העברי ואת החגים של השנה הקרובה,
+  אז "לפני פסח" או "בט״ו בשבט" נקבעים לתאריך הנכון.
+- **מצב שבת** (`settings.shabbat`): מהדלקת נרות ועד הבדלה (שבת וחג, לפי עיר) לא נשלחות התראות; מה שהיה אמור לצאת מחכה לסוף.
+
+## פקודות על תזכורות קיימות
+
+"סיימתי עם הדוח", "תזיז את החלב למחר", "תמחק את הארנונה": אם הטקסט נשמע כמו פקודה (`looksLikeCommand`),
+קריאה שנייה ל-Claude ממפה אותו לתזכורות הפתוחות (`readCommands`). באפליקציה הפעולות מוצגות לאישור לפני השמירה;
+מקיצור הדרך ומסירי הן מתבצעות מיד והתשובה אומרת מה נעשה ("✓ סומן בוצע: …").
+
+## תזכורות לפי מקום
+
+פתק עם `place` (`arrive:home`, `leave:home`, `arrive:work`, `leave:work`, `car`) מחכה בלי שעה.
+אוטומציה בקיצורים (הגעה/עזיבה, CarPlay או Bluetooth של הרכב) שולחת `POST /place?event=arrive&place=home` עם `token` (קוד החיבור),
+והפתקים שמחכים למקום הזה מצלצלים מיד. האירוע האחרון נשמר (`users.last_place_event`) ומוצג באפליקציה כדי לבדוק את ההגדרה.
+
+## בוקר וערב
+
+- **תוכנית בוקר** (`settings.summary`): מה שמחכה היום ומה שעוד בלי מועד; ההתראה פותחת את `?plan=1` כדי לתת זמן לכל פתק.
+- **סיכום ערב** (`settings.wrap`, ברירת מחדל 21:00): מה שנשאר פתוח; ההתראה פותחת את `?wrap=1` כדי לסמן ולהעביר הלאה.
+
+## גיבוי הקוד האישי
+
+בהגדרות ← המכשירים שלי ← גיבוי הקוד: טופס עם שם משתמש וסיסמה (הקוד) נשלח ל-`POST /keychain` (שלא קורא כלום),
+כדי שהאייפון יציע לשמור אותו במחזיק המפתחות של iCloud. מסך החיבור במכשיר חדש מציע אותו בהשלמה האוטומטית.
+
 ## פריסה
 
 - **שרת**: להחיל את `supabase/migrations/*.sql` ולפרוס את `supabase/functions/nudnik` עם `verify_jwt = false`
@@ -146,7 +178,8 @@ tools/make-icons.mjs      יצירת האייקונים
 
 ```sh
 createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema.sql -f supabase/migrations/0003_nudnik_share.sql \
-  -f supabase/migrations/0004_nudnik_heads_up.sql -f supabase/migrations/0006_nudnik_partners.sql -f supabase/migrations/0007_nudnik_escalation.sql
+  -f supabase/migrations/0004_nudnik_heads_up.sql -f supabase/migrations/0005_nudnik_repeat_places.sql \
+  -f supabase/migrations/0006_nudnik_partners.sql -f supabase/migrations/0007_nudnik_escalation.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 deno test -A tests/     # בדיקות
 NUDNIK_ALLOW_ANY_PUSH_ENDPOINT=1 ./dev/run.sh & deno run -A tests/partner_test.ts   # נודניק לשניים עם שני טלפונים מדומים (מוחק את המשתמשים בבסיס המקומי)
@@ -155,7 +188,8 @@ NUDNIK_ALLOW_ANY_PUSH_ENDPOINT=1 ./dev/run.sh & deno run -A tests/partner_test.t
 ### בדיקת ההוראות של Claude מול המודל האמיתי
 
 `POST /ai-check` (עם הכותרת `x-cron-secret`, אותו סוד של ה-cron) מריץ את הפענוח על פתק לדוגמה בלי חשבון:
-`{"text": "...", "now_local": "2026-12-03T15:31", "effort": "low", "categories": [...]}`, או `{"mode": "organize", ...}`.
+`{"text": "...", "now_local": "2026-12-03T15:31", "effort": "low", "categories": [...]}`, או `{"mode": "organize", ...}`,
+או `{"mode": "command", "text": "...", "reminders": [{"title": "...", "due_local": "..."}]}` לפקודות על תזכורות קיימות.
 אפשר לשלוח גם `system` כדי לנסות נוסח חדש של ההוראות לפני שפורסים אותו,
 ו-`"shared": true` (ואופציונלית `"image": {"media_type": "image/png", "data": "<base64>"}`) כדי לבדוק תוכן שמגיע מקיצור הדרך.
 לשיחה שלמה: `"chat": true`, ואופציונלית `chat_system` (נוסח חדש של הוראות השיחה) ו-`"thinking": false`. התשובה מגיעה בזרם, כמו באפליקציה.
