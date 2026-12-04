@@ -254,6 +254,78 @@ export function closeSheet(dialog) {
   if (!document.querySelector("dialog.sheet[open]")) document.documentElement.style.overflow = "";
 }
 
+/**
+ * Replaces a sheet's content. Re-rendering the same screen (same `key`, sheet still
+ * open) keeps the list where it was scrolled to instead of jumping back to the top.
+ */
+export function fillSheet(dialog, key, ...children) {
+  const same = dialog.open && dialog.dataset.screen === String(key);
+  const top = same ? dialog.querySelector(".sheet-body")?.scrollTop || 0 : 0;
+  dialog.dataset.screen = String(key);
+  dialog.replaceChildren(...children);
+  const body = top && dialog.querySelector(".sheet-body");
+  if (body) body.scrollTop = top;
+}
+
+// ------------------------------------------------------------ native pickers
+/** True while a text field has the keyboard or a native picker/menu is open: re-rendering then closes it. */
+export function isEditing() {
+  return Boolean(document.activeElement?.matches?.(
+    "input:not([type=checkbox], [type=radio], [type=button], [type=submit]), textarea, select"));
+}
+
+let pressing = false;
+for (const [type, down] of [["pointerdown", true], ["pointerup", false], ["pointercancel", false]]) {
+  addEventListener(type, () => { pressing = down; }, true);
+}
+/**
+ * Runs `fn` once the tap in progress is over and nothing is being edited. A tap
+ * blurs the focused field before its click lands: re-rendering in between would
+ * swap the tapped button for a new one, and the tap would do nothing.
+ */
+export function whenSettled(fn) {
+  let timer = 0, waits = 0;
+  const onClick = () => { clearTimeout(timer); timer = setTimeout(go, 0); };
+  const go = () => {
+    if (pressing && waits++ < 30) { timer = setTimeout(go, 100); return; }
+    removeEventListener("click", onClick, true);
+    const field = document.activeElement;
+    if (isEditing()) field.addEventListener("blur", () => whenSettled(fn), { once: true });
+    else fn();
+  };
+  addEventListener("click", onClick, true);
+  timer = setTimeout(go, 300);
+}
+
+/**
+ * A native date/time input whose value other parts of the screen depend on.
+ *
+ * iPhone Safari fires input/change while its picker is still open: every time the
+ * wheel stops, and on an empty field as soon as it opens (it fills in "now").
+ * Rebuilding the screen at that moment pulls the input out of the page and iOS
+ * closes the picker in the middle of scrolling. So a pick only goes to `onPick`,
+ * which keeps the value and updates its label in place (returning false ignores
+ * it), and `onDone`, the full re-render, waits until the picker has closed.
+ */
+export function pickerInput(props, { onPick, onDone }) {
+  const input = h("input", { class: "overlay-input", ...props });
+  let picked = false;
+  const settle = () => {
+    if (!picked) return;
+    picked = false;
+    if (onDone) whenSettled(onDone);
+  };
+  const pick = () => {
+    if (onPick(input.value) === false) return;
+    picked = true;
+    if (document.activeElement !== input) settle();
+  };
+  input.addEventListener("input", pick);
+  input.addEventListener("change", pick);
+  input.addEventListener("blur", settle);
+  return input;
+}
+
 /** Wrap a native <select> or <input> in an iOS-style value label it fully covers. */
 export function overlayControl(labelEl, control) {
   control.classList.add("overlay-input");
