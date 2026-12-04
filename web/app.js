@@ -1,8 +1,9 @@
 // נודניק — main app: state, views, sheets.
 import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, newKey, placeUrl, setKey, shareUrl } from "./api.js";
 import {
-  closeSheet, copyText, dayDiff, formatAgo, formatDue, formatTime, formatToday, h, icon, isIOS,
-  isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, presetTime, toast, toLocalInput,
+  closeSheet, copyText, dayDiff, fillSheet, formatAgo, formatDue, formatTime, formatToday, h, icon, isEditing, isIOS,
+  isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, toast,
+  toLocalInput,
 } from "./ui.js";
 import { VoiceInput, voiceAvailable } from "./voice.js";
 import { enablePush, pushStatus, registerServiceWorker, setBadge, syncPush } from "./push.js";
@@ -811,16 +812,24 @@ function switchRow(label, checked, onChange, iconEl) {
   input.addEventListener("change", () => onChange(input.checked));
   return h("label", { class: "row" }, iconEl, h("span", { class: "row-title" }, label), input);
 }
-function timeRow(label, value, onChange) {
-  const input = h("input", { type: "time", value, class: "overlay-input", "aria-label": label });
-  input.addEventListener("change", () => input.value && onChange(input.value));
+/** An hour setting. `toPatch` turns "HH:MM" into the settings change; the page re-renders once the picker closes. */
+function timeRow(label, value, toPatch) {
+  const shown = h("span", {}, value);
+  const input = pickerInput({ type: "time", value, "aria-label": label }, {
+    onPick: (v) => {
+      if (!v) return false;
+      shown.textContent = v;
+      changeSettings(toPatch(v), { rerender: false });
+    },
+    onDone: render,
+  });
   return h("label", { class: "row" }, h("span", { class: "row-title" }, label),
-    h("span", { class: "time-pill" }, value, input));
+    h("span", { class: "time-pill" }, shown, input));
 }
 const settingIcon = (name, color) => h("span", { class: "row-icon", style: { background: color } }, icon(name));
 
 let settingsTimer = 0;
-function changeSettings(patch) {
+function changeSettings(patch, { rerender = true } = {}) {
   const next = { ...S.settings, ...patch };
   for (const k of NESTED) next[k] = { ...S.settings[k], ...(patch[k] || {}) };
   next.escalate = {
@@ -828,7 +837,7 @@ function changeSettings(patch) {
     call: { ...DEFAULT_SETTINGS.escalate.call, ...S.settings.escalate?.call, ...(patch.escalate?.call || {}) },
   };
   S.settings = next;
-  render();
+  if (rerender) render();
   clearTimeout(settingsTimer);
   settingsTimer = setTimeout(async () => {
     try {
@@ -873,17 +882,17 @@ function renderSettings() {
         selectRow("להציק שוב", s.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "לא, פעם אחת מספיק" : nagLabel(n)]),
           (val) => changeSettings({ nag_every_min: Number(val) }), settingIcon("repeat", "var(--c-orange)")),
         switchRow("שעות שקט", s.quiet.enabled, (on) => changeSettings({ quiet: { enabled: on } }), settingIcon("moon", "var(--c-indigo)")),
-        s.quiet.enabled ? timeRow("מ־", s.quiet.from, (val) => changeSettings({ quiet: { from: val } })) : null,
-        s.quiet.enabled ? timeRow("עד", s.quiet.to, (val) => changeSettings({ quiet: { to: val } })) : null),
+        s.quiet.enabled ? timeRow("מ־", s.quiet.from, (val) => ({ quiet: { from: val } })) : null,
+        s.quiet.enabled ? timeRow("עד", s.quiet.to, (val) => ({ quiet: { to: val } })) : null),
       h("p", { class: "list-footer" }, "בשעות השקט ההצקות החוזרות מחכות לבוקר. תזכורת שנקבעה לשעה מסוימת עדיין תגיע בזמן.")),
 
     h("section", { class: "section" },
       h("h3", { class: "list-header" }, "בוקר וערב"),
       h("div", { class: "list" },
         switchRow("תוכנית בוקר", s.summary.enabled, (on) => changeSettings({ summary: { enabled: on } }), settingIcon("sun", "var(--c-yellow)")),
-        s.summary.enabled ? timeRow("בשעה", s.summary.at, (val) => changeSettings({ summary: { at: val } })) : null,
+        s.summary.enabled ? timeRow("בשעה", s.summary.at, (val) => ({ summary: { at: val } })) : null,
         switchRow("סיכום ערב", s.wrap.enabled, (on) => changeSettings({ wrap: { enabled: on } }), settingIcon("moon", "var(--c-purple)")),
-        s.wrap.enabled ? timeRow("בשעה", s.wrap.at, (val) => changeSettings({ wrap: { at: val } })) : null),
+        s.wrap.enabled ? timeRow("בשעה", s.wrap.at, (val) => ({ wrap: { at: val } })) : null),
       h("p", { class: "list-footer" },
         "בבוקר: מה שמחכה היום, ומה שעוד בלי מועד כדי לתת לו זמן. בערב: מה שנשאר פתוח, לסמן מה נעשה ולהעביר את השאר הלאה בהקשה.")),
 
@@ -1094,7 +1103,7 @@ function renderCompose() {
       h("p", { class: "ai-note" }, C.aiNote || "אפשר לשנות הכל לפני השמירה"),
     ].filter(Boolean));
   }
-  d.replaceChildren(head, body);
+  fillSheet(d, reviewing ? "review" : C.phase, head, body);
   syncComposeDone();
 }
 
@@ -1113,19 +1122,24 @@ function proposalRow(it, i) {
   const title = h("input", { class: "proposal-title hand", value: it.title, "aria-label": "כותרת", maxLength: 300 });
   title.addEventListener("input", () => { it.title = title.value; syncComposeDone(); });
 
-  const timeInput = h("input", { type: "datetime-local", class: "overlay-input", "aria-label": "מועד",
-    value: it.due_at ? toLocalInput(new Date(it.due_at)) : "" });
-  timeInput.addEventListener("change", () => {
-    it.due_at = timeInput.value ? new Date(timeInput.value).toISOString() : null;
-    if (it.due_at) it.place = null; // a time replaces a place
-    // The rule's day ("כל יום חמישי", "ב־5 לחודש") follows the new date; a several-day rule stays.
-    const key = repeatKey(it.repeat);
-    if (key && key !== "custom") it.repeat = repeatFromKey(key);
-    renderCompose();
+  const timeText = h("span", {}, it.due_at ? formatDue(it.due_at, now) : "הוספת זמן");
+  const timeInput = pickerInput({ type: "datetime-local", "aria-label": "מועד",
+    value: it.due_at ? toLocalInput(new Date(it.due_at)) : "" }, {
+    onPick: (v) => {
+      it.due_at = v ? new Date(v).toISOString() : null;
+      if (it.due_at) it.place = null; // a time replaces a place
+      // The rule's day ("כל יום חמישי", "ב־5 לחודש") follows the new date; a several-day rule stays.
+      const key = repeatKey(it.repeat);
+      if (key && key !== "custom") it.repeat = repeatFromKey(key);
+      timeText.textContent = it.due_at ? formatDue(it.due_at) : "הוספת זמן";
+      timeChip.classList.toggle("accent", !it.due_at);
+      timeChip.classList.toggle("warn", Boolean(it.due_at) && new Date(it.due_at) <= new Date());
+    },
+    onDone: () => C && renderCompose(),
   });
   const overdue = it.due_at && new Date(it.due_at) <= now;
   const timeChip = h("label", { class: `chip ${it.due_at ? "" : "accent"} ${overdue ? "warn" : ""}` },
-    icon("clock"), h("span", {}, it.due_at ? formatDue(it.due_at, now) : "הוספת זמן"), timeInput);
+    icon("clock"), timeText, timeInput);
 
   // Repeating: a chip with its rule, or a small ghost chip to add one.
   const repSel = h("select", { class: "overlay-input", "aria-label": "חזרה" },
@@ -1206,12 +1220,16 @@ function actionCard(a, i) {
   const r = S.reminders.find((x) => x.id === a.reminder_id);
   let when = null;
   if (a.action === "move") {
-    const input = h("input", { type: "datetime-local", class: "overlay-input", "aria-label": "המועד החדש",
-      value: a.due_at ? toLocalInput(new Date(a.due_at)) : "" });
-    input.addEventListener("change", () => {
-      if (input.value) { a.due_at = new Date(input.value).toISOString(); renderCompose(); }
+    const shown = h("span", {}, formatDue(a.due_at));
+    const input = pickerInput({ type: "datetime-local", "aria-label": "המועד החדש",
+      value: a.due_at ? toLocalInput(new Date(a.due_at)) : "" }, {
+      onPick: (v) => {
+        if (!v) return false;
+        a.due_at = new Date(v).toISOString();
+        shown.textContent = formatDue(a.due_at);
+      },
     });
-    when = h("label", { class: "chip" }, icon("clock"), h("span", {}, formatDue(a.due_at)), input);
+    when = h("label", { class: "chip" }, icon("clock"), shown, input);
   } else if (a.action === "done" && r?.repeat) {
     when = h("span", { class: "chip ghost-text" }, icon("repeat"), "יחזור בפעם הבאה");
   }
@@ -1527,15 +1545,18 @@ function renderDetail() {
   hero.insertBefore(h("div", { class: "hero-title" }, title), hero.querySelector(".hero-status"));
 
   const hasDue = Boolean(D.due_at);
-  const dueInput = h("input", { type: "datetime-local", class: "overlay-input", "aria-label": "תאריך ושעה",
-    value: D.due_at ? toLocalInput(new Date(D.due_at)) : "" });
-  dueInput.addEventListener("change", () => {
-    if (!dueInput.value) return;
-    D.due_at = new Date(dueInput.value).toISOString();
-    // A one-day rule follows the new date (the server re-anchors it); show it plainly until saved.
-    const key = repeatKey(D.repeat);
-    if (key && key !== "custom") D.repeat = repeatFromKey(key);
-    renderDetail();
+  const dueText = h("span", {}, formatDue(D.due_at, now));
+  const dueInput = pickerInput({ type: "datetime-local", "aria-label": "תאריך ושעה",
+    value: D.due_at ? toLocalInput(new Date(D.due_at)) : "" }, {
+    onPick: (v) => {
+      if (!v) return false;
+      D.due_at = new Date(v).toISOString();
+      // A one-day rule follows the new date (the server re-anchors it); show it plainly until saved.
+      const key = repeatKey(D.repeat);
+      if (key && key !== "custom") D.repeat = repeatFromKey(key);
+      dueText.textContent = formatDue(D.due_at);
+    },
+    onDone: () => D && renderDetail(),
   });
 
   const cats = [["", "בלי מגירה"], ...S.categories.map((c) => [c.id, `${c.emoji || ""} ${c.name}`.trim()])];
@@ -1551,7 +1572,7 @@ function renderDetail() {
           renderDetail();
         }, settingIcon("clock", "var(--c-red)")),
         hasDue ? h("label", { class: "row" }, h("span", { class: "row-title" }, "מתי"),
-          h("span", { class: "time-pill" }, formatDue(D.due_at, now), dueInput)) : null,
+          h("span", { class: "time-pill" }, dueText, dueInput)) : null,
         hasDue ? selectRow("חוזר", repeatKey(D.repeat), repeatOptions(D.repeat), (v) => {
           if (v !== "custom") D.repeat = repeatFromKey(v);
           renderDetail();
@@ -1585,7 +1606,7 @@ function renderDetail() {
             "מחיקת הפתק"))),
     h("p", { class: "meta-foot" }, [created, theirs ? `נכתב ${fromP()}` : null,
       { voice: "מהקלטה", share: "מקיצור הדרך באייפון", telegram: "מטלגרם" }[r.source]].filter(Boolean).join(" · ")));
-  d.replaceChildren(head, body);
+  fillSheet(d, D.id, head, body);
 }
 
 // ============================================================ organize sheet
@@ -2913,7 +2934,7 @@ async function refresh() {
     S.placeEvent = st.place_event ?? null;
     S.loaded = true;
     saveCache();
-    if (!document.querySelector("dialog.sheet[open]")) render();
+    if (!document.querySelector("dialog.sheet[open]") && !isEditing()) render();
     updateBadge();
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) { S.joined = false; showView(); return; }
@@ -3015,7 +3036,7 @@ async function boot() {
     ticks++;
     if (document.visibilityState !== "visible") return;
     if (ticks % 4 === 0) refresh();
-    else if (!document.querySelector("dialog.sheet[open]") && !document.querySelector(".rrow-content.dragging")) render();
+    else if (!document.querySelector("dialog.sheet[open]") && !document.querySelector(".rrow-content.dragging") && !isEditing()) render();
   }, 30_000);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
