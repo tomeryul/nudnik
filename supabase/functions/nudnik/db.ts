@@ -18,3 +18,11 @@ export function db(): Sql {
   }) as unknown as Sql;
   return client;
 }
+
+/** Compares a secret someone sent with the real one in the same time whatever they share, so the time tells nothing. */
+export function sameSecret(given: string, secret: string): boolean {
+  const a = new TextEncoder().encode(given), b = new TextEncoder().encode(secret);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < b.length; i++) diff |= (a[i] ?? 0) ^ b[i];
+  return diff === 0;
+}

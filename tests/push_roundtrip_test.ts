@@ -43,6 +43,9 @@ async function api(path: string, method = "GET", body?: unknown) {
   return data;
 }
 
+// Signup is opened for the run, so accounts other tests left behind don't keep this one out.
+const [signupBefore] = await sql`select value from nudnik.config where key = 'signup_mode'`;
+await sql`insert into nudnik.config (key, value) values ('signup_mode', 'open') on conflict (key) do update set value = 'open'`;
 await api("/session", "POST", { tz: "Asia/Jerusalem" });
 await api("/push/subscribe", "POST", {
   subscription: { endpoint: "http://127.0.0.1:8799/push/fake", keys: { p256dh: b64u(uaPub), auth: b64u(authSecret) } },
@@ -78,8 +81,8 @@ async function decrypt(body: Uint8Array) {
   const asKey = await crypto.subtle.importKey("raw", asPub, { name: "ECDH", namedCurve: "P-256" }, false, []);
   const ecdh = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: asKey }, ua.privateKey, 256));
   const hkdf = async (salt: Uint8Array, ikm: Uint8Array, info: Uint8Array, bytes: number) => {
-    const k = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
-    return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info }, k, bytes * 8));
+    const k = await crypto.subtle.importKey("raw", ikm as BufferSource, "HKDF", false, ["deriveBits"]);
+    return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: salt as BufferSource, info: info as BufferSource }, k, bytes * 8));
   };
   const ikm = await hkdf(authSecret, ecdh, cat(enc.encode("WebPush: info\0"), uaPub, asPub), 32);
   const cek = await hkdf(salt, ikm, enc.encode("Content-Encoding: aes128gcm\0"), 16);
@@ -132,6 +135,8 @@ check(bad.status === 401, "tick rejects a wrong secret");
 await api(`/reminders/${rid}`, "DELETE");
 await api("/push/unsubscribe", "POST", { endpoint: "http://127.0.0.1:8799/push/fake" });
 await api("/settings", "PUT", { settings: before });
+if (signupBefore) await sql`update nudnik.config set value = ${signupBefore.value} where key = 'signup_mode'`;
+else await sql`delete from nudnik.config where key = 'signup_mode'`;
 await sql.end();
 await server.shutdown();
 console.log(failures ? `${failures} FAILED` : "all passed");

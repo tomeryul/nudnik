@@ -93,7 +93,7 @@ eq(mean(p, 0, 0, 40, 20).join() + " / " + mean(p, 0, 20, 40, 40).join(), "0,0,0 
 // ---- the share path: a big screenshot goes to Claude smaller, as PNG
 const form = new FormData();
 form.append("token", "nds-x");
-form.append("file", new Blob([await encodePng(big, W, H)], { type: "image/png" }), "Screenshot.png");
+form.append("file", new Blob([await encodePng(big, W, H) as BlobPart], { type: "image/png" }), "Screenshot.png");
 const shared = await readShare(new Request("http://x/share", { method: "POST", body: form }));
 const sent = (await readPicture(decodeBase64(shared.image!.data), shared.image!.media_type))!;
 eq(`${shared.image!.media_type} ${sent.width * sent.height <= MAX_PIXELS}`, "image/png true", "a shared screenshot is shrunk");

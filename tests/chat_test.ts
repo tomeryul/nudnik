@@ -49,7 +49,7 @@ eq(chatFromZip(zipSync({ "a.jpg": new Uint8Array([1, 2, 3]) })), null, "a zip wi
 eq(chatFromZip(enc("PK\x03\x04 not really a zip")), null, "a broken zip");
 const form = new FormData();
 form.set("token", "nds-test");
-form.set("file", new File([zip], "WhatsApp Chat - Noa.zip", { type: "application/zip" }));
+form.set("file", new File([zip as BlobPart], "WhatsApp Chat - Noa.zip", { type: "application/zip" }));
 const shared = await readShare(new Request("http://x/share", { method: "POST", body: form }));
 eq(shared.text, exported, "a shared export zip is read as text");
 eq(shared.problem, null, "with no problem");
