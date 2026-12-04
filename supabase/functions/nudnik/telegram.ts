@@ -11,7 +11,7 @@
 //      that chat to the account (POST /telegram/link makes the code).
 // After that, POST /telegram/webhook gets the button taps and any text sent to
 // the bot, which is saved as a note like the iPhone Shortcut does.
-import type { Sql } from "./db.ts";
+import { sameSecret, type Sql } from "./db.ts";
 import { addDays, localDateStr, partsInTz, zonedToUtc } from "./time.ts";
 import { MAX_PIXELS, shrinkImage } from "./image.ts";
 
@@ -472,7 +472,7 @@ const HOW_TO = "כשמתעלמים מתזכורת היא מגיעה גם לכא�
 export async function handleWebhook(sql: Sql, req: Request, deps: WebhookDeps): Promise<Response> {
   const bot = await loadBot(sql);
   const given = req.headers.get("x-telegram-bot-api-secret-token") ?? "";
-  if (!bot || !given || given !== bot.secret) return new Response("forbidden", { status: 401 });
+  if (!bot || !given || !sameSecret(given, bot.secret)) return new Response("forbidden", { status: 401 });
   let update: any;
   try {
     update = await req.json();

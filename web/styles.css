@@ -130,6 +130,7 @@ body {
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--pen); outline-offset: 2px; }
+dialog.sheet:focus-visible { outline: none; } /* the sheet holds the focus when it opens */
 [hidden] { display: none !important; }
 .sr-only { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 svg.icon { inline-size: 1em; block-size: 1em; flex: none; }
@@ -732,8 +733,9 @@ a.row:active, button.row:active { background: var(--fill); }
 }
 .proposal-main { flex: 1; min-inline-size: 0; }
 .proposal-title {
-  inline-size: 100%; block-size: 40px; border: 0; background: transparent; padding: 0; outline: none;
+  display: block; inline-size: 100%; block-size: 40px; border: 0; background: transparent; padding: 0; outline: none;
   font-size: max(16px, 1.65rem); line-height: 40px; color: var(--ink);
+  resize: none; overflow: hidden; overflow-wrap: anywhere;
 }
 .proposal-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-block-start: 14px; }
 .proposal-x {
@@ -770,7 +772,7 @@ a.row:active, button.row:active { background: var(--fill); }
   inline-size: 100%; border: 0; outline: none; background: transparent; color: var(--ink); padding: 0;
   font-size: max(16px, 1rem);
 }
-.title-input { font-size: max(16px, 1.12rem); font-weight: 700; }
+.title-input { font-size: max(16px, 1.12rem); font-weight: 700; display: block; resize: none; overflow: hidden; overflow-wrap: anywhere; }
 .title-input.hand { font-weight: 400; }
 .notes-input { resize: none; min-block-size: 64px; line-height: 1.4; }
 .title-input::placeholder, .notes-input::placeholder { color: var(--ink-3); }

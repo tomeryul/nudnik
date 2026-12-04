@@ -58,6 +58,9 @@ async function api(path: string, method = "GET", body?: unknown, ok = true) {
 const [{ value: cronSecret }] = await sql`select value from nudnik.config where key = 'cron_secret'`;
 const tick = async () => await (await fetch(API + "/tick", { method: "POST", headers: { "x-cron-secret": cronSecret } })).json();
 
+// Signup is opened for the run, so accounts other tests left behind don't keep this one out.
+const [signupBefore] = await sql`select value from nudnik.config where key = 'signup_mode'`;
+await sql`insert into nudnik.config (key, value) values ('signup_mode', 'open') on conflict (key) do update set value = 'open'`;
 await sql`delete from nudnik.users where id = encode(sha256(${KEY}::bytea), 'hex')`;
 await api("/session", "POST", { tz: "Asia/Jerusalem" });
 const saved = await api("/settings", "PUT", {
@@ -100,6 +103,8 @@ const capped = await api("/call/test", "POST", {}, false);
 check(capped.status === 429 && capped.error === "call_daily_limit", "daily cap");
 
 await sql`delete from nudnik.users where id = encode(sha256(${KEY}::bytea), 'hex')`;
+if (signupBefore) await sql`update nudnik.config set value = ${signupBefore.value} where key = 'signup_mode'`;
+else await sql`delete from nudnik.config where key = 'signup_mode'`;
 await sql.end();
 await fake.shutdown();
 console.log(failures ? `${failures} FAILED` : "all passed");

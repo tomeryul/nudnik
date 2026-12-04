@@ -228,7 +228,8 @@ createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema
   -f supabase/migrations/0006_nudnik_partners.sql -f supabase/migrations/0007_nudnik_escalation.sql \
   -f supabase/migrations/0008_nudnik_ai_usage.sql -f supabase/migrations/0009_nudnik_progress.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
-deno test -A tests/     # בדיקות
+./dev/test.sh          # כל הבדיקות, מול שרת מקומי עם Claude, טלגרם ו-CallMeBot מזויפים (./dev/test.sh repeat_test לבדיקה אחת)
+deno check tests/*.ts   # בדיקת טיפוסים
 NUDNIK_ALLOW_ANY_PUSH_ENDPOINT=1 ./dev/run.sh & deno run -A tests/partner_test.ts   # נודניק לשניים עם שני טלפונים מדומים (מוחק את המשתמשים בבסיס המקומי)
 ```
 

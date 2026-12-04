@@ -29,7 +29,7 @@
 //   POST /place                  iPhone Shortcuts automation: arrived at / left a place (fires waiting reminders)
 //   POST /keychain               no-op target of the "save the personal code" form (iCloud Keychain)
 import { unzipSync } from "npm:fflate@0.8.2";
-import { db, type Sql } from "./db.ts";
+import { db, sameSecret, type Sql } from "./db.ts";
 import {
   AiError, aiConfigured, ALL_NEEDS, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, type CommandAction, costUsd, type ExistingReminder,
   HEADS_UP_EFFORT, type HeadsUpItem, type ImageType, isAssignee, isEffort, isLead, type Lead, leadLocal, leadsThatFit,
@@ -625,8 +625,14 @@ async function applyActions(sql: Sql, user: User, actions: ActionItem[], now: No
   for (const a of actions) {
     try {
       if (a.action === "delete") {
-        const gone = await sql`delete from nudnik.reminders where id = ${a.reminder_id} and user_id = ${user.id} returning id`;
-        if (gone.length) lines.push(`🗑 נמחק: ${a.title}`);
+        const live = await liveMessages(sql, a.reminder_id); // the delete takes them with the reminder
+        const [gone]: any[] = await sql`
+          delete from nudnik.reminders where id = ${a.reminder_id} and user_id = ${user.id} returning id, title`;
+        if (gone) {
+          lines.push(`🗑 נמחק: ${a.title}`);
+          // Its Telegram messages lose their buttons, as when it's deleted in the app.
+          await closeLive(sql, gone, { deleted: true }, live).catch((e) => console.error("telegram close", e));
+        }
       } else if (a.action === "done") {
         const { next } = await updateReminder(sql, user, a.reminder_id, { done: true });
         const again = next?.due_at ? ` (הפעם הבאה ${whenText(localOf(next.due_at, user.tz), now)})` : "";
@@ -1914,9 +1920,10 @@ async function routeTelegram(sql: Sql, req: Request, user: User, what: string) {
 
 /** A note sent to the bot: read and saved like a shared one; the answer is the bot's reply. */
 async function telegramNote(sql: Sql, userId: string, text: string, image: { media_type: string; data: string } | null) {
+  // All of the account, the pair included: "תזכיר לדקל…" sent to the bot goes to the partner too.
   const [u] = await sql`
     update nudnik.users set last_seen_at = now() where id = ${userId}
-    returning id, tz, settings, ai_day::text, ai_calls`;
+    returning ${USER_COLS(sql)}`;
   if (!u) return "החשבון לא נמצא.";
   const user: User = { ...(u as any), settings: mergeSettings(u.settings) };
   const share: SharedInput = { token: "", text, image: image as SharedImage | null, problem: null };
@@ -2435,7 +2442,7 @@ async function sendWraps(sql: Sql, now: Date, rest: Map<string, Date | null>) {
 async function requireCronSecret(sql: Sql, req: Request) {
   const [row] = await sql`select value from nudnik.config where key = 'cron_secret'`;
   const given = req.headers.get("x-cron-secret") ?? "";
-  if (!row || given.length < 32 || given !== row.value) throw new HttpError(401, "bad_secret");
+  if (!row || given.length < 32 || !sameSecret(given, row.value)) throw new HttpError(401, "bad_secret");
 }
 
 // Runs the parser or the organizer on sample input, without an account, so the

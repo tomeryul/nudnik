@@ -2,7 +2,7 @@
 import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, newKey, placeUrl, setKey, shareUrl } from "./api.js";
 import {
   closeSheet, copyText, dayDiff, fillSheet, formatAgo, formatDue, formatTime, formatToday, h, icon, isEditing, isIOS,
-  isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, toast,
+  growing, isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, toast,
   toLocalInput,
 } from "./ui.js";
 import { VoiceInput, voiceAvailable } from "./voice.js";
@@ -541,19 +541,28 @@ async function deleteReminder(id, rowEl) {
   }
 }
 
-function snoozeMenu(anchor, id, after) {
+/** The snooze choices for a reminder. `first` runs before the snooze (a sheet closes and saves its edits). */
+function snoozeMenu(anchor, id, first) {
   const at = (d) => ({ snooze_until: d.toISOString() });
+  const go = (patch, label) => async () => { await first?.(); snooze(id, patch, label); };
   const r = S.reminders.find((x) => x.id === id);
   const skip = r?.repeat
-    ? [{ label: "לדלג לפעם הבאה", icon: "repeat", run: () => { snooze(id, { skip: true }, "יחזור בפעם הבאה"); after?.(); } }]
+    ? [{ label: "לדלג לפעם הבאה", icon: "repeat", run: go({ skip: true }, "יחזור בפעם הבאה") }]
     : [];
+  // The times as they are when the menu opens: "this evening" only before 19:00, and
+  // after midnight the next 09:00 is this morning, not tomorrow's.
+  const now = new Date();
+  const evening = now.getHours() < 19 ? presetTime("evening", now) : null;
+  const morning = presetTime("tomorrow", now);
+  if (now.getHours() < 5) morning.setDate(morning.getDate() - 1);
+  const morningLabel = now.getHours() < 5 ? "הבוקר ב־09:00" : "מחר ב־09:00";
   openMenu(anchor, [...skip,
-    { label: "עוד 10 דקות", icon: "clock", run: () => { snooze(id, { snooze_min: 10 }, "בעוד 10 דקות"); after?.(); } },
-    { label: "עוד 30 דקות", icon: "clock", run: () => { snooze(id, { snooze_min: 30 }, "בעוד חצי שעה"); after?.(); } },
-    { label: "עוד שעה", icon: "clock", run: () => { snooze(id, { snooze_min: 60 }, "בעוד שעה"); after?.(); } },
-    { label: "הערב ב־19:00", icon: "moon", run: () => { snooze(id, at(presetTime("evening")), `ב־${formatDue(presetTime("evening").toISOString())}`); after?.(); } },
-    { label: "מחר ב־09:00", icon: "sun", run: () => { snooze(id, at(presetTime("tomorrow")), "מחר ב־09:00"); after?.(); } },
-  ]);
+    { label: "עוד 10 דקות", icon: "clock", run: go({ snooze_min: 10 }, "בעוד 10 דקות") },
+    { label: "עוד 30 דקות", icon: "clock", run: go({ snooze_min: 30 }, "בעוד חצי שעה") },
+    { label: "עוד שעה", icon: "clock", run: go({ snooze_min: 60 }, "בעוד שעה") },
+    evening ? { label: "הערב ב־19:00", icon: "moon", run: go(at(evening), "הערב ב־19:00") } : null,
+    { label: morningLabel, icon: "sun", run: go(at(morning), morningLabel) },
+  ].filter(Boolean));
 }
 
 // ============================================================ home: the fridge and the notebook
@@ -891,6 +900,11 @@ function timeRow(label, value, toPatch) {
 const settingIcon = (name, color) => h("span", { class: "row-icon", style: { background: color } }, icon(name));
 
 let settingsTimer = 0;
+// Bumped on every change made here. A save's answer is kept only when no newer change
+// came after it; otherwise it would put back a switch that was just flipped.
+let settingsSeq = 0;
+let settingsSaved = 0; // the last change the server has
+const settingsPending = () => settingsSaved !== settingsSeq;
 function changeSettings(patch, { rerender = true } = {}) {
   const next = { ...S.settings, ...patch };
   for (const k of NESTED) next[k] = { ...S.settings[k], ...(patch[k] || {}) };
@@ -899,14 +913,21 @@ function changeSettings(patch, { rerender = true } = {}) {
     call: { ...DEFAULT_SETTINGS.escalate.call, ...S.settings.escalate?.call, ...(patch.escalate?.call || {}) },
   };
   S.settings = next;
+  saveCache();
   if (rerender) render();
+  const seq = ++settingsSeq;
   clearTimeout(settingsTimer);
   settingsTimer = setTimeout(async () => {
     try {
       const res = await api.saveSettings(S.settings, S.tz);
+      if (seq !== settingsSeq) return; // a newer change is on its way: its answer is the one to keep
+      settingsSaved = seq;
       S.settings = withDefaults(res.settings);
       saveCache();
-    } catch (e) { toast(errorText(e)); }
+    } catch (e) {
+      if (seq === settingsSeq) settingsSaved = seq; // the next refresh brings back what the server has
+      toast(errorText(e));
+    }
   }, 400);
 }
 
@@ -1136,6 +1157,16 @@ async function onTestPush() {
 
 // ============================================================ compose sheet
 let C = null;
+// The note being written is kept on the phone too: iPhone often closes a Home Screen
+// app in the background, and "הטיוטה נשמרה" should still be true when it opens again.
+const DRAFT = "nudnik.draft";
+function keepDraft() {
+  try {
+    if (C?.text?.trim() && C.phase !== "saving") localStorage.setItem(DRAFT, C.text);
+    else localStorage.removeItem(DRAFT);
+  } catch { /* storage blocked */ }
+}
+const savedDraft = () => { try { return localStorage.getItem(DRAFT) || ""; } catch { return ""; } };
 function freshCompose() {
   return {
     phase: "input", text: "", items: [], actions: [], source: "text", aiNote: null, voice: null, base: "", chat: false, fallback: false,
@@ -1155,7 +1186,8 @@ function looksLikeChat(text) {
   return lines.length >= 15 && text.length >= 500;
 }
 function openCompose({ focus = false } = {}) {
-  if (!C || C.phase === "saving") C = freshCompose();
+  if (!C) C = { ...freshCompose(), text: savedDraft() };
+  else if (C.phase === "saving") C = freshCompose();
   if (C.phase === "listening") C.phase = "input";
   renderCompose();
   openSheet($("#sheet-compose"));
@@ -1172,6 +1204,7 @@ function closeCompose() {
   closeSheet($("#sheet-compose"));
   if (C && (C.text.trim() || C.items.length || C.actions.length) && C.phase !== "saving") toast("הטיוטה נשמרה");
   else C = null;
+  keepDraft();
 }
 
 const EXAMPLES = [
@@ -1202,7 +1235,7 @@ function renderCompose() {
       class: "compose-text hand", id: "compose-text", placeholder: "מה צריך לזכור?", rows: 4,
       "aria-label": "מה צריך לזכור", value: C.text, readOnly: C.phase === "thinking" || C.phase === "transcribing",
     });
-    ta.addEventListener("input", () => { C.text = ta.value; syncComposeDone(); });
+    ta.addEventListener("input", () => { C.text = ta.value; syncComposeDone(); keepDraft(); });
     ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitCompose(); });
     const canVoice = voiceAvailable({ serverStt: S.config?.stt });
     const listening = C.phase === "listening";
@@ -1262,7 +1295,7 @@ function syncComposeDone() {
 
 function proposalRow(it, i) {
   const now = new Date();
-  const title = h("input", { class: "proposal-title hand", value: it.title, "aria-label": "כותרת", maxLength: 300 });
+  const title = growing(h("textarea", { class: "proposal-title hand", value: it.title, "aria-label": "כותרת", maxLength: 300 }), { oneLine: true });
   title.addEventListener("input", () => { it.title = title.value; syncComposeDone(); });
 
   const timeText = h("span", {}, it.due_at ? formatDue(it.due_at, now) : "הוספת זמן");
@@ -1497,6 +1530,7 @@ async function submitCompose() {
       saveCache();
       const msg = parts.join(" · ") || "נשמר";
       C = null;
+      keepDraft(); // saved: no draft left
       closeSheet($("#sheet-compose"));
       render();
       updateBadge();
@@ -1521,6 +1555,7 @@ async function toggleMic() {
       if (voice.mode !== "live" && text) C.text = `${C.base} ${text}`.trim();
       if (text) C.source = "voice";
       C.phase = "input";
+      keepDraft();
       renderCompose();
       if (C.text.trim()) submitCompose();
     } catch (e) {
@@ -1560,6 +1595,7 @@ let D = null;
 function openDetail(id) {
   const r = S.reminders.find((x) => x.id === id);
   if (!r) { toast("התזכורת לא נמצאה"); return; }
+  if (D && D.id !== id) saveDetail({ quiet: true }); // another note was open (a notification's link): keep its edits
   D = {
     id, title: r.title, notes: r.notes || "", due_at: r.due_at, category_id: r.category_id || "",
     nag_every_min: r.nag_every_min, priority: r.priority, who: r.who || "me",
@@ -1614,11 +1650,25 @@ function detailDirty() {
   if (D.due_at && D.heads_up !== headsUpValue(r)) patch.heads_up = D.heads_up;
   return patch;
 }
-async function saveDetail() {
+/**
+ * Closes the note and saves what was changed in it, however it's closed: ✓, ✕, a
+ * swipe down, a tap outside, or one of its buttons (בוצע, אחר כך…), which then act
+ * on the saved note. On a phone a swipe that throws an edit away is easy to do and
+ * hard to notice. `quiet`: no "נשמר" toast, since the button's own toast follows.
+ */
+async function saveDetail({ quiet = false } = {}) {
+  if (!D) return;
   const patch = detailDirty();
   const id = D.id;
-  closeSheet($("#sheet-detail"));
   D = null;
+  closeSheet($("#sheet-detail"));
+  // The list shows the edit at once (and a note opened again right away has it).
+  const r0 = S.reminders.find((x) => x.id === id);
+  const prev = r0 ? { ...r0 } : null;
+  if (r0) for (const k of ["title", "notes", "due_at", "category_id", "nag_every_min", "priority", "repeat", "place", "who"]) {
+    if (k in patch) r0[k] = patch[k];
+  }
+  render();
   if (!Object.keys(patch).length) return;
   try {
     const res = await api.updateReminder(id, patch);
@@ -1626,26 +1676,30 @@ async function saveDetail() {
     saveCache();
     render();
     updateBadge();
+    if (quiet) return;
     const r = res.reminder;
     toast(!patch.who ? "נשמר"
       : r.who === "both" ? `נשמר. עכשיו ביחד עם ${partnerName()}`
       : r.who === "partner" ? (isMine(r) ? `נשמר ועבר ${toP()}` : `הוחזר ${toP()}`)
       : "נשמר. עכשיו אצלך");
-  } catch (e) { toast(errorText(e)); }
+  } catch (e) {
+    if (r0 && prev) { Object.assign(r0, prev); render(); }
+    toast(errorText(e));
+  }
 }
 
 function renderDetail() {
   const d = $("#sheet-detail");
   const r = S.reminders.find((x) => x.id === D.id);
-  if (!r) { closeSheet(d); return; }
+  if (!r) { D = null; closeSheet(d); return; }
   const now = new Date();
   const overdue = isOverdue(r, now);
   const head = h("div", { class: "sheet-head" },
     h("div", { class: "sheet-grabber" }),
     h("div", { class: "sheet-bar" },
-      h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: () => { closeSheet(d); D = null; } }, icon("xmark")),
+      h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: () => saveDetail() }, icon("xmark")),
       h("h2", {}, "פתק"),
-      h("button", { class: "circle-btn primary", "aria-label": "שמירה", onclick: saveDetail }, icon("check"))));
+      h("button", { class: "circle-btn primary", "aria-label": "שמירה", onclick: () => saveDetail() }, icon("check"))));
 
   const theirs = !isMine(r);
   const whose = r.who === "both" ? h("span", { class: "who-tag" }, icon("people"), `ביחד עם ${partnerName()}`)
@@ -1658,7 +1712,7 @@ function renderDetail() {
       whose ? h("div", { class: "hero-cat" }, whose) : null,
       h("div", { class: "hero-status hand ok" }, `הושלם ${formatDue(r.done_at, now)}${r.done_by === "partner" ? ` · על ידי ${partnerName()}` : ""}`),
       h("div", { class: "hero-actions", style: { gridTemplateColumns: "1fr" } },
-        h("button", { class: "btn btn-gray", onclick: () => { closeSheet(d); setDone(r.id, false); } }, "להחזיר לרשימה")));
+        h("button", { class: "btn btn-gray", onclick: async () => { const id = r.id; await saveDetail({ quiet: true }); setDone(id, false); } }, "להחזיר לרשימה")));
   } else {
     const next = r.next_nag_at ? new Date(r.next_nag_at) : null;
     const nagged = r.who === "partner" && isMine(r) ? `הזכרתי ${toP()}` : "נדנדתי";
@@ -1667,7 +1721,7 @@ function renderDetail() {
       next && next > now ? `ההצקה הבאה ${formatDue(r.next_nag_at, now)}` : null,
     ].filter(Boolean).join(" · ");
     const snoozeBtn = h("button", { class: "btn btn-tinted" }, icon("clock"), "אחר כך");
-    snoozeBtn.addEventListener("click", () => snoozeMenu(snoozeBtn, r.id, () => { closeSheet(d); D = null; }));
+    snoozeBtn.addEventListener("click", () => snoozeMenu(snoozeBtn, r.id, () => saveDetail({ quiet: true })));
     const rc = catById(r.category_id);
     hero = h("div", { class: `hero tone-${overdue ? "yellow" : theirs ? "pink" : toneOf(rc)}` },
       rc || whose ? h("div", { class: "hero-cat" }, rc ? catTag(rc) : null, rc && whose ? " · " : null, whose) : null,
@@ -1679,15 +1733,15 @@ function renderDetail() {
       r.progress ? h("div", { class: "progress-last" }, icon("pencil"), h("span", {}, r.progress),
         r.progress_at ? h("span", { class: "progress-ago" }, ` · ${agoText(r.progress_at, now)}`) : null) : null,
       h("div", { class: "hero-actions" },
-        h("button", { class: "btn btn-success", onclick: () => { closeSheet(d); D = null; setDone(r.id, true); } }, icon("check"), "בוצע"),
+        h("button", { class: "btn btn-success", onclick: async () => { const id = r.id; await saveDetail({ quiet: true }); setDone(id, true); } }, icon("check"), "בוצע"),
         snoozeBtn,
-        h("button", { class: "btn btn-tinted hero-progress", onclick: () => { const id = r.id; closeSheet(d); D = null; openProgress(id); } },
+        h("button", { class: "btn btn-tinted hero-progress", onclick: async () => { const id = r.id; await saveDetail({ quiet: true }); openProgress(id); } },
           icon("send"), "מה התקדם?")));
   }
 
-  const title = h("input", { class: "title-input hand", value: D.title, "aria-label": "כותרת", maxLength: 300 });
+  const title = growing(h("textarea", { class: "title-input hand", value: D.title, "aria-label": "כותרת", maxLength: 300 }), { oneLine: true });
   title.addEventListener("input", () => { D.title = title.value; });
-  const notes = h("textarea", { class: "notes-input", value: D.notes, placeholder: "הערות", "aria-label": "הערות", rows: 2 });
+  const notes = growing(h("textarea", { class: "notes-input", value: D.notes, placeholder: "הערות", "aria-label": "הערות", rows: 2 }));
   notes.addEventListener("input", () => { D.notes = notes.value; });
   hero.insertBefore(h("div", { class: "hero-title" }, title), hero.querySelector(".hero-status"));
 
@@ -1747,9 +1801,9 @@ function renderDetail() {
     h("section", { class: "section" },
       h("div", { class: "list" },
         theirs
-          ? h("button", { class: "row action destructive", onclick: () => { const id = D.id; closeSheet(d); D = null; handOver(id, "partner"); } },
+          ? h("button", { class: "row action destructive", onclick: async () => { const id = D.id; await saveDetail({ quiet: true }); handOver(id, "partner"); } },
             `להחזיר ${toP()}`)
-          : h("button", { class: "row action destructive", onclick: () => { const id = D.id; closeSheet(d); D = null; deleteReminder(id); } },
+          : h("button", { class: "row action destructive", onclick: () => { const id = D.id; D = null; closeSheet(d); deleteReminder(id); } },
             "מחיקת הפתק"))),
     h("p", { class: "meta-foot" }, [created, theirs ? `נכתב ${fromP()}` : null,
       { voice: "מהקלטה", share: "מקיצור הדרך באייפון", telegram: "מטלגרם" }[r.source]].filter(Boolean).join(" · ")));
@@ -2025,7 +2079,7 @@ function renderCategoryEditor() {
   const save = h("button", { class: "circle-btn primary", "aria-label": "שמירה", disabled: !E.name.trim(), onclick: saveCategory }, icon("check"));
   const name = h("input", { class: "title-input", value: E.name, placeholder: "שם המגירה", "aria-label": "שם", maxLength: 40 });
   name.addEventListener("input", () => { E.name = name.value; save.disabled = !E.name.trim(); });
-  const emoji = h("input", { class: "emoji-input", value: E.emoji, "aria-label": "סמל", maxLength: 8 });
+  const emoji = h("input", { class: "emoji-input", value: E.emoji, "aria-label": "סמל", maxLength: 16 }); // a family or flag emoji is up to 11 code units
   emoji.addEventListener("input", () => { E.emoji = emoji.value.trim(); d.querySelector(".cat-preview .cat-badge").textContent = E.emoji || "📌"; });
   d.replaceChildren(
     h("div", { class: "sheet-head" },
@@ -2398,13 +2452,15 @@ function todaySlot(now = new Date()) {
 }
 
 async function triageAct(r, act, rowEl) {
+  // "Today" is the slot the chip showed; by the tap it may be too late for one.
+  const at = act === "today" ? todaySlot() : ["tomorrow", "week"].includes(act) ? laterDay(r, act === "week" ? 7 : 1) : null;
+  if (act === "today" && !at) { toast("מאוחר מדי להיום. אפשר מחר"); renderTriage(); return; }
   rowEl?.classList.add("leaving");
   T.ids = T.ids.filter((x) => x !== r.id);
   setTimeout(() => T && renderTriage(), 300);
   if (act === "done") return setDone(r.id, true);
   if (act === "delete") return deleteReminder(r.id);
   if (act === "skip") return snooze(r.id, { skip: true }, "יחזור בפעם הבאה");
-  const at = act === "today" ? todaySlot() : laterDay(r, act === "week" ? 7 : 1);
   const label = act === "today" ? `היום ב־${formatTime(at)}` : act === "week" ? "בעוד שבוע" : "מחר";
   try {
     const res = await api.updateReminder(r.id, { due_at: at.toISOString() });
@@ -3223,6 +3279,8 @@ function syncHero() {
 // ============================================================ deep links from notifications
 function handleDeepLink(href = location.href) {
   const u = new URL(href, location.href);
+  // A notification tapped while a note is open in the app: that note keeps its edits.
+  if (D && ["r", "plan", "wrap", "shared"].some((k) => u.searchParams.has(k))) saveDetail({ quiet: true });
   if (u.searchParams.get("shared")) {
     history.replaceState(null, "", location.pathname);
     navigate(() => { S.tab = "cats"; S.catId = "partner"; });
@@ -3250,7 +3308,7 @@ async function refresh() {
     const st = await api.state();
     S.categories = st.categories;
     S.reminders = st.reminders;
-    S.settings = withDefaults(st.settings);
+    if (!settingsPending()) S.settings = withDefaults(st.settings); // not while a change is being saved
     S.share = st.share ?? null;
     S.telegram = st.telegram ?? null;
     S.me = st.me || S.me;
@@ -3323,7 +3381,7 @@ async function boot() {
   $("#write-btn").addEventListener("click", () => openCompose({ focus: true }));
   $("#mic-btn").addEventListener("click", openComposeVoice);
   makeSheet($("#sheet-compose"), { onRequestClose: closeCompose });
-  makeSheet($("#sheet-detail"), { onRequestClose: () => { closeSheet($("#sheet-detail")); D = null; } });
+  makeSheet($("#sheet-detail"), { onRequestClose: () => saveDetail() });
   makeSheet($("#sheet-progress"), { onRequestClose: closeProgress });
   makeSheet($("#sheet-organize"), { onRequestClose: () => { O = null; closeSheet($("#sheet-organize")); } });
   makeSheet($("#sheet-category"));
@@ -3365,6 +3423,9 @@ async function boot() {
     if (ticks % 4 === 0) refresh();
     else if (!document.querySelector("dialog.sheet[open]") && !document.querySelector(".rrow-content.dragging") && !isEditing()) render();
   }, 30_000);
+  addEventListener("sheets-closed", () => {
+    if (!document.querySelector("dialog.sheet[open]") && !isEditing()) render();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       refresh();

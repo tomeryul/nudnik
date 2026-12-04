@@ -61,13 +61,16 @@ export class VoiceInput {
       this.finalText = "";
       this.wanted = true;
       this.cancelled = false;
-      let started = false;
+      let started = false, gaveUp = false;
       const make = () => {
         const rec = new SR();
         rec.lang = this.lang;
         rec.continuous = true;
         rec.interimResults = true;
-        rec.onstart = () => { if (!started) { started = true; resolve(); } };
+        rec.onstart = () => {
+          if (gaveUp) { try { rec.abort(); } catch { /* ignore */ } return; }
+          if (!started) { started = true; resolve(); }
+        };
         rec.onresult = (e) => {
           let interim = "";
           for (let i = e.resultIndex; i < e.results.length; i++) {
@@ -96,7 +99,16 @@ export class VoiceInput {
       } catch (e) {
         reject(String(e));
       }
-      setTimeout(() => { if (!started) reject("timeout"); }, 4000);
+      // The first time, iPhone asks for the mic and for speech recognition: give that
+      // time. If it still hasn't started, stop it for good, or it would start later
+      // and keep listening (and restarting) in the background.
+      setTimeout(() => {
+        if (started) return;
+        gaveUp = true;
+        this.wanted = false;
+        try { this.rec?.abort(); } catch { /* ignore */ }
+        reject("timeout");
+      }, 10_000);
     });
   }
 

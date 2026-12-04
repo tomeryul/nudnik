@@ -41,7 +41,7 @@ check(msg.reply_markup.inline_keyboard.flat().every((b: any) => !b.callback_data
 check((msg.reply_markup.inline_keyboard.at(-1)![0] as any).url === `https://x.github.io/nudnik/?r=${id}`, "open-in-app link");
 check(closedMessage("א", null, { until: new Date("2026-12-04T07:00:00Z"), tz }, now).text.endsWith("נדחה למחר ב-09:00"), "snoozed text");
 const s = (after: number, only_high = false, enabled = true) =>
-  ({ nag_every_min: 10, quiet: { enabled: false, from: "22:30", to: "07:30" }, summary: { enabled: false, at: "08:00" }, escalate: { enabled, after, only_high } });
+  ({ nag_every_min: 10, quiet: { enabled: false, from: "22:30", to: "07:30" }, summary: { enabled: false, at: "08:00" }, escalate: { enabled, after, only_high } }) as unknown as Parameters<typeof shouldEscalate>[1];
 check(!shouldEscalate({ link_chat: CHAT, priority: "normal", ignored_nags: 1 }, s(2)), "not yet after 1 ignored");
 check(shouldEscalate({ link_chat: CHAT, priority: "normal", ignored_nags: 2 }, s(2)), "escalates after 2 ignored");
 check(!shouldEscalate({ link_chat: CHAT, priority: "normal", ignored_nags: 5 }, s(2, true)), "only urgent ones when asked");
@@ -89,7 +89,10 @@ async function hook(update: unknown, header = secret) {
   return res.status;
 }
 
-// A clean slate for this account and the bot settings.
+// A clean slate for this account and the bot settings. Signup is opened for the run,
+// so accounts other tests left behind don't keep this one out.
+const [signupBefore] = await sql`select value from nudnik.config where key = 'signup_mode'`;
+await sql`insert into nudnik.config (key, value) values ('signup_mode', 'open') on conflict (key) do update set value = 'open'`;
 await sql`delete from nudnik.config where key like 'telegram_%'`;
 await sql`delete from nudnik.users where id = encode(sha256(${KEY}::bytea), 'hex')`;
 await api("/session", "POST", { tz });
@@ -198,6 +201,15 @@ const saved = await sql`select title, source from nudnik.reminders where user_id
 check(saved.length >= 1, "a note sent to the bot becomes a reminder", saved);
 check(/נשמר בנודניק/.test(sentTo("sendMessage").at(-1)?.body.text ?? ""), "the bot answers what was saved", sentTo("sendMessage").at(-1)?.body);
 
+// 9b. "תמחק…" sent to the bot deletes the reminder, and its live Telegram message goes too.
+const trash = (await api("/reminders", "POST", { items: [{ title: "להוציא את הזבל", due_at: new Date(Date.now() - 60_000).toISOString() }] })).reminders[0].id;
+await sql`update nudnik.reminders set ignored_nags = 2, next_nag_at = now() - interval '1 second' where id = ${trash}`;
+await tick();
+const trashMsg = nextMessageId;
+await hook({ update_id: 71, message: { message_id: 12, chat: { id: CHAT, type: "private" }, text: "תמחק את הזבל" } });
+check((await sql`select 1 from nudnik.reminders where id = ${trash}`).length === 0, "a delete sent to the bot deletes the reminder");
+check(sentTo("deleteMessage").at(-1)?.body.message_id === trashMsg, "…and its escalated Telegram message", sentTo("deleteMessage").at(-1)?.body);
+
 // 10. /list shows what's open.
 await api("/reminders", "POST", { items: [{ title: "באיחור", due_at: new Date(Date.now() - 3600_000).toISOString() }] });
 const beforeList = sentTo("sendMessage").length;
@@ -223,6 +235,8 @@ check((await api("/state")).telegram.bot === null && sentTo("deleteWebhook").len
 
 // Clean up.
 await sql`delete from nudnik.users where id = ${userId}`;
+if (signupBefore) await sql`update nudnik.config set value = ${signupBefore.value} where key = 'signup_mode'`;
+else await sql`delete from nudnik.config where key = 'signup_mode'`;
 await sql.end();
 await tg.shutdown();
 console.log(failures ? `${failures} FAILED` : "all passed");
