@@ -30,11 +30,11 @@
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, type Sql } from "./db.ts";
 import {
-  AiError, aiConfigured, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, type CommandAction, costUsd, type ExistingReminder,
+  AiError, aiConfigured, ALL_NEEDS, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, type CommandAction, costUsd, type ExistingReminder,
   HEADS_UP_EFFORT, type HeadsUpItem, type ImageType, isAssignee, isEffort, isLead, type Lead, leadLocal, leadsThatFit,
   looksLikeCommand, type Meter, MODEL, NAG_CHOICES, noteForModel, type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT,
-  type ParsedReminder, parseNote, type PartnerNames, planHeadsUps, type OrganizePlan, type Place, PLACES, priceCard,
-  readCommands, type SharedImage,
+  type ParsedReminder, parseNote, PARSE_THINKING, type PartnerNames, planHeadsUps, type OrganizePlan, type Place, PLACES, priceCard,
+  readCommands, remindersMentioned, type SharedImage,
 } from "./ai.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
 import { asRepeat, latestDue, makeRepeat, nextLocal, type Repeat } from "./repeat.ts";
@@ -600,7 +600,8 @@ async function commandsIn(
   now: NowInfo,
 ): Promise<{ actions: ActionItem[]; rest: string | null }> {
   if (!looksLikeCommand(text)) return { actions: [], rest: text };
-  const open = await openForCommands(sql, user);
+  // Only reminders that share a word with the message; none → a plain note, no extra call.
+  const open = remindersMentioned(text, await openForCommands(sql, user)).slice(0, 30);
   if (!open.length) return { actions: [], rest: text };
   const { actions, new_note } = await readCommands(text, now, open, { meter: meter(sql, user.id, "command") });
   const byId = new Map(open.map((r) => [r.id, r]));
@@ -2314,7 +2315,10 @@ async function routeAiCheck(sql: Sql, req: Request) {
   const started = Date.now();
   const meta = {
     model: MODEL,
-    defaults: { parse: PARSE_EFFORT, chat: CHAT_EFFORT, chat_thinking: CHAT_THINKING, organize: ORGANIZE_EFFORT, heads_up: HEADS_UP_EFFORT },
+    defaults: {
+      parse: PARSE_EFFORT, parse_thinking: PARSE_THINKING !== false, chat: CHAT_EFFORT, chat_thinking: CHAT_THINKING,
+      organize: ORGANIZE_EFFORT, heads_up: HEADS_UP_EFFORT,
+    },
   };
   if (b.mode === "command") {
     // { text, reminders: [{ title, due_local?, overdue?, repeat? }], now_local? }
@@ -2329,7 +2333,9 @@ async function routeAiCheck(sql: Sql, req: Request) {
     }));
     const text = str(b.text, 600) ?? "";
     const out = await readCommands(text, now, reminders, { effort, system, meter: meter(sql, null, "check") });
-    return json({ ...meta, now: now.local, hinted: looksLikeCommand(text), ms: Date.now() - started, ...out });
+    // hinted + mentioned: whether the app would call the reader for this message at all (see commandsIn).
+    const mentioned = remindersMentioned(text, reminders).length;
+    return json({ ...meta, now: now.local, hinted: looksLikeCommand(text), mentioned, ms: Date.now() - started, ...out });
   }
   if (b.mode === "heads_up") {
     const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
@@ -2372,9 +2378,11 @@ async function routeAiCheck(sql: Sql, req: Request) {
   // נודניק לשניים: {"partner": {"me": "תומר", "partner": "דקל"}}, and optionally a new "partner_system" to try.
   const partner = str(b.partner?.partner, 30) ? { me: str(b.partner?.me, 30), partner: str(b.partner.partner, 30)! } : undefined;
   const partnerSystem = str(b.partner_system, 40000) ?? undefined;
+  // "needs": "all" sends every optional rule, whatever the note says (to compare with the per-note choice).
+  const needs = b.needs === "all" ? ALL_NEEDS : undefined;
   const run = async () => {
     const out = await parseNote(text, now, categories, {
-      effort, system, shared: b.shared === true, image, chat, chatSystem, thinking, partner, partnerSystem,
+      effort, system, shared: b.shared === true, image, chat, chatSystem, thinking, partner, partnerSystem, needs,
       meter: meter(sql, null, "check"),
     });
     return { ...meta, now: now.local, chat, cut: note.cut, ms: Date.now() - started, ...out };
