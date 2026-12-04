@@ -86,10 +86,12 @@
   --paper-dim: none;
 }
 @media (min-width: 414px) { :root { --margin: 20px; } }
-@media (prefers-color-scheme: dark) {
-  /* paper notes under a desk lamp: same colours, a little dimmer */
-  :root { --paper-dim: brightness(.84) saturate(.92); }
-}
+/* Settings → מראה can pin light or dark (theme.js sets data-theme); without it, follow the iPhone. */
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+/* paper notes under a desk lamp: same colours, a little dimmer */
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --paper-dim: brightness(.84) saturate(.92); } }
+:root[data-theme="dark"] { --paper-dim: brightness(.84) saturate(.92); }
 @media (prefers-contrast: more) {
   :root {
     --ink-2: light-dark(#4D4438, #D6CDBD);
@@ -511,7 +513,8 @@ svg.icon { inline-size: 1em; block-size: 1em; flex: none; }
   inline-size: 30px; block-size: 30px; border-radius: 50%; display: grid; place-items: center;
   color: #fff; flex: none; font-size: 16px;
 }
-@media (prefers-color-scheme: dark) { .row-icon { color: #1B1813; } }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .row-icon { color: #1B1813; } }
+:root[data-theme="dark"] .row-icon { color: #1B1813; }
 a.row:active, button.row:active { background: var(--fill); }
 .row.action { color: var(--pen); font-weight: 700; justify-content: flex-start; }
 .row.action.destructive { color: var(--red); justify-content: center; }
@@ -554,6 +557,54 @@ a.row:active, button.row:active { background: var(--fill); }
 .switch:active::before { inline-size: 33px; }
 .switch:checked:active::before { transform: translateX(14px); }
 [dir="rtl"] .switch:checked:active::before { transform: translateX(-14px); }
+
+/* ------------------------------------------------------------ appearance: light and dark, side by side */
+.theme-picker { display: flex; justify-content: center; gap: clamp(40px, 16vw, 72px); padding: 20px 16px 16px; }
+.theme-option {
+  display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 0;
+  border: 0; background: none; color: var(--ink); font-size: .94rem; font-weight: 600;
+  -webkit-user-select: none; user-select: none;
+}
+.theme-option:focus-visible { outline: none; }
+.theme-option:focus-visible .theme-shot { outline: 2px solid var(--pen); outline-offset: 3px; }
+/* a little phone with the app on it, always in its own colours */
+.theme-shot {
+  display: flex; flex-direction: column; gap: 6px;
+  inline-size: 76px; block-size: 154px; padding: 16px 7px 8px; border-radius: 14px; overflow: hidden;
+  background: var(--desk); color: var(--ink);
+  box-shadow: 0 0 0 1px light-dark(rgba(60, 40, 20, .16), rgba(255, 240, 220, .14)), 0 8px 16px -10px rgba(0, 0, 0, .45);
+  transition: transform var(--press) var(--ease-out);
+}
+.theme-option:active .theme-shot { transform: scale(.95); }
+.theme-shot.light { color-scheme: light; }
+.theme-shot.dark { color-scheme: dark; }
+.ts-title { inline-size: 46%; block-size: 6px; border-radius: 3px; background: var(--ink); opacity: .85; }
+.ts-notes { display: flex; gap: 7px; padding: 4px 2px 0; }
+.ts-sticky {
+  flex: 1; aspect-ratio: 1; border-radius: 2px; background: var(--st-yellow); rotate: -4deg;
+  box-shadow: 0 3px 4px -2px rgba(0, 0, 0, .3);
+}
+.ts-sticky + .ts-sticky { background: var(--st-pink); rotate: 3deg; }
+.theme-shot.dark .ts-sticky { filter: brightness(.84) saturate(.92); }
+.ts-page {
+  position: relative; flex: 1; display: flex; flex-direction: column; gap: 8px; margin-block-start: 4px;
+  padding: 10px 14px 0 6px; border-radius: 3px 3px 7px 7px; background: var(--paper);
+  box-shadow: 0 1px 2px var(--shadow-1);
+}
+.ts-page::before {
+  content: ""; position: absolute; inset-block: 0; inset-inline-start: 9px; inline-size: 1px; background: var(--margin-line);
+}
+.ts-page i { display: block; block-size: 3px; inline-size: 70%; border-radius: 2px; background: var(--ink-2); opacity: .75; }
+.ts-page i:nth-child(2) { inline-size: 52%; background: var(--pen); opacity: 1; }
+.ts-page i:nth-child(3) { inline-size: 62%; }
+.ts-dock { display: flex; align-items: center; gap: 4px; }
+.ts-write { flex: 1; block-size: 12px; border-radius: 6px; background: var(--paper-2); box-shadow: 0 0 0 .5px var(--shadow-1); }
+.ts-mic { inline-size: 14px; block-size: 14px; border-radius: 50%; background: var(--pen-fill); }
+.theme-check {
+  display: grid; place-items: center; inline-size: 24px; block-size: 24px; border-radius: 50%;
+  font-size: 13px; color: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-3);
+}
+.theme-option[aria-checked="true"] .theme-check { background: var(--pen-fill); color: #fff; box-shadow: none; }
 
 /* ------------------------------------------------------------ sheets */
 .sheet {
