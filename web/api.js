@@ -77,6 +77,13 @@ class HttpApi {
   telegramUnlink() { return this.req("/telegram/link", { method: "DELETE" }); }
   telegramTest() { return this.req("/telegram/test", { method: "POST", body: {} }); }
   testCall() { return this.req("/call/test", { method: "POST", body: {} }); }
+  // נודניק לשניים
+  saveName(name) { return this.req("/settings", { method: "PUT", body: { name } }); }
+  invitePartner(name, partnerName) { return this.req("/partner/invite", { method: "POST", body: { name, partner_name: partnerName } }); }
+  cancelInvite() { return this.req("/partner/invite", { method: "DELETE" }); }
+  /** Accepts an invitation. With a new key, this is what makes the account. */
+  joinPartner(code, name, tz, key) { return this.req("/partner/join", { method: "POST", body: { code, name, tz }, key }); }
+  unlinkPartner() { return this.req("/partner", { method: "DELETE" }); }
   transcribe(blob, lang = "he") {
     return this.req(`/transcribe?lang=${lang}`, { method: "POST", raw: blob, contentType: blob.type || "audio/mp4" });
   }

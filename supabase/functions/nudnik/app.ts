@@ -21,14 +21,18 @@
 //   POST /telegram/test          a sample message with buttons
 //   POST /telegram/webhook       Telegram: button taps, /start <code>, notes sent to the bot
 //   POST /call/test              a test Telegram call (CallMeBot) to the user in settings
+//   POST/DELETE /partner/invite  נודניק לשניים: make or cancel an invitation code for a partner
+//   POST /partner/join           accept an invitation (makes the account when this device has none)
+//   DELETE /partner              unlink: every shared reminder goes back to whoever made it
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, type Sql } from "./db.ts";
 import {
-  AiError, aiConfigured, CHAT_EFFORT, CHAT_THINKING, COLORS, HEADS_UP_EFFORT, type HeadsUpItem, type ImageType, isEffort,
-  isLead, type Lead, leadLocal, leadsThatFit, MODEL, NAG_CHOICES, noteForModel, type NowInfo, ORGANIZE_EFFORT, organize,
-  PARSE_EFFORT, type ParsedReminder, parseNote, planHeadsUps, type OrganizePlan, type SharedImage,
+  AiError, aiConfigured, type Assignee, CHAT_EFFORT, CHAT_THINKING, COLORS, HEADS_UP_EFFORT, type HeadsUpItem,
+  type ImageType, isAssignee, isEffort, isLead, type Lead, leadLocal, leadsThatFit, MODEL, NAG_CHOICES, noteForModel,
+  type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT, type ParsedReminder, parseNote, type PartnerNames,
+  planHeadsUps, type OrganizePlan, type SharedImage,
 } from "./ai.ts";
-import { isAllowedPushEndpoint, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
+import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
   type ButtonAction, type ButtonOutcome, closeLive, escalate, type EscalationRow, handleWebhook, liveMessages,
   makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, tomorrowMorning, unlink,
@@ -209,10 +213,26 @@ async function body(req: Request): Promise<Record<string, any>> {
   }
 }
 
-const REMINDER_COLS = (sql: Sql) =>
-  sql`id, category_id, title, notes, due_at, priority, nag_every_min, nag_count,
-      last_nagged_at, next_nag_at, done_at, source, created_at, updated_at, escalated_at,
+/**
+ * A reminder as `viewer` sees it. With a partner, a reminder shows on both phones,
+ * so who does it and who closed it are told from the viewer's side ("me",
+ * "partner", "both"), and a category only to its owner (the partner's folders
+ * aren't the viewer's).
+ */
+const REMINDER_COLS = (sql: Sql, viewer: string) =>
+  sql`id, case when user_id = ${viewer} then category_id end as category_id, title, notes, due_at, priority,
+      nag_every_min, nag_count, last_nagged_at, next_nag_at, done_at, source, created_at, updated_at, escalated_at,
+      user_id = ${viewer} as mine,
+      case when together then 'both' when coalesce(assignee_id, user_id) = ${viewer} then 'me' else 'partner' end as who,
+      case when done_by is null then null when done_by = ${viewer} then 'me' else 'partner' end as done_by,
       heads_up_at, heads_up_lead, heads_up_note, heads_up_state`;
+
+/** Reminders `viewer` sees: the ones they made, and the ones their partner handed them or made for both. */
+const VISIBLE_TO = (sql: Sql, viewer: string) => sql`(user_id = ${viewer} or assignee_id = ${viewer})`;
+
+/** Open reminders that are `userId`'s to do (and to be nagged about). */
+const TO_DO_BY = (sql: Sql, userId: string) =>
+  sql`((user_id = ${userId} and (assignee_id is null or together)) or assignee_id = ${userId})`;
 
 const CATEGORY_COLS = (sql: Sql) => sql`id, name, emoji, color, sort, created_at`;
 
@@ -222,7 +242,11 @@ interface User {
   settings: Settings;
   ai_day: string | null;
   ai_calls: number;
+  name: string | null; // what the partner sees
+  partner_id: string | null; // נודניק לשניים
 }
+
+const USER_COLS = (sql: Sql) => sql`id, tz, settings, ai_day::text, ai_calls, name, partner_id`;
 
 async function authUser(sql: Sql, req: Request): Promise<User> {
   const key = req.headers.get("x-nudnik-key") ?? "";
@@ -230,7 +254,7 @@ async function authUser(sql: Sql, req: Request): Promise<User> {
   const id = await sha256hex(key);
   const [u] = await sql`
     update nudnik.users set last_seen_at = now() where id = ${id}
-    returning id, tz, settings, ai_day::text, ai_calls`;
+    returning ${USER_COLS(sql)}`;
   if (!u) throw new HttpError(401, "unknown_user");
   return { ...(u as any), settings: mergeSettings(u.settings) };
 }
@@ -319,15 +343,16 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share, telegram] = await Promise.all([
+  const [categories, reminders, share, telegram, pair] = await Promise.all([
     userCategories(sql, user.id),
     sql`
-      select ${REMINDER_COLS(sql)} from nudnik.reminders
-      where user_id = ${user.id}
+      select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
+      where ${VISIBLE_TO(sql, user.id)}
         and (done_at is null or done_at > now() - interval '14 days')
       order by due_at asc nulls last, created_at asc`,
     shareInfo(sql, user.id),
     telegramInfo(sql, user.id),
+    pairInfo(sql, user),
   ]);
   return json({
     categories,
@@ -336,6 +361,7 @@ async function routeState(sql: Sql, user: User) {
     tz: user.tz,
     share,
     telegram,
+    ...pair,
     server_time: new Date().toISOString(),
   });
 }
@@ -350,12 +376,13 @@ async function routeParse(sql: Sql, req: Request, user: User) {
   await countAiCall(sql, user);
   const categories = await userCategories(sql, user.id);
   const known = new Set(categories.map((c) => c.id));
+  const partner = await partnerNames(sql, user);
   const run = async () => {
     const { reminders: parsed } = await parseNote(
       note.text,
       nowInfo(tz),
       categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
-      { chat: note.chat },
+      { chat: note.chat, partner },
     );
     return {
       items: cleanParsed(parsed, known, tz, user, note.chat ? 40 : 20),
@@ -406,6 +433,7 @@ function cleanParsed(parsed: ParsedReminder[], known: Set<string>, tz: string, u
           .map((l) => str(l, 140))
           .filter(Boolean)
           .slice(0, 6),
+        who: (isAssignee(r.assignee) ? r.assignee : "me") as Assignee,
       };
     });
 }
@@ -418,9 +446,13 @@ async function routeCreateReminders(sql: Sql, req: Request, user: User) {
   return json({ reminders: created, categories: await userCategories(sql, user.id) }, 201);
 }
 
-/** Saves reminders in one transaction, creating the categories they name. */
+/**
+ * Saves reminders in one transaction, creating the categories they name. An item's
+ * `who` ("me", "partner" or "both") hands it to the partner, who hears about it.
+ */
 async function insertReminders(sql: Sql, user: User, items: Record<string, any>[]): Promise<any[]> {
-  return await sql.begin(async (tx: any) => {
+  const handed: { id: string; title: string; due_at: Date | null }[] = [];
+  const saved = await sql.begin(async (tx: any) => {
     const out = [];
     for (const it of items) {
       const title = str(it.title, 300);
@@ -445,40 +477,54 @@ async function insertReminders(sql: Sql, user: User, items: Record<string, any>[
         done_at: doneAt,
         source: ["voice", "share", "telegram"].includes(it.source) ? it.source : "text",
         raw_text: str(it.raw_text, 4000),
+        ...assignment(user, isAssignee(it.who) ? it.who : "me"),
       };
       // An undo after delete re-creates the same row with its old id.
       const withId = isUuid(it.id) ? { ...row, id: it.id } : row;
       const [r] = await tx`
         insert into nudnik.reminders ${tx(withId)}
         on conflict (id) do nothing
-        returning ${REMINDER_COLS(tx)}`;
-      if (r) out.push(r);
+        returning ${REMINDER_COLS(tx, user.id)}`;
+      if (!r) continue;
+      out.push(r);
+      // An undo puts back what the partner already heard about: no new notification.
+      if (row.assignee_id && !doneAt && !isUuid(it.id)) handed.push({ id: r.id, title: r.title, due_at: r.due_at });
     }
     return out;
   });
+  if (handed.length && user.partner_id) await later(notifyHanded(sql, user, user.partner_id, handed));
+  return saved;
+}
+
+/** Where a new reminder of `user` goes: to them, to their partner, or to both. Without a partner, always to them. */
+function assignment(user: User, who: Assignee): { assignee_id: string | null; together: boolean } {
+  if (who === "me" || !user.partner_id) return { assignee_id: null, together: false };
+  return { assignee_id: user.partner_id, together: who === "both" };
 }
 
 async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: string) {
   return json(await updateReminder(sql, user, id, await body(req)));
 }
 
-/** Edit, complete, undo, snooze or move one reminder (from the app, or a Telegram button). */
+/** Edit, complete, undo, snooze, hand over or move one reminder (from the app, or a Telegram button). */
 async function updateReminder(sql: Sql, user: User, id: string, b: Record<string, any>) {
-  const [cur] = await sql`
-    select * from nudnik.reminders where id = ${id} and user_id = ${user.id}`;
+  // The partner it was handed to may edit, close, snooze or hand it back; only its owner deletes it or files it.
+  const [cur]: any[] = await sql`
+    select * from nudnik.reminders where id = ${id} and ${VISIBLE_TO(sql, user.id)}`;
   if (!cur) throw new HttpError(404, "not_found");
+  const mine = cur.user_id === user.id;
   const set: Record<string, unknown> = { updated_at: new Date() };
   const title = b.title !== undefined ? str(b.title, 300) : undefined;
   if (title) set.title = title;
   if (b.notes !== undefined) set.notes = str(b.notes, 2000);
   if (b.priority !== undefined && ["low", "normal", "high"].includes(b.priority)) set.priority = b.priority;
   if (b.nag_every_min !== undefined) set.nag_every_min = nagChoice(b.nag_every_min, cur.nag_every_min);
-  if (b.category_id !== undefined) {
+  if (mine && b.category_id !== undefined) {
     if (b.category_id === null) set.category_id = null;
     else if (await ownsCategory(sql, user.id, b.category_id)) set.category_id = b.category_id;
     else throw new HttpError(400, "bad_request", "unknown category");
   }
-  if (b.new_category) set.category_id = await ensureCategory(sql, user.id, b.new_category);
+  if (mine && b.new_category) set.category_id = await ensureCategory(sql, user.id, b.new_category);
 
   const now = new Date();
   if (b.due_at !== undefined) {
@@ -516,8 +562,10 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
     set.next_nag_at = null;
     set.ignored_nags = 0;
     set.called_at = null;
+    set.done_by = user.id;
   } else if (b.done === false && cur.done_at) {
     set.done_at = null;
+    set.done_by = null;
     const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
     set.next_nag_at = due ? (due > now ? due : new Date(now.getTime() + 60_000)) : null;
   }
@@ -532,14 +580,49 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       if (!cur.due_at && set.due_at === undefined) set.due_at = until;
     }
   }
+  // Handing it over (or back): the new doer starts from the first notification.
+  let handedTo: string | null = null;
+  if (isAssignee(b.who)) {
+    const next = reassign(cur, user, b.who);
+    if (next.assignee_id !== cur.assignee_id || next.together !== cur.together) {
+      Object.assign(set, next);
+      // Escalation starts over for whoever does it now (Telegram, then a call).
+      set.ignored_nags = 0;
+      set.called_at = null;
+      const doers = (x: { assignee_id: string | null; together: boolean }) =>
+        new Set(x.together ? [cur.user_id, x.assignee_id] : [x.assignee_id ?? cur.user_id]);
+      const before = doers(cur), after = doers(next);
+      // The other one of the pair hears about it when it became theirs, or when this user stepped out of it.
+      const other = mine ? next.assignee_id ?? cur.assignee_id : cur.user_id;
+      if (other && after.has(other) && (!before.has(other) || (before.has(user.id) && !after.has(user.id)))) {
+        handedTo = other;
+      }
+      const done = set.done_at !== undefined ? set.done_at : cur.done_at;
+      const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
+      if (!done && handedTo) {
+        set.nag_count = 0;
+        set.last_nagged_at = null;
+        if (due) set.next_nag_at = due > now ? due : new Date(now.getTime() + 60_000);
+      }
+    }
+  }
   const [r] = await sql`
     update nudnik.reminders set ${sql(set as any)}
-    where id = ${id} and user_id = ${user.id}
-    returning ${REMINDER_COLS(sql)}`;
+    where id = ${id} and ${VISIBLE_TO(sql, user.id)}
+    returning ${REMINDER_COLS(sql, user.id)}`;
   // Its Telegram messages (if it escalated) lose the buttons and say what happened.
+  // Handed over, they go away: the next one comes to whoever does it now.
   if (set.done_at || set.ignored_nags === 0) {
-    const state = set.done_at ? { done: true as const } : r.next_nag_at ? { until: r.next_nag_at as Date, tz: user.tz } : { deleted: true as const };
+    const state = set.done_at ? { done: true as const }
+      : r.next_nag_at && set.assignee_id === undefined ? { until: r.next_nag_at as Date, tz: user.tz }
+      : { deleted: true as const };
     await closeLive(sql, { id, title: r.title }, state).catch((e) => console.error("telegram close", e));
+  }
+  if (set.done_by && (cur.assignee_id || cur.together)) {
+    await later(notifyDone(sql, user, { id, title: r.title, user_id: cur.user_id, assignee_id: cur.assignee_id }));
+  }
+  if (handedTo && !r.done_at) {
+    await later(notifyHanded(sql, user, handedTo, [{ id, title: r.title, due_at: r.due_at }], handedTo === cur.user_id));
   }
   return { reminder: r, categories: b.new_category ? await userCategories(sql, user.id) : undefined };
 }
@@ -551,12 +634,12 @@ async function telegramButton(
   id: string,
   action: Exclude<ButtonAction, { kind: "test" }>,
 ): Promise<ButtonOutcome | null> {
-  const [u] = await sql`select id, tz, settings, ai_day::text, ai_calls from nudnik.users where id = ${userId}`;
+  const [u] = await sql`select ${USER_COLS(sql)} from nudnik.users where id = ${userId}`;
   if (!u) return null;
   const user: User = { ...(u as any), settings: mergeSettings(u.settings) };
   const [cur] = await sql`
     select r.title, r.done_at, c.emoji from nudnik.reminders r left join nudnik.categories c on c.id = r.category_id
-    where r.id = ${id} and r.user_id = ${user.id}`;
+    where r.id = ${id} and (r.user_id = ${user.id} or r.assignee_id = ${user.id})`;
   if (!cur) return null;
   const out = { title: cur.title as string, emoji: (cur.emoji ?? null) as string | null, tz: user.tz, already: false, until: null };
   if (cur.done_at) return { ...out, already: true };
@@ -567,6 +650,28 @@ async function telegramButton(
   const until = action.min === "morning" ? tomorrowMorning(user.tz) : new Date(Date.now() + action.min * 60_000);
   const { reminder } = await updateReminder(sql, user, id, { snooze_until: until.toISOString() });
   return { ...out, until: reminder.next_nag_at ?? until };
+}
+
+/**
+ * The stored assignment after `user` says who does it, from their own side: "me",
+ * "partner" (the other one of the pair) or "both". Works for the owner and for the
+ * partner it was handed to.
+ */
+function reassign(
+  cur: { user_id: string; assignee_id: string | null },
+  user: User,
+  who: Assignee,
+): { assignee_id: string | null; together: boolean } {
+  const owner = cur.user_id;
+  // The pair this reminder belongs to: its owner and the owner's partner.
+  const other = owner === user.id ? user.partner_id : user.partner_id === owner ? user.id : null;
+  if (!other) {
+    if (who === "me" && owner === user.id) return { assignee_id: null, together: false };
+    throw new HttpError(409, "no_partner");
+  }
+  if (who === "both") return { assignee_id: other, together: true };
+  const doer = who === "me" ? user.id : user.id === owner ? other : owner;
+  return doer === owner ? { assignee_id: null, together: false } : { assignee_id: doer, together: false };
 }
 
 /** When a heads-up with this lead goes out for a reminder due at `due`, or null when that time has passed. */
@@ -580,8 +685,13 @@ async function routeDeleteReminder(sql: Sql, user: User, id: string) {
   const live = await liveMessages(sql, id); // the delete takes them with the reminder
   const [r]: any[] = await sql`
     delete from nudnik.reminders where id = ${id} and user_id = ${user.id}
-    returning id, category_id, title, notes, due_at, priority, nag_every_min, nag_lines, done_at, source`;
-  if (!r) throw new HttpError(404, "not_found");
+    returning id, category_id, title, notes, due_at, priority, nag_every_min, nag_lines, done_at, source,
+      case when together then 'both' when assignee_id is null then 'me' else 'partner' end as who`;
+  if (!r) {
+    // A reminder from the partner can be handed back, not deleted.
+    const [theirs] = await sql`select 1 from nudnik.reminders where id = ${id} and assignee_id = ${user.id}`;
+    throw new HttpError(theirs ? 403 : 404, theirs ? "not_owner" : "not_found");
+  }
   await closeLive(sql, r, { deleted: true }, live).catch((e) => console.error("telegram close", e));
   return json({ deleted: r });
 }
@@ -763,10 +873,11 @@ async function routeSettings(sql: Sql, req: Request, user: User) {
     },
   });
   const tz = isValidTz(b.tz) ? b.tz : user.tz;
+  const name = b.name !== undefined ? personName(b.name) ?? user.name : user.name;
   await sql`
-    update nudnik.users set settings = ${sql.json(merged as any)}, tz = ${tz}
+    update nudnik.users set settings = ${sql.json(merged as any)}, tz = ${tz}, name = ${name}
     where id = ${user.id}`;
-  return json({ settings: merged, tz });
+  return json({ settings: merged, tz, name });
 }
 
 async function routeTranscribe(req: Request) {
@@ -1009,14 +1120,18 @@ export function whenText(dueLocal: string, now: NowInfo): string {
   return `ב-${Number(d)}.${Number(m)} ב-${time}`;
 }
 
-/** The Shortcut's notification: what was saved and when it will nag. */
+type ShareItem = { title: string; due_local: string | null; who?: Assignee };
+
+/** The Shortcut's notification: what was saved, for whom, and when it will nag. */
 export function shareReply(
-  items: { title: string; due_local: string | null }[],
+  items: ShareItem[],
   now: NowInfo,
-  opts: { chat?: boolean; cut?: boolean } = {},
+  opts: { chat?: boolean; cut?: boolean; partner?: string } = {},
 ): string {
-  const line = (it: { title: string; due_local: string | null }) =>
-    `${it.title} · ${it.due_local ? whenText(it.due_local, now) : "בלי שעה"}`;
+  const whose = (it: ShareItem) =>
+    !opts.partner ? "" : it.who === "partner" ? ` · ${toName(opts.partner)}` : it.who === "both" ? " · ביחד" : "";
+  const line = (it: ShareItem) =>
+    `${it.title}${whose(it)} · ${it.due_local ? whenText(it.due_local, now) : "בלי שעה"}`;
   const cut = !opts.cut ? "" : opts.chat
     ? "\nהשיחה ארוכה, אז נקרא רק החלק האחרון שלה."
     : "\nהטקסט ארוך, אז נקרא רק החלק הראשון שלו.";
@@ -1069,7 +1184,7 @@ async function routeShare(sql: Sql, req: Request) {
   if (!link) return plain(401, `קוד החיבור לא תקף. יוצרים קוד חדש בנודניק: ${SETTINGS_PATH}.`);
   const [u] = await sql`
     update nudnik.users set last_seen_at = now() where id = ${link.user_id}
-    returning id, tz, settings, ai_day::text, ai_calls`;
+    returning ${USER_COLS(sql)}`;
   if (!u) return plain(401, `קוד החיבור לא תקף. יוצרים קוד חדש בנודניק: ${SETTINGS_PATH}.`);
   const user: User = { ...(u as any), settings: mergeSettings(u.settings) };
 
@@ -1112,15 +1227,17 @@ async function readAndSave(
   const now = nowInfo(user.tz);
   let items: Record<string, any>[];
   let raw = false;
+  let partner: PartnerNames | undefined;
   try {
     if (!aiConfigured()) throw new AiError("ai_unavailable");
     await countAiCall(sql, user);
     const categories = await userCategories(sql, user.id);
+    partner = await partnerNames(sql, user);
     const { reminders } = await parseNote(
       text,
       now,
       categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
-      { shared: true, image: share.image ?? undefined, chat: note.chat },
+      { shared: true, image: share.image ?? undefined, chat: note.chat, partner },
     );
     items = cleanParsed(reminders, new Set(categories.map((c) => c.id)), user.tz, user, note.chat ? 40 : 20);
   } catch (e) {
@@ -1140,7 +1257,10 @@ async function readAndSave(
       text: `✓ נשמר בנודניק כמו שהוא: ${items[0].title}\nClaude לא היה זמין, אז אין שעה. אפשר לקבוע אותה באפליקציה.`,
     };
   }
-  return { status: 200, text: shareReply(items as { title: string; due_local: string | null }[], now, note) };
+  return {
+    status: 200,
+    text: shareReply(items as ShareItem[], now, { ...note, partner: partner?.partner }),
+  };
 }
 
 async function shareInfo(sql: Sql, userId: string) {
@@ -1275,8 +1395,12 @@ const GENERIC_NAGS = [
 ];
 const MAX_NAGS = 200;
 
-function nagBody(r: { nag_count: number; nag_lines: string[]; notes: string | null }): string {
-  if (r.nag_count === 0) return r.notes ? `⏰ הגיע הזמן · ${r.notes.slice(0, 80)}` : "⏰ הגיע הזמן!";
+/** The notification text. `from` says whose task it is when it came from the partner ("מתומר", "ביחד עם דקל"). */
+export function nagBody(r: { nag_count: number; nag_lines: string[]; notes: string | null }, from: string | null = null): string {
+  if (r.nag_count === 0) {
+    const parts = [from, r.notes?.slice(0, 80)].filter(Boolean);
+    return parts.length ? `⏰ הגיע הזמן · ${parts.join(" · ")}` : "⏰ הגיע הזמן!";
+  }
   const lines = r.nag_lines?.length ? r.nag_lines : GENERIC_NAGS;
   const idx = r.nag_count - 1;
   return idx < lines.length ? lines[idx] : [...lines, ...GENERIC_NAGS][idx % (lines.length + GENERIC_NAGS.length)];
@@ -1300,8 +1424,19 @@ export function spokenTitle(title: string): string {
   return title.replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, "").replace(/[‼!]{2,}|[#*_~|<>]/g, " ").replace(/\s+/g, " ").trim();
 }
 
-/** Who gets a reminder's nags, and so its Telegram messages and calls. */
-const doersOf = (r: { user_id: string }): string[] => [r.user_id];
+/** Who gets a reminder's nags, and so its Telegram messages and calls: whoever does it (both, for "both"). */
+const doersOf = (r: { user_id: string; assignee_id: string | null; together: boolean }): string[] =>
+  r.together && r.assignee_id ? [r.user_id, r.assignee_id] : [r.assignee_id ?? r.user_id];
+
+/** Who it's from, on a nag to `uid`: the other one's name when it was handed over or is for both. */
+function nagFrom(
+  r: { user_id: string; assignee_id: string | null; together: boolean; owner_name: string | null; assignee_name: string | null },
+  uid: string,
+): string | null {
+  if (!r.assignee_id) return null;
+  if (r.together) return withName(uid === r.user_id ? r.assignee_name : r.owner_name);
+  return uid !== r.user_id ? fromName(r.owner_name) : null;
+}
 
 /**
  * The reminders this tick nagged that were ignored long enough: for each person
@@ -1326,7 +1461,7 @@ async function escalateIgnored(sql: Sql, due: any[], now: Date) {
       toTelegram.push({
         id: r.id, user_id: uid, title: r.title, emoji: r.emoji, priority: r.priority, due_at: r.due_at,
         ignored: r.ignored_nags, tz: p.tz, chat_id: p.link_chat, app_url: p.app_url,
-        tg_chat_id: p.tg_chat_id, tg_message_id: p.tg_message_id, nag: nagBody(r),
+        tg_chat_id: p.tg_chat_id, tg_message_id: p.tg_message_id, nag: nagBody(r, nagFrom(r, uid)),
       });
     }
     if (shouldCall(r, s)) toCall.push({ id: r.id, user_id: uid, title: r.title, callee: s.escalate.call.user! });
@@ -1372,11 +1507,15 @@ async function escalateByPhone(sql: Sql, rows: { id: string; user_id: string; ti
 export async function runTick(sql: Sql) {
   const now = new Date();
   const due: any[] = await sql.begin(async (tx: any) => {
+    // The quiet hours and time zone are those of whoever does it (for "both", the partner it was handed to).
     const rows = await tx`
-      select r.id, r.user_id, r.title, r.notes, r.nag_lines, r.nag_count, r.nag_every_min,
-             r.priority, r.due_at, r.ignored_nags, r.called_at, c.emoji, u.tz, u.settings
+      select r.id, r.user_id, r.assignee_id, r.together, r.title, r.notes, r.nag_lines, r.nag_count, r.nag_every_min,
+             r.priority, r.due_at, r.ignored_nags, r.called_at,
+             c.emoji, u.tz, u.settings, o.name as owner_name, a.name as assignee_name
       from nudnik.reminders r
-      join nudnik.users u on u.id = r.user_id
+      join nudnik.users u on u.id = coalesce(r.assignee_id, r.user_id)
+      join nudnik.users o on o.id = r.user_id
+      left join nudnik.users a on a.id = r.assignee_id
       left join nudnik.categories c on c.id = r.category_id
       where r.done_at is null and r.next_nag_at is not null and r.next_nag_at <= now()
       order by r.next_nag_at
@@ -1406,27 +1545,26 @@ export async function runTick(sql: Sql) {
 
   const badges = new Map<string, number>();
   async function badgeFor(userId: string) {
-    if (!badges.has(userId)) {
-      const [{ n }] = await sql`
-        select count(*)::int as n from nudnik.reminders
-        where user_id = ${userId} and done_at is null and due_at <= now()`;
-      badges.set(userId, n);
-    }
+    if (!badges.has(userId)) badges.set(userId, await badgeCount(sql, userId));
     return badges.get(userId)!;
   }
 
   let sent = 0;
   for (const r of due) {
-    const res = await pushToUser(sql, r.user_id, {
-      kind: "nag",
-      title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
-      body: nagBody(r),
-      tag: `r-${r.id}`,
-      url: `./?r=${r.id}`,
-      id: r.id,
-      badge: await badgeFor(r.user_id),
-    }, r.id.replaceAll("-", ""));
-    sent += res.sent;
+    // Nags go to whoever does it: the owner, the partner it was handed to, or both of them.
+    for (const uid of doersOf(r)) {
+      const from = nagFrom(r, uid);
+      const res = await pushToUser(sql, uid, {
+        kind: "nag",
+        title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
+        body: nagBody(r, from),
+        tag: `r-${r.id}`,
+        url: `./?r=${r.id}`,
+        id: r.id,
+        badge: await badgeFor(uid),
+      }, r.id.replaceAll("-", ""));
+      sent += res.sent;
+    }
   }
 
   // Ignored for a while: Telegram with buttons, then a Telegram call.
@@ -1456,9 +1594,12 @@ export async function runTick(sql: Sql) {
 async function sendHeadsUps(sql: Sql, now: Date) {
   const ready: any[] = await sql.begin(async (tx: any) => {
     const rows = await tx`
-      select r.id, r.user_id, r.title, r.heads_up_note, r.due_at, c.emoji, u.tz, u.settings
+      select r.id, r.user_id, r.assignee_id, r.together, r.title, r.heads_up_note, r.due_at, c.emoji, u.tz, u.settings,
+             o.settings as owner_settings, o.name as owner_name, a.name as assignee_name
       from nudnik.reminders r
-      join nudnik.users u on u.id = r.user_id
+      join nudnik.users u on u.id = coalesce(r.assignee_id, r.user_id) -- whoever does it (see runTick)
+      join nudnik.users o on o.id = r.user_id
+      left join nudnik.users a on a.id = r.assignee_id
       left join nudnik.categories c on c.id = r.category_id
       where r.done_at is null and r.heads_up_state = 'set' and r.heads_up_at <= now()
         and coalesce((u.settings -> 'heads_up' ->> 'enabled')::boolean, true)
@@ -1487,14 +1628,24 @@ async function sendHeadsUps(sql: Sql, now: Date) {
   });
   for (const r of ready) {
     const when = whenText(localDateTimeStr(r.due_at, r.tz), nowInfo(r.tz, now));
-    await pushToUser(sql, r.user_id, {
-      kind: "heads_up",
-      title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
-      body: `🔔 ${when}${r.heads_up_note ? ` · ${r.heads_up_note}` : ""}`,
-      tag: `h-${r.id}`,
-      url: `./?r=${r.id}`,
-      id: r.id,
-    }, `h${r.id.replaceAll("-", "")}`.slice(0, 32));
+    // Like the nags it heads, it goes to whoever does it: for "both", to the owner too,
+    // unless the owner switched heads-ups off.
+    const to: string[] = r.together
+      ? [r.assignee_id, ...(mergeSettings(r.owner_settings).heads_up.enabled ? [r.user_id] : [])]
+      : [r.assignee_id ?? r.user_id];
+    for (const uid of to) {
+      const from = !r.assignee_id ? null
+        : r.together ? withName(uid === r.user_id ? r.assignee_name : r.owner_name)
+        : fromName(r.owner_name);
+      await pushToUser(sql, uid, {
+        kind: "heads_up",
+        title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
+        body: [`🔔 ${when}`, from, r.heads_up_note].filter(Boolean).join(" · "),
+        tag: `h-${r.id}`,
+        url: `./?r=${r.id}`,
+        id: r.id,
+      }, `h${r.id.replaceAll("-", "")}`.slice(0, 32));
+    }
   }
   return ready.length;
 }
@@ -1516,7 +1667,7 @@ async function dailyHeadsUpCheck(sql: Sql, now: Date) {
     where exists (select 1 from nudnik.push_subscriptions p where p.user_id = u.id)
       and exists (
         select 1 from nudnik.reminders r
-        where r.user_id = u.id and r.done_at is null and r.heads_up_state is null
+        where coalesce(r.assignee_id, r.user_id) = u.id and r.done_at is null and r.heads_up_state is null
           and r.due_at > now() and r.due_at < now() + make_interval(days => ${HEADS_UP_DAYS}))`;
   for (const u of users) {
     const settings = mergeSettings(u.settings);
@@ -1538,7 +1689,8 @@ async function checkHeadsUps(sql: Sql, user: User, now: Date) {
     select r.id, r.title, r.notes, r.due_at, r.heads_up_state, c.name as cat_name, c.emoji as cat_emoji
     from nudnik.reminders r
     left join nudnik.categories c on c.id = r.category_id
-    where r.user_id = ${user.id} and r.done_at is null
+    -- Each reminder is planned once, by whoever does it (for "both", the partner it was handed to).
+    where coalesce(r.assignee_id, r.user_id) = ${user.id} and r.done_at is null
       and r.due_at > now() and r.due_at < now() + make_interval(days => ${HEADS_UP_DAYS})
     order by r.due_at
     limit 100`;
@@ -1608,7 +1760,7 @@ async function sendSummaries(sql: Sql, now: Date) {
     const endToday = endOfLocalDay(now, u.tz);
     const rows = await sql`
       select title, due_at from nudnik.reminders
-      where user_id = ${u.id} and done_at is null and (due_at is null or due_at < ${endToday})
+      where ${TO_DO_BY(sql, u.id)} and done_at is null and (due_at is null or due_at < ${endToday})
       order by due_at asc nulls last limit 30`;
     const timed = rows.filter((r) => r.due_at);
     if (timed.length === 0) continue;
@@ -1692,8 +1844,13 @@ async function routeAiCheck(sql: Sql, req: Request) {
   const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
   const chatSystem = str(b.chat_system, 40000) ?? undefined;
   const thinking = typeof b.thinking === "boolean" ? b.thinking : undefined;
+  // נודניק לשניים: {"partner": {"me": "תומר", "partner": "דקל"}}, and optionally a new "partner_system" to try.
+  const partner = str(b.partner?.partner, 30) ? { me: str(b.partner?.me, 30), partner: str(b.partner.partner, 30)! } : undefined;
+  const partnerSystem = str(b.partner_system, 40000) ?? undefined;
   const run = async () => {
-    const out = await parseNote(text, now, categories, { effort, system, shared: b.shared === true, image, chat, chatSystem, thinking });
+    const out = await parseNote(text, now, categories, {
+      effort, system, shared: b.shared === true, image, chat, chatSystem, thinking, partner, partnerSystem,
+    });
     return { ...meta, now: now.local, chat, cut: note.cut, ms: Date.now() - started, ...out };
   };
   if (!chat) return json(await run());
@@ -1705,6 +1862,227 @@ async function routeAiCheck(sql: Sql, req: Request) {
       return JSON.stringify(errorInfo(e).body);
     }
   });
+}
+
+// ---------------------------------------------------------------- נודניק לשניים (partners)
+//
+// Two accounts can be linked. The first makes an invitation code in Settings and
+// sends it; the other types it in (a phone with no account gets one right then,
+// even when new accounts are closed). After that either one can hand a reminder to
+// the other or mark it for both: the nags go to whoever does it, and whoever
+// didn't close it gets a notification when it's done. Nothing else is shared.
+
+/** Invitation codes: 8 letters and digits, without the ones that look alike (0/O, 1/I/L). */
+const INVITE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const INVITE_DAYS = 7;
+
+export function newInviteCode(): string {
+  let out = "";
+  while (out.length < 8) {
+    for (const b of crypto.getRandomValues(new Uint8Array(16))) {
+      // 248 = 8 * 31: dropping the bytes above it keeps every character equally likely.
+      if (b < 248 && out.length < 8) out += INVITE_ALPHABET[b % INVITE_ALPHABET.length];
+    }
+  }
+  return out;
+}
+
+/** What was typed or pasted ("k7mp-q3xd", "K7MP Q3XD", a whole link), as the stored form "K7MPQ3XD". */
+export function normalizeInvite(v: unknown): string {
+  if (typeof v !== "string") return "";
+  const fromLink = /[?&]invite=([^&#\s]+)/.exec(v)?.[1];
+  return (fromLink ?? v).toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+export const formatInvite = (code: string) => `${code.slice(0, 4)}-${code.slice(4)}`;
+
+/** A person's name as the partner will see it: one line, at most 30 characters. */
+export function personName(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const t = v.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
+  return t ? t.slice(0, 30) : null;
+}
+
+const HEBREW_START = /^[\u0590-\u05FF]/;
+/** "מתומר", "מ־Tom": from someone. */
+export const fromName = (name: string | null) => !name ? "מבן או בת הזוג" : HEBREW_START.test(name) ? `מ${name}` : `מ־${name}`;
+/** "לדקל", "ל־Dana": to someone. */
+export const toName = (name: string | null) => !name ? "לבן או לבת הזוג" : HEBREW_START.test(name) ? `ל${name}` : `ל־${name}`;
+const withName = (name: string | null) => name ? `ביחד עם ${name}` : "ביחד";
+
+/** The app's badge: what is overdue and `userId`'s to do. */
+async function badgeCount(sql: Sql, userId: string): Promise<number> {
+  const [{ n }] = await sql`
+    select count(*)::int as n from nudnik.reminders
+    where ${TO_DO_BY(sql, userId)} and done_at is null and due_at <= now()`;
+  return n;
+}
+
+/** Lets a notification go out after the answer is sent, where the runtime allows it. */
+async function later(work: Promise<unknown>) {
+  const guarded = work.catch((e) => console.error("background push failed", e));
+  const runtime = (globalThis as any).EdgeRuntime;
+  if (runtime?.waitUntil) runtime.waitUntil(guarded);
+  else await guarded;
+}
+
+/** Names for Claude, when the user has a partner. */
+async function partnerNames(sql: Sql, user: User): Promise<PartnerNames | undefined> {
+  if (!user.partner_id) return undefined;
+  const [p] = await sql`select name from nudnik.users where id = ${user.partner_id}`;
+  return p?.name ? { me: user.name, partner: p.name } : undefined;
+}
+
+/** What the app shows about the pair: the user's name, the partner, and an invitation still open. */
+async function pairInfo(sql: Sql, user: User) {
+  const [row] = await sql`
+    select p.name as partner_name, u.partner_since
+    from nudnik.users u left join nudnik.users p on p.id = u.partner_id
+    where u.id = ${user.id}`;
+  const [invite] = user.partner_id ? [] : await sql`
+    select name, created_at, expires_at from nudnik.invites
+    where user_id = ${user.id} and expires_at > now()
+    order by created_at desc limit 1`;
+  return {
+    me: { name: user.name },
+    partner: user.partner_id ? { name: row?.partner_name ?? null, since: row?.partner_since ?? null } : null,
+    invite: invite ?? null,
+  };
+}
+
+/** Tells `toId` that reminders were handed to them (or handed back, when `back`). */
+async function notifyHanded(
+  sql: Sql,
+  from: User,
+  toId: string,
+  items: { id: string; title: string; due_at: Date | null }[],
+  back = false,
+) {
+  if (!items.length) return;
+  const [to] = await sql`select tz from nudnik.users where id = ${toId}`;
+  if (!to) return;
+  const now = nowInfo(to.tz);
+  const when = (d: Date | null) => d && d > new Date() ? whenText(localDateTimeStr(d, to.tz), now) : null;
+  const who = fromName(from.name);
+  const payload: PushPayload = items.length === 1
+    ? {
+      kind: "assigned",
+      title: `${back ? "↩︎" : "📌"} ${items[0].title}`,
+      body: [back ? `הוחזר ${who}` : `משימה ${who}`, when(items[0].due_at)].filter(Boolean).join(" · "),
+      tag: `a-${items[0].id}`,
+      url: `./?r=${items[0].id}`,
+      id: items[0].id,
+    }
+    : {
+      kind: "assigned",
+      title: `📌 ${items.length} משימות ${who}`,
+      body: items.slice(0, 4).map((it) => it.title).join(" · ") + (items.length > 4 ? ` ועוד ${items.length - 4}` : ""),
+      tag: `a-${items[0].id}`,
+      url: "./?shared=1",
+    };
+  await pushToUser(sql, toId, payload);
+}
+
+/** Tells the other one of the pair that a shared reminder was closed. It replaces a nag still on their screen. */
+async function notifyDone(
+  sql: Sql,
+  by: User,
+  r: { id: string; title: string; user_id: string; assignee_id: string | null },
+) {
+  for (const uid of new Set([r.user_id, r.assignee_id])) {
+    if (!uid || uid === by.id) continue;
+    await pushToUser(sql, uid, {
+      kind: "done",
+      title: `✓ ${r.title}`,
+      body: by.name ? `בוצע על ידי ${by.name} 🎉` : "בוצע 🎉",
+      tag: `r-${r.id}`,
+      url: `./?r=${r.id}`,
+      id: r.id,
+      badge: await badgeCount(sql, uid),
+    }, r.id.replaceAll("-", ""));
+  }
+}
+
+/** POST: a new invitation code (shown once; an earlier one stops working). DELETE: cancel it. */
+async function routeInvite(sql: Sql, req: Request, user: User) {
+  if (req.method === "DELETE") {
+    await sql`delete from nudnik.invites where user_id = ${user.id}`;
+    return json({ invite: null });
+  }
+  if (user.partner_id) throw new HttpError(409, "has_partner");
+  const b = await body(req);
+  const name = personName(b.name) ?? user.name;
+  if (!name) throw new HttpError(400, "name_required", "your name is required");
+  const code = newInviteCode();
+  const hash = await sha256hex(code);
+  const [invite] = await sql.begin(async (tx: any) => {
+    await tx`delete from nudnik.invites where user_id = ${user.id} or expires_at < now()`;
+    if (name !== user.name) await tx`update nudnik.users set name = ${name} where id = ${user.id}`;
+    return await tx`
+      insert into nudnik.invites (code_hash, user_id, name, expires_at)
+      values (${hash}, ${user.id}, ${personName(b.partner_name)}, now() + make_interval(days => ${INVITE_DAYS}))
+      returning name, created_at, expires_at`;
+  });
+  return json({ code: formatInvite(code), invite, me: { name } }, 201);
+}
+
+/**
+ * Accepts an invitation. The device key may be new (the account is made here, even
+ * when signup is closed: the invitation is the permission) or an account's key.
+ */
+async function routeJoin(sql: Sql, req: Request) {
+  const key = req.headers.get("x-nudnik-key") ?? "";
+  if (key.length < 32 || key.length > 128) throw new HttpError(401, "no_key");
+  const b = await body(req);
+  const code = normalizeInvite(b.code);
+  if (code.length !== 8) throw new HttpError(404, "bad_invite");
+  const [id, hash] = await Promise.all([sha256hex(key), sha256hex(code)]);
+  const tz = isValidTz(b.tz) ? b.tz : null;
+  const typed = personName(b.name);
+  const out = await sql.begin(async (tx: any) => {
+    const [inv] = await tx`
+      delete from nudnik.invites where code_hash = ${hash} and expires_at > now()
+      returning user_id, name`;
+    if (!inv) throw new HttpError(404, "bad_invite");
+    const [inviter] = await tx`select id, name, partner_id from nudnik.users where id = ${inv.user_id} for update`;
+    if (!inviter) throw new HttpError(404, "bad_invite");
+    if (inviter.partner_id) throw new HttpError(409, "inviter_has_partner");
+    const [me] = await tx`select id, name, partner_id from nudnik.users where id = ${id} for update`;
+    if (me?.id === inviter.id) throw new HttpError(400, "own_invite");
+    if (me?.partner_id) throw new HttpError(409, "has_partner");
+    const name = typed ?? me?.name ?? inv.name;
+    if (!name) throw new HttpError(400, "name_required", "your name is required");
+    if (!me) {
+      await tx`insert into nudnik.users (id, tz, name) values (${id}, ${tz ?? "Asia/Jerusalem"}, ${name})`;
+    }
+    await tx`
+      update nudnik.users set partner_id = ${inviter.id}, partner_since = now(), name = ${name}, tz = coalesce(${tz}, tz)
+      where id = ${id}`;
+    await tx`update nudnik.users set partner_id = ${id}, partner_since = now() where id = ${inviter.id}`;
+    await tx`delete from nudnik.invites where user_id = ${inviter.id} or user_id = ${id}`;
+    return { created: !me, inviter, name };
+  });
+  await later(pushToUser(sql, out.inviter.id, {
+    kind: "partner",
+    title: `💞 ${out.name} בנודניק לשניים`,
+    body: `מעכשיו אפשר להעביר ${toName(out.name)} משימות, והנודניק יציק שם עד שזה נעשה.`,
+    tag: "partner",
+    url: "./",
+  }));
+  return json({ created: out.created, me: { name: out.name }, partner: { name: out.inviter.name } }, out.created ? 201 : 200);
+}
+
+/** Unlinks the pair. Every reminder one of them handed to the other goes back to whoever made it. */
+async function routeUnlink(sql: Sql, user: User) {
+  const p = user.partner_id;
+  if (!p) return json({ partner: null });
+  await sql.begin(async (tx: any) => {
+    await tx`
+      update nudnik.reminders set assignee_id = null, together = false, updated_at = now()
+      where (user_id = ${user.id} and assignee_id = ${p}) or (user_id = ${p} and assignee_id = ${user.id})`;
+    await tx`update nudnik.users set partner_id = null, partner_since = null where id = ${user.id} or id = ${p}`;
+  });
+  return json({ partner: null });
 }
 
 // ---------------------------------------------------------------- router
@@ -1740,6 +2118,7 @@ export async function handle(req: Request): Promise<Response> {
       });
     }
     if (path === "/session" && m === "POST") return await routeSession(sql, req);
+    if (path === "/partner/join" && m === "POST") return await routeJoin(sql, req);
 
     const user = await authUser(sql, req);
     if (path === "/state" && m === "GET") return await routeState(sql, user);
@@ -1764,6 +2143,8 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/share-code" && (m === "POST" || m === "DELETE")) return await routeShareCode(sql, req, user);
     if (parts[0] === "telegram" && parts.length === 2) return await routeTelegram(sql, req, user, parts[1]);
     if (path === "/call/test" && m === "POST") return await routeCallTest(sql, user);
+    if (path === "/partner/invite" && (m === "POST" || m === "DELETE")) return await routeInvite(sql, req, user);
+    if (path === "/partner" && m === "DELETE") return await routeUnlink(sql, user);
     if (path === "/transcribe" && m === "POST") return await routeTranscribe(req);
     throw new HttpError(404, "not_found");
   } catch (e) {

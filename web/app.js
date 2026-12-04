@@ -33,6 +33,11 @@ const S = {
   installGate: false,
   share: null, // the iPhone Shortcut's connection: { since, last_used_at } or null
   telegram: null, // escalation bot: { bot, can_setup, linked: { name, since } | null }
+  // נודניק לשניים
+  me: { name: null },
+  partner: null, // { name, since } once linked
+  invite: null, // an invitation still open: { name, created_at, expires_at }
+  pendingInvite: null, // a code from an invitation link (?invite=…), waiting to be used
 };
 const scrollPos = {};
 
@@ -52,6 +57,25 @@ const toneOf = (c) => TONES[c?.color] || "yellow";
 const handDate = (d) => `${longDay.format(d).replace(/^יום\s+/, "")}, ${d.getDate()}.${d.getMonth() + 1}`;
 const isOverdue = (r, now = new Date()) => Boolean(r.due_at && !r.done_at && new Date(r.due_at) <= now);
 const openReminders = () => S.reminders.filter((r) => !r.done_at);
+
+// ------------------------------------------------------------ נודניק לשניים
+// Each reminder says, from this phone's side, who does it (who: me | partner | both)
+// and whether this account made it (mine). The partner's own folders aren't ours.
+const HEB = /^[\u0590-\u05FF]/;
+const partnerName = () => S.partner?.name || "בן או בת הזוג";
+const fromP = (n = partnerName()) => (HEB.test(n) ? `מ${n}` : `מ־${n}`);
+const toP = (n = partnerName()) => (HEB.test(n) ? `ל${n}` : `ל־${n}`);
+const isMine = (r) => r.mine !== false;
+/** Mine to do: my own, handed to me, or for both of us. */
+const toDo = (r) => r.who !== "partner";
+/** I handed it to the partner and wait for it. */
+const handedAway = (r) => isMine(r) && r.who === "partner";
+/** Anything the two of us share. */
+const isShared = (r) => !isMine(r) || (r.who && r.who !== "me");
+const myOpen = () => S.reminders.filter((r) => !r.done_at && toDo(r));
+const WHO_LABEL = () => ({ me: "אני", partner: partnerName(), both: "שנינו" });
+/** After handing it back, a reminder from the partner is no longer on this phone. */
+const stillVisible = (r) => isMine(r) || r.who !== "partner";
 const byDue = (a, b) =>
   (a.due_at ? new Date(a.due_at).getTime() : Infinity) - (b.due_at ? new Date(b.due_at).getTime() : Infinity) ||
   new Date(a.created_at) - new Date(b.created_at);
@@ -78,13 +102,23 @@ function errorText(e) {
     voice_unavailable: "הקלטה לא זמינה כאן. אפשר להשתמש במיקרופון של המקלדת",
     denied: "ההתראות חסומות בהגדרות המכשיר",
     dismissed: "ההתראות לא הופעלו",
+    bad_invite: "הקוד לא נמצא. אולי כבר השתמשו בו, או שעבר שבוע",
+    inviter_has_partner: "מי ששלח את ההזמנה כבר מחובר עם מישהו אחר",
+    has_partner: "החשבון הזה כבר בנודניק לשניים",
+    own_invite: "זו ההזמנה שנוצרה בחשבון הזה. שולחים אותה לבן או לבת הזוג",
+    name_required: "חסר שם",
+    not_owner: "רק מי שכתב את הפתק יכול למחוק אותו. אפשר להחזיר אותו",
+    no_partner: "נודניק לשניים לא מחובר",
   })[code] || "משהו השתבש. אפשר לנסות שוב";
 }
 
 function saveCache() {
   if (isDemo) return;
   try {
-    localStorage.setItem(CACHE, JSON.stringify({ categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share, telegram: S.telegram }));
+    localStorage.setItem(CACHE, JSON.stringify({
+      categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share, telegram: S.telegram,
+      me: S.me, partner: S.partner, invite: S.invite,
+    }));
   } catch { /* storage full or blocked */ }
 }
 function loadCache() {
@@ -96,11 +130,12 @@ function loadCache() {
 }
 function upsertReminder(r) {
   const i = S.reminders.findIndex((x) => x.id === r.id);
+  if (!stillVisible(r)) { if (i >= 0) S.reminders.splice(i, 1); return; }
   if (i >= 0) S.reminders[i] = { ...S.reminders[i], ...r };
   else S.reminders.push(r);
 }
 function updateBadge() {
-  setBadge(S.reminders.filter((r) => isOverdue(r)).length);
+  setBadge(S.reminders.filter((r) => isOverdue(r) && toDo(r)).length);
 }
 
 function iconBtn(name, label, onclick) {
@@ -176,16 +211,26 @@ function whenTag(r, now, mode) {
   return h("span", { class: `rrow-when hand${late}` }, h("small", {}, day), t);
 }
 
-function reminderRow(r, now, { showCategory = true, when = null } = {}) {
+/** Whose it is, on a row: "מדקל", "ביחד", "אצל דקל". */
+function whoTag(r) {
+  if (r.who === "both") return h("span", { class: "who-tag" }, icon("people"), "ביחד");
+  if (!isMine(r)) return h("span", { class: "who-tag" }, icon("heart"), fromP());
+  if (r.who === "partner") return h("span", { class: "who-tag" }, icon("heart"), `אצל ${partnerName()}`);
+  return null;
+}
+
+function reminderRow(r, now, { showCategory = true, when = null, showWho = true } = {}) {
   const cat = catById(r.category_id);
   const overdue = isOverdue(r, now);
   const meta = [];
+  if (r.done_at && r.done_by === "partner") meta.push(h("span", { class: "meta who-done" }, icon("check"), `על ידי ${partnerName()}`));
   if (r.done_at && dayDiff(new Date(r.done_at), now) !== 0) meta.push(h("span", { class: "meta" }, `הושלם ${formatDue(r.done_at, now)}`));
   else if (overdue) meta.push(h("span", { class: "meta overdue" }, `באיחור של ${formatAgo(r.due_at, now)}`));
   else if (r.due_at && !r.done_at && !when) meta.push(h("span", { class: "meta" }, icon("clock"), formatDue(r.due_at, now)));
   if (!r.done_at && r.nag_count > 0) {
     meta.push(h("span", { class: "pill nag", "aria-label": `נדנדתי ${r.nag_count} פעמים` }, icon("bell"), String(r.nag_count)));
   }
+  if (showWho && !r.done_at) meta.push(whoTag(r));
   if (!r.done_at && headsUpOn() && r.heads_up_state === "set" && r.heads_up_at && new Date(r.heads_up_at) > now) {
     meta.push(h("span", { class: "meta heads-up" }, icon("sparkles"), `תזכורת מוקדמת ${formatDue(r.heads_up_at, now)}`));
   }
@@ -201,15 +246,19 @@ function reminderRow(r, now, { showCategory = true, when = null } = {}) {
         r.priority === "high" && !r.done_at ? h("span", { class: "prio", "aria-label": "עדיפות גבוהה" }, " !!") : null),
       meta.length ? h("div", { class: "rrow-meta" }, meta) : null),
     whenTag(r, now, when));
+  // A reminder from the partner can't be deleted here; swiping hands it back.
+  const theirs = !isMine(r);
   const row = h("div", { class: `rrow ${r.done_at ? "done" : ""}`, dataset: { id: r.id } },
     h("div", { class: "rrow-swipe lead", "aria-hidden": "true" }, icon("check"), r.done_at ? "לא בוצע" : "בוצע"),
-    h("div", { class: "rrow-swipe trail", "aria-hidden": "true" }, "מחיקה", icon("trash")),
+    theirs
+      ? h("div", { class: "rrow-swipe trail back", "aria-hidden": "true" }, "להחזיר", icon("handBack"))
+      : h("div", { class: "rrow-swipe trail", "aria-hidden": "true" }, "מחיקה", icon("trash")),
     content);
   check.addEventListener("click", (e) => { e.stopPropagation(); setDone(r.id, !r.done_at, row); });
   content.addEventListener("click", () => { if (!row.dataset.swiped) openDetail(r.id); });
   attachSwipe(row, content, {
     onLead: () => setDone(r.id, !r.done_at, row),
-    onTrail: () => deleteReminder(r.id, row),
+    onTrail: () => (theirs ? handOver(r.id, "partner", row) : deleteReminder(r.id, row)),
   });
   return row;
 }
@@ -303,6 +352,29 @@ async function snooze(id, patch, label) {
   }
 }
 
+/** Hands a reminder over: to the partner, back to me, or to both of us. */
+async function handOver(id, who, rowEl) {
+  const r = S.reminders.find((x) => x.id === id);
+  if (!r || r.who === who) return;
+  const prev = { ...r };
+  if (rowEl && who === "partner") rowEl.classList.add("leaving");
+  try {
+    const res = await api.updateReminder(id, { who });
+    upsertReminder(res.reminder);
+    saveCache();
+    setTimeout(render, rowEl ? 400 : 0);
+    updateBadge();
+    const msg = who === "both" ? `עכשיו ביחד עם ${partnerName()}`
+      : who === "partner" ? (isMine(prev) ? `עבר ${toP()}` : `הוחזר ${toP()}`)
+      : "עכשיו אצלך";
+    toast(msg, isMine(prev) ? { label: "ביטול", run: () => handOver(id, prev.who || "me") } : undefined);
+  } catch (e) {
+    rowEl?.classList.remove("leaving");
+    render();
+    toast(errorText(e));
+  }
+}
+
 async function deleteReminder(id, rowEl) {
   const idx = S.reminders.findIndex((x) => x.id === id);
   if (idx < 0) return;
@@ -346,8 +418,8 @@ function snoozeMenu(anchor, id, after) {
 // ============================================================ home: the fridge and the notebook
 function groupReminders(now) {
   const isToday = (iso) => Boolean(iso) && dayDiff(new Date(iso), now) === 0;
-  const g = { fridge: [], today: [], tomorrow: [], later: [], undated: [], doneToday: [] };
-  for (const r of openReminders()) {
+  const g = { fridge: [], today: [], tomorrow: [], later: [], undated: [], doneToday: [], away: [] };
+  for (const r of myOpen()) {
     // Overdue and urgent-today notes go on the fridge, where they can't be missed.
     if (isOverdue(r, now) || (r.priority === "high" && isToday(r.due_at))) g.fridge.push(r);
     else if (!r.due_at) g.undated.push(r);
@@ -358,8 +430,13 @@ function groupReminders(now) {
   }
   for (const k of ["today", "tomorrow", "later", "undated"]) g[k].sort(byDue);
   g.fridge.sort((a, b) => Number(isOverdue(b, now)) - Number(isOverdue(a, now)) || byDue(a, b));
-  g.doneToday = S.reminders.filter((r) => r.done_at && isToday(r.done_at))
+  g.doneToday = S.reminders.filter((r) => r.done_at && isToday(r.done_at) && toDo(r))
     .sort((a, b) => new Date(a.done_at) - new Date(b.done_at));
+  // What I handed to the partner: still open, then what got done today.
+  g.away = [
+    ...S.reminders.filter((r) => !r.done_at && handedAway(r)).sort(byDue),
+    ...S.reminders.filter((r) => r.done_at && handedAway(r) && isToday(r.done_at)),
+  ];
   return g;
 }
 
@@ -383,9 +460,9 @@ function stickyNote(r, now, i) {
     note.classList.add("peel");
     setTimeout(() => setDone(r.id, true), 380);
   });
-  note.append(h("div", { class: "sticky-foot" },
-    cat ? h("span", { class: "sticky-cat" }, cat.emoji ? `${cat.emoji} ${cat.name}` : cat.name) : h("span"),
-    done));
+  const label = cat ? (cat.emoji ? `${cat.emoji} ${cat.name}` : cat.name)
+    : r.who === "both" ? "👥 ביחד" : !isMine(r) ? `💌 ${fromP()}` : null;
+  note.append(h("div", { class: "sticky-foot" }, label ? h("span", { class: "sticky-cat" }, label) : h("span"), done));
   return note;
 }
 
@@ -397,7 +474,9 @@ function notebook(sections, now, extra = []) {
     const open = s.items.filter((r) => !r.done_at).length;
     parts.push(h("h2", { class: "nb-head" }, h("span", { class: "hand" }, s.title),
       open ? h("span", { class: "nb-count" }, String(open)) : null));
-    for (const r of s.items) parts.push(reminderRow(r, now, { when: s.when, showCategory: s.showCategory !== false }));
+    for (const r of s.items) {
+      parts.push(reminderRow(r, now, { when: s.when, showCategory: s.showCategory !== false, showWho: s.showWho !== false }));
+    }
   }
   parts.push(...extra.filter(Boolean));
   return parts.length ? h("section", { class: "notebook" }, parts) : null;
@@ -476,13 +555,14 @@ function renderHome() {
       body.push(h("h2", { class: "fridge-label" }, icon("bellRing"), "על המקרר"),
         h("div", { class: "fridge" }, g.fridge.map((r, i) => stickyNote(r, now, i))));
     }
-    if (!openReminders().length) body.push(emptyNote(g.doneToday.length));
-    const olderDone = S.reminders.filter((r) => r.done_at && dayDiff(new Date(r.done_at), now) !== 0);
+    if (!myOpen().length) body.push(emptyNote(g.doneToday.length));
+    const olderDone = S.reminders.filter((r) => r.done_at && toDo(r) && dayDiff(new Date(r.done_at), now) !== 0);
     body.push(notebook([
       { title: g.fridge.length ? "עוד היום" : "היום", items: [...g.today, ...g.doneToday], when: "time" },
       { title: "מחר", items: g.tomorrow, when: "time" },
       { title: "בהמשך", items: g.later, when: "day" },
       { title: "מתי שיתאפשר", items: g.undated },
+      { title: `אצל ${partnerName()}`, items: g.away, when: "day", showWho: false },
     ], now, doneToggle(olderDone, now)));
   }
   v.replaceChildren(navbar, title, ...body.filter(Boolean));
@@ -492,6 +572,7 @@ function renderHome() {
 // ============================================================ drawers (categories)
 function folder({ id, c, n, overdue, next }) {
   const name = c ? c.name : "בלי מגירה";
+  // n counts what is open in the drawer; next is the note peeking out of it.
   const tone = c?.color || "gray";
   const count = n === 0 ? "ריקה" : n === 1 ? "פתק אחד" : `${n} פתקים`;
   return h("button", {
@@ -516,8 +597,12 @@ function renderCats() {
     const open = openReminders().filter(pred).sort(byDue);
     return { n: open.length, overdue: open.filter((r) => isOverdue(r, now)).length, next: open[0] };
   };
-  const tiles = S.categories.map((c) => folder({ id: c.id, c, ...stats((r) => r.category_id === c.id) }));
-  const none = stats((r) => !r.category_id);
+  const tiles = [];
+  // נודניק לשניים: one drawer for everything shared with the partner, first.
+  const shared = stats(isShared);
+  if (S.partner || shared.n) tiles.push(folder({ id: "partner", c: PARTNER_DRAWER(), ...shared }));
+  tiles.push(...S.categories.map((c) => folder({ id: c.id, c, ...stats((r) => isMine(r) && r.category_id === c.id) })));
+  const none = stats((r) => isMine(r) && !r.category_id);
   if (none.n) tiles.push(folder({ id: "none", c: null, ...none }));
   tiles.push(h("button", { class: "folder add", onclick: () => openCategoryEditor(null) },
     icon("plus"), h("span", { class: "hand" }, "מגירה חדשה")));
@@ -536,18 +621,28 @@ function renderCats() {
         h("strong", {}, "סידור חכם"),
         h("span", {}, "Claude ממיין כל פתק חדש. אפשר גם לבקש ממנו לסדר את כל המגירות מחדש.")),
       h("button", { class: "btn btn-tinted btn-small", onclick: startOrganize }, "לסדר")),
+    S.partner ? null : h("div", { class: "ai-card pair-card" },
+      h("span", { class: "ai-glyph pair-glyph" }, icon("heart")),
+      h("div", { class: "banner-text" },
+        h("strong", {}, "נודניק לשניים"),
+        h("span", {}, "מעבירים משימה לבן או לבת הזוג, והנודניק מציק שם עד שזה נעשה.")),
+      h("button", { class: "btn btn-tinted btn-small", onclick: openPartnerSheet }, "להזמין")),
   ].filter(Boolean));
   observeTitle(v);
 }
 
+/** The shared drawer looks like a folder of its own. */
+const PARTNER_DRAWER = () => ({ name: `עם ${partnerName()}`, emoji: "💞", color: "pink" });
+
 function renderCategory() {
+  if (S.catId === "partner") { renderShared(); return; }
   const v = $(VIEWS.cat);
   const id = S.catId;
   const c = id === "none" ? null : catById(id);
   if (id !== "none" && !c) { S.catId = null; showView(); return; }
   const now = new Date();
   const name = c ? c.name : "בלי מגירה";
-  const inCat = (r) => (id === "none" ? !r.category_id : r.category_id === id);
+  const inCat = (r) => isMine(r) && (id === "none" ? !r.category_id : r.category_id === id);
   const open = openReminders().filter(inCat).sort(byDue);
   const done = S.reminders.filter((r) => r.done_at && inCat(r));
   const back = backBtn("מגירות", () => navigate(() => { S.catId = null; }));
@@ -569,6 +664,40 @@ function renderCategory() {
     h("div", { class: "title-block" },
       h("h1", { class: "large-title" }, c?.emoji ? h("span", { class: "title-emoji" }, c.emoji) : null, name),
       h("span", { class: "title-hand hand" }, open.length === 0 ? "" : open.length === 1 ? "פתק אחד פתוח" : `${open.length} פתקים פתוחים`)),
+    ...body.filter(Boolean));
+  observeTitle(v);
+}
+
+/** The shared drawer: what waits on the partner, what came from them, and what is for both. */
+function renderShared() {
+  const v = $(VIEWS.cat);
+  const now = new Date();
+  const open = openReminders().filter(isShared);
+  const done = S.reminders.filter((r) => r.done_at && isShared(r));
+  const name = partnerName();
+  const back = backBtn("מגירות", () => navigate(() => { S.catId = null; }));
+  const sections = [
+    { title: `אצל ${name}`, items: open.filter(handedAway).sort(byDue), when: "day", showWho: false },
+    { title: fromP(), items: open.filter((r) => !isMine(r) && r.who === "me").sort(byDue), when: "day", showWho: false },
+    { title: "ביחד", items: open.filter((r) => r.who === "both").sort(byDue), when: "day", showWho: false },
+  ];
+  const body = [];
+  if (!S.partner) {
+    body.push(h("div", { class: "empty" },
+      h("h2", { class: "hand" }, "נודניק לשניים"),
+      h("p", {}, "מחברים את בן או בת הזוג, ואז אפשר להעביר משימות ולראות מתי הן בוצעו."),
+      h("button", { class: "btn btn-prominent", onclick: openPartnerSheet }, icon("heart"), "להזמין")));
+  } else if (!open.length) {
+    body.push(h("div", { class: "empty" },
+      h("h2", { class: "hand" }, "אין כרגע משימות משותפות"),
+      h("p", {}, `בפתק בוחרים ״של מי״ ← ${name}, או כותבים ״תזכיר ${toP()}…״.`)));
+  }
+  body.push(notebook(sections, now, doneToggle(done, now)));
+  v.replaceChildren(
+    navBar({ title: `💞 עם ${name}`, lead: back }),
+    h("div", { class: "title-block" },
+      h("h1", { class: "large-title" }, h("span", { class: "title-emoji" }, "💞"), `עם ${name}`),
+      h("span", { class: "title-hand hand" }, "נודניק לשניים")),
     ...body.filter(Boolean));
   observeTitle(v);
 }
@@ -691,6 +820,16 @@ function renderSettings() {
   ];
   if (!isDemo) sections.push(escalationSection(s));
   if (!isDemo) sections.push(callSection(s));
+  sections.splice(1, 0, h("section", { class: "section" },
+    h("h3", { class: "list-header" }, "נודניק לשניים"),
+    h("div", { class: "list" },
+      h("button", { class: "row", onclick: openPartnerSheet }, settingIcon("heart", "var(--c-pink)"),
+        h("span", { class: "row-title" }, S.partner ? `עם ${partnerName()}` : "בן או בת זוג"),
+        h("span", { class: "row-value" }, S.partner ? "מחובר" : S.invite ? "הזמנה נשלחה" : "לא מחובר"),
+        h("span", { class: "row-chevron" }, icon("chevron")))),
+    h("p", { class: "list-footer" }, S.partner
+      ? `בפתק בוחרים ״של מי״, והנודניק מציק ${toP()} עד שזה נעשה. כשזה בוצע, מגיעה התראה.`
+      : "מעבירים משימה לבן או לבת הזוג, והנודניק מציק שם עד שזה נעשה. כשזה בוצע, מגיעה התראה.")));
   if (!isDemo) {
     sections.push(h("section", { class: "section" },
       h("h3", { class: "list-header" }, "קיצור דרך באייפון"),
@@ -828,7 +967,8 @@ function renderCompose() {
         h("div", { class: "mic-status", id: "mic-status" }, h("strong", { class: "hand" }, status[0]), h("span", {}, status[1]))));
     if (C.phase === "input" && !C.text.trim()) {
       body.append(
-        h("p", { class: "hint" }, "אפשר כמה דברים ביחד, עם זמן או בלי, וגם להדביק שיחה שלמה מוואטסאפ. Claude יפצל לפתקים, יבין מתי וימיין למגירות."),
+        h("p", { class: "hint" }, "אפשר כמה דברים ביחד, עם זמן או בלי, וגם להדביק שיחה שלמה מוואטסאפ. Claude יפצל לפתקים, יבין מתי וימיין למגירות.",
+          S.partner ? ` ״תזכיר ${toP()}…״ עובר ישר ${toP()}, ובשיחה Claude מחלק לפי מי שהתחייב.` : ""),
         h("div", { class: "examples" }, EXAMPLES.map((ex) =>
           h("button", { class: "chip", onclick: () => { C.text = ex; renderCompose(); $("#compose-text")?.focus(); } }, ex))));
     }
@@ -888,9 +1028,22 @@ function proposalRow(it, i) {
   nagSel.addEventListener("change", () => { it.nag_every_min = Number(nagSel.value); renderCompose(); });
   const nagChip = h("label", { class: "chip" }, icon("bell"), h("span", {}, nag === 0 ? "פעם אחת" : nagLabel(nag)), nagSel);
 
+  // נודניק לשניים: who does it. Claude suggests; it can be changed before saving.
+  let whoChip = null;
+  if (S.partner) {
+    const who = it.who || "me";
+    const labels = WHO_LABEL();
+    const whoSel = h("select", { class: "overlay-input", "aria-label": "של מי" },
+      Object.entries(labels).map(([v, l]) => h("option", { value: v, selected: v === who }, l)));
+    whoSel.addEventListener("change", () => { it.who = whoSel.value; renderCompose(); });
+    whoChip = h("label", { class: `chip who-chip ${who === "me" ? "" : "on"}` },
+      icon(who === "both" ? "people" : who === "partner" ? "heart" : "people"),
+      h("span", {}, who === "me" ? "אני" : who === "partner" ? labels.partner : "שנינו"), whoSel);
+  }
+
   return h("div", { class: "proposal", style: { "--c": chosen ? `var(--c-${chosen.color || "gray"})` : "var(--c-gray)", "--tilt": i % 2 ? ".7deg" : "-.6deg" } },
     h("div", { class: "proposal-main" }, title,
-      h("div", { class: "proposal-chips" }, timeChip, catChip, it.due_at ? nagChip : null,
+      h("div", { class: "proposal-chips" }, whoChip, timeChip, catChip, it.due_at ? nagChip : null,
         it.priority === "high" ? h("span", { class: "chip warn" }, "‼︎ דחוף") : null)),
     C.items.length > 1
       ? h("button", { class: "proposal-x", "aria-label": `להסיר: ${it.title}`, onclick: () => { C.items.splice(i, 1); renderCompose(); } }, icon("xmark"))
@@ -954,6 +1107,7 @@ async function submitCompose() {
       nag_lines: it.nag_lines || [],
       source: C.source,
       raw_text: C.text,
+      who: S.partner ? it.who || "me" : "me",
     }));
     if (!items.length) return;
     C.phase = "saving";
@@ -964,9 +1118,10 @@ async function submitCompose() {
       S.categories = res.categories;
       saveCache();
       const first = res.reminders[0];
+      const handed = res.reminders.filter((r) => r.who !== "me").length;
       const msg = res.reminders.length > 1
-        ? `נוספו ${res.reminders.length} תזכורות`
-        : `נוסף: ${first.title}${first.due_at ? " · " + formatDue(first.due_at) : ""}`;
+        ? `נוספו ${res.reminders.length} תזכורות${handed ? `, ${handed} מהן ${toP()}` : ""}`
+        : `נוסף${first.who === "partner" ? ` ${toP()}` : ""}: ${first.title}${first.due_at ? " · " + formatDue(first.due_at) : ""}`;
       C = null;
       closeSheet($("#sheet-compose"));
       render();
@@ -1033,7 +1188,7 @@ function openDetail(id) {
   if (!r) { toast("התזכורת לא נמצאה"); return; }
   D = {
     id, title: r.title, notes: r.notes || "", due_at: r.due_at, category_id: r.category_id || "",
-    nag_every_min: r.nag_every_min, priority: r.priority, heads_up: headsUpValue(r),
+    nag_every_min: r.nag_every_min, priority: r.priority, who: r.who || "me", heads_up: headsUpValue(r),
   };
   renderDetail();
   openSheet($("#sheet-detail"));
@@ -1077,6 +1232,8 @@ function detailDirty() {
   if ((D.category_id || null) !== (r.category_id || null)) patch.category_id = D.category_id || null;
   if (D.nag_every_min !== r.nag_every_min) patch.nag_every_min = D.nag_every_min;
   if (D.priority !== r.priority) patch.priority = D.priority;
+  if (D.who !== (r.who || "me")) patch.who = D.who;
+  if (!isMine(r)) delete patch.category_id;
   if (D.due_at && D.heads_up !== headsUpValue(r)) patch.heads_up = D.heads_up;
   return patch;
 }
@@ -1092,7 +1249,11 @@ async function saveDetail() {
     saveCache();
     render();
     updateBadge();
-    toast("נשמר");
+    const r = res.reminder;
+    toast(!patch.who ? "נשמר"
+      : r.who === "both" ? `נשמר. עכשיו ביחד עם ${partnerName()}`
+      : r.who === "partner" ? (isMine(r) ? `נשמר ועבר ${toP()}` : `הוחזר ${toP()}`)
+      : "נשמר. עכשיו אצלך");
   } catch (e) { toast(errorText(e)); }
 }
 
@@ -1109,23 +1270,30 @@ function renderDetail() {
       h("h2", {}, "פתק"),
       h("button", { class: "circle-btn primary", "aria-label": "שמירה", onclick: saveDetail }, icon("check"))));
 
+  const theirs = !isMine(r);
+  const whose = r.who === "both" ? h("span", { class: "who-tag" }, icon("people"), `ביחד עם ${partnerName()}`)
+    : theirs ? h("span", { class: "who-tag" }, icon("heart"), fromP())
+    : r.who === "partner" ? h("span", { class: "who-tag" }, icon("heart"), `אצל ${partnerName()}`)
+    : null;
   let hero;
   if (r.done_at) {
     hero = h("div", { class: "hero tone-green" },
-      h("div", { class: "hero-status hand ok" }, `הושלם ${formatDue(r.done_at, now)}`),
+      whose ? h("div", { class: "hero-cat" }, whose) : null,
+      h("div", { class: "hero-status hand ok" }, `הושלם ${formatDue(r.done_at, now)}${r.done_by === "partner" ? ` · על ידי ${partnerName()}` : ""}`),
       h("div", { class: "hero-actions", style: { gridTemplateColumns: "1fr" } },
         h("button", { class: "btn btn-gray", onclick: () => { closeSheet(d); setDone(r.id, false); } }, "להחזיר לרשימה")));
   } else {
     const next = r.next_nag_at ? new Date(r.next_nag_at) : null;
+    const nagged = r.who === "partner" && isMine(r) ? `הזכרתי ${toP()}` : "נדנדתי";
     const nagInfo = [
-      r.nag_count ? `נדנדתי ${r.nag_count === 1 ? "פעם אחת" : `${r.nag_count} פעמים`}` : null,
+      r.nag_count ? `${nagged} ${r.nag_count === 1 ? "פעם אחת" : `${r.nag_count} פעמים`}` : null,
       next && next > now ? `ההצקה הבאה ${formatDue(r.next_nag_at, now)}` : null,
     ].filter(Boolean).join(" · ");
     const snoozeBtn = h("button", { class: "btn btn-tinted" }, icon("clock"), "אחר כך");
     snoozeBtn.addEventListener("click", () => snoozeMenu(snoozeBtn, r.id, () => { closeSheet(d); D = null; }));
     const rc = catById(r.category_id);
-    hero = h("div", { class: `hero tone-${overdue ? "yellow" : toneOf(rc)}` },
-      rc ? h("div", { class: "hero-cat" }, catTag(rc)) : null,
+    hero = h("div", { class: `hero tone-${overdue ? "yellow" : theirs ? "pink" : toneOf(rc)}` },
+      rc || whose ? h("div", { class: "hero-cat" }, rc ? catTag(rc) : null, rc && whose ? " · " : null, whose) : null,
       h("div", { class: `hero-status hand ${overdue ? "" : "ok"}` },
         overdue ? `באיחור של ${formatAgo(r.due_at, now)}` : r.due_at ? formatDue(r.due_at, now) : "בלי מועד"),
       nagInfo ? h("div", { class: "hero-nag hand" }, nagInfo) : null,
@@ -1162,18 +1330,29 @@ function renderDetail() {
           h("span", { class: "time-pill" }, formatDue(D.due_at, now), dueInput)) : null,
         selectRow("להציק", D.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "פעם אחת" : nagLabel(n)]),
           (v) => { D.nag_every_min = Number(v); renderDetail(); }, settingIcon("repeat", "var(--c-orange)")))),
+    S.partner ? h("section", { class: "section" },
+      h("div", { class: "list" },
+        selectRow("של מי", D.who, Object.entries(WHO_LABEL()), (v) => { D.who = v; renderDetail(); },
+          settingIcon(D.who === "me" ? "people" : "heart", "var(--c-pink)"))),
+      h("p", { class: "list-footer" }, D.who === "me" ? `אפשר להעביר ${toP()}, והנודניק יציק שם עד שזה נעשה.`
+        : D.who === "partner" ? `הנודניק מציק ${toP()}. כשזה בוצע, מגיעה אליך התראה.`
+        : "הנודניק מציק לשניכם, ומי שמסמן בוצע סוגר לשניים.")) : null,
     hasDue && !r.done_at && headsUpOn() ? headsUpSection(r, now) : null,
     h("section", { class: "section" },
       h("div", { class: "list" },
-        selectRow("מגירה", D.category_id, cats, (v) => { D.category_id = v; renderDetail(); },
+        theirs ? null : selectRow("מגירה", D.category_id, cats, (v) => { D.category_id = v; renderDetail(); },
           settingIcon("grid", catColor(catById(D.category_id)))),
         selectRow("עדיפות", D.priority, [["low", "נמוכה"], ["normal", "רגילה"], ["high", "גבוהה ‼︎"]],
           (v) => { D.priority = v; renderDetail(); }, settingIcon("bell", "var(--c-pink)")))),
     h("section", { class: "section" },
       h("div", { class: "list" },
-        h("button", { class: "row action destructive", onclick: () => { const id = D.id; closeSheet(d); D = null; deleteReminder(id); } },
-          "מחיקת הפתק"))),
-    h("p", { class: "meta-foot" }, [created, { voice: "מהקלטה", share: "מקיצור הדרך באייפון", telegram: "מטלגרם" }[r.source]].filter(Boolean).join(" · ")));
+        theirs
+          ? h("button", { class: "row action destructive", onclick: () => { const id = D.id; closeSheet(d); D = null; handOver(id, "partner"); } },
+            `להחזיר ${toP()}`)
+          : h("button", { class: "row action destructive", onclick: () => { const id = D.id; closeSheet(d); D = null; deleteReminder(id); } },
+            "מחיקת הפתק"))),
+    h("p", { class: "meta-foot" }, [created, theirs ? `נכתב ${fromP()}` : null,
+      { voice: "מהקלטה", share: "מקיצור הדרך באייפון", telegram: "מטלגרם" }[r.source]].filter(Boolean).join(" · ")));
   d.replaceChildren(head, body);
 }
 
@@ -1336,6 +1515,28 @@ const browserOk = () => { try { return localStorage.getItem(BROWSER_OK) === "1";
 function renderInstall() {
   const step = (n, text, extra) => h("li", { class: "install-step" },
     h("span", { class: "install-num" }, String(n)), h("span", {}, text, extra || null));
+  if (S.pendingInvite) {
+    // An invitation opened in Safari: the code has to travel to the Home Screen app by hand.
+    const code = showInvite(S.pendingInvite);
+    $(VIEWS.join).replaceChildren(h("div", { class: "center-card" },
+      pairHero(null, null),
+      h("h1", { class: "t-title2", style: { margin: "0 0 8px" } }, "הזמנה לנודניק לשניים"),
+      h("p", { style: { color: "var(--label-2)", margin: "0 0 18px" } },
+        "באייפון נודניק עובד מהמסך הבית, ושם גם מגיעות ההתראות. ככה מצטרפים:"),
+      h("div", { class: "invite-card" },
+        h("div", { class: "invite-code mono", dir: "ltr" }, code),
+        h("button", { class: "btn btn-prominent btn-block", onclick: () => copyText(code).then(() => toast("הקוד הועתק")) }, "העתקת הקוד")),
+      h("ol", { class: "install-steps" },
+        step(1, "מעתיקים את הקוד (הכפתור למעלה)"),
+        step(2, "כפתור השיתוף ", h("span", { class: "install-glyph" }, icon("share"))),
+        step(3, "גוללים ובוחרים ״הוספה למסך הבית״"),
+        step(4, "פותחים את נודניק ממסך הבית ומדביקים את הקוד")),
+      h("button", {
+        class: "btn btn-plain", style: { marginBlockStart: "18px" },
+        onclick: () => { try { localStorage.setItem(BROWSER_OK, "1"); } catch { /* ignore */ } S.installGate = false; showView(); },
+      }, "להמשיך בדפדפן בכל זאת")));
+    return;
+  }
   $(VIEWS.join).replaceChildren(h("div", { class: "center-card" },
     h("img", { class: "app-glyph", src: "icons/icon-192.png", alt: "" }),
     h("h1", { class: "t-title2", style: { margin: "0 0 8px" } }, "קודם מוסיפים למסך הבית"),
@@ -1354,12 +1555,35 @@ function renderInstall() {
 
 function renderJoin() {
   if (S.installGate) { renderInstall(); return; }
+  // Most phones that land here were invited (נודניק לשניים); the owner's other devices use the personal code.
+  const code = h("input", {
+    class: "field mono invite-input", value: showInvite(S.pendingInvite || ""), placeholder: "XXXX-XXXX",
+    "aria-label": "קוד ההזמנה", autocomplete: "off", autocapitalize: "characters", spellcheck: false, dir: "ltr", maxLength: 80,
+  });
+  const name = h("input", { class: "field", placeholder: "השם שלך", "aria-label": "השם שלך", maxLength: 30, autocomplete: "given-name" });
+  const go = h("button", { class: "btn btn-prominent btn-large btn-block", style: { marginBlockStart: "12px" } }, icon("heart"), "הצטרפות");
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    if (!(await joinWithInvite(code.value, name.value, { fresh: true }))) go.disabled = false;
+  });
+  const paste = navigator.clipboard?.readText ? h("button", {
+    class: "btn btn-plain btn-small invite-paste",
+    onclick: async () => {
+      try { code.value = showInvite(normInvite(await navigator.clipboard.readText())); } catch { toast("אפשר להדביק עם לחיצה ארוכה בשדה"); }
+    },
+  }, "הדבקה") : null;
   $(VIEWS.join).replaceChildren(h("div", { class: "center-card" },
-    h("img", { class: "app-glyph", src: "icons/icon-192.png", alt: "" }),
-    h("h1", { class: "t-title2", style: { margin: "0 0 8px" } }, "נודניק כבר מחובר במכשיר אחר"),
-    h("p", { style: { color: "var(--label-2)", margin: "0 0 22px" } },
-      "כדי לראות כאן את אותן תזכורות, מדביקים את הקוד האישי מהמכשיר הראשון (הגדרות ← המכשירים שלי ← העתקה)."),
-    ...joinForm(() => {})));
+    pairHero(null, null),
+    h("h1", { class: "t-title2", style: { margin: "0 0 8px" } }, "הצטרפות לנודניק לשניים"),
+    h("p", { style: { color: "var(--label-2)", margin: "0 0 20px" } },
+      "מקלידים את קוד ההזמנה שהגיע מבן או מבת הזוג. נפתח כאן חשבון משלך, ומשימות שיעבירו אליך יגיעו לכאן."),
+    h("div", { class: "invite-field" }, code, paste),
+    name,
+    go,
+    h("div", { class: "or-line" }, h("span", {}, "או")),
+    h("p", { style: { color: "var(--label-2)", margin: "0 0 12px", fontSize: ".9rem" } },
+      "זה החשבון שלי ממכשיר אחר? מדביקים את הקוד האישי (הגדרות ← המכשירים שלי ← העתקה)."),
+    h("button", { class: "btn btn-tinted btn-block", onclick: () => openJoinSheet() }, "חיבור עם הקוד האישי")));
 }
 function openJoinSheet() {
   const d = $("#sheet-join");
@@ -1572,7 +1796,7 @@ function callSection(s) {
     settingIcon("phone", "var(--c-green)"))];
   if (c.enabled) {
     const input = h("input", {
-      type: "text", class: "row-input", dir: "ltr", value: c.user || "", placeholder: mine || "@username",
+      type: "text", class: "tg-input", dir: "ltr", value: c.user || "", placeholder: mine || "@username",
       "aria-label": "למי להתקשר", autocomplete: "off", autocapitalize: "off", spellcheck: false,
     });
     input.addEventListener("change", () => {
@@ -1765,9 +1989,296 @@ function renderTelegramSheet() {
       ...sections));
 }
 
+// ============================================================ נודניק לשניים (the partner sheet)
+// One account invites the other with an 8-character code, shown once. The other
+// phone types it in: with no account yet, that makes one (even while new accounts
+// are closed). After that, reminders can be handed over from "של מי".
+let P = null; // { code, busy, myName, partnerName, joinCode }
+const INVITE_STORE = "nudnik.invite";
+const dayMonthLong = new Intl.DateTimeFormat("he-IL", { day: "numeric", month: "numeric" });
+
+/** What was typed or pasted (a code in any case, with spaces or a dash, or the whole link) -> "K7MPQ3XD". */
+function normInvite(v) {
+  const m = /[?&]invite=([^&#\s]+)/.exec(v || "");
+  return String(m ? m[1] : v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+const showInvite = (c) => (c.length === 8 ? `${c.slice(0, 4)}-${c.slice(4)}` : c);
+function inviteLink(code) {
+  const u = new URL(location.href);
+  u.search = `?invite=${normInvite(code)}`;
+  u.hash = "";
+  return u.href;
+}
+function inviteText(code) {
+  return [
+    "הזמנה לנודניק לשניים 💞",
+    "ככה נוכל להעביר משימות בינינו, והנודניק יציק עד שזה נעשה.",
+    "",
+    `באייפון: פותחים את הקישור בספארי, כפתור השיתוף ← ״הוספה למסך הבית״, פותחים את נודניק ממסך הבית ומקלידים את הקוד ${code}`,
+    "",
+    inviteLink(code),
+  ].join("\n");
+}
+function forgetPendingInvite() {
+  S.pendingInvite = null;
+  try { localStorage.removeItem(INVITE_STORE); } catch { /* ignore */ }
+}
+
+function openPartnerSheet({ joinCode = null } = {}) {
+  P = {
+    code: null, busy: false, myName: S.me?.name || "", partnerName: S.invite?.name || "",
+    joinCode: showInvite(joinCode || S.pendingInvite || ""),
+  };
+  renderPartnerSheet();
+  openSheet($("#sheet-partner"));
+}
+function closePartnerSheet() {
+  closeSheet($("#sheet-partner"));
+  P = null;
+  forgetPendingInvite(); // an invitation link opens this sheet once, not on every launch
+}
+
+async function makeInvite() {
+  const name = P.myName.trim();
+  if (!name) { toast("קודם השם שלך, כמו שבן או בת הזוג יראו אותו"); $("#pair-my-name")?.focus(); return; }
+  P.busy = true;
+  renderPartnerSheet();
+  try {
+    const res = await api.invitePartner(name, P.partnerName.trim() || null);
+    P.code = res.code;
+    S.invite = res.invite;
+    S.me = res.me || { name };
+    saveCache();
+  } catch (e) { toast(errorText(e)); }
+  P.busy = false;
+  renderPartnerSheet();
+  render();
+}
+
+async function cancelInvite() {
+  P.busy = true;
+  renderPartnerSheet();
+  try {
+    await api.cancelInvite();
+    S.invite = null;
+    P.code = null;
+    saveCache();
+    toast("ההזמנה בוטלה. הקוד כבר לא עובד.");
+  } catch (e) { toast(errorText(e)); }
+  P.busy = false;
+  renderPartnerSheet();
+  render();
+}
+
+async function sendInvite(code) {
+  const text = inviteText(code);
+  try {
+    if (navigator.share) { await navigator.share({ text }); return; }
+  } catch (e) {
+    if (e?.name === "AbortError") return;
+  }
+  await copyText(text);
+  toast("ההזמנה הועתקה. אפשר להדביק בוואטסאפ");
+}
+
+/** Accept an invitation on this phone. Without an account, this is what makes one. */
+async function joinWithInvite(rawCode, name, { fresh = false } = {}) {
+  const code = normInvite(rawCode);
+  if (code.length !== 8) { toast("הקוד הוא 8 אותיות ומספרים, כמו K7MP-Q3XD"); return false; }
+  const key = fresh ? getKey() || newKey() : undefined;
+  try {
+    const res = await api.joinPartner(code, (name || "").trim() || null, S.tz, key);
+    forgetPendingInvite();
+    if (fresh) {
+      setKey(key);
+      localStorage.removeItem(CACHE);
+      location.replace(location.pathname);
+      return true;
+    }
+    S.partner = { name: res.partner?.name || null, since: new Date().toISOString() };
+    S.me = res.me || S.me;
+    S.invite = null;
+    saveCache();
+    await refresh();
+    toast(`💞 נודניק לשניים עם ${partnerName()}`);
+    return true;
+  } catch (e) {
+    toast(errorText(e));
+    return false;
+  }
+}
+
+async function unlinkPartner() {
+  P.busy = true;
+  renderPartnerSheet();
+  try {
+    const name = partnerName();
+    await api.unlinkPartner();
+    S.partner = null;
+    saveCache();
+    await refresh();
+    toast(`החיבור עם ${name} נותק. כל משימה חזרה למי שכתב אותה.`);
+  } catch (e) { toast(errorText(e)); }
+  if (P) { P.busy = false; renderPartnerSheet(); }
+  render();
+}
+
+let nameTimer = 0;
+function saveMyName(value) {
+  clearTimeout(nameTimer);
+  nameTimer = setTimeout(async () => {
+    const name = value.trim();
+    if (!name || name === S.me?.name) return;
+    try {
+      const res = await api.saveName(name);
+      S.me = { name: res.name ?? name };
+      saveCache();
+    } catch (e) { toast(errorText(e)); }
+  }, 600);
+}
+
+/** Two little notes with the two names, and a heart between them. */
+function pairHero(mine, theirs) {
+  return h("div", { class: "pair-hero", "aria-hidden": "true" },
+    h("span", { class: "pair-note tone-yellow hand" }, mine || "אני"),
+    h("span", { class: "pair-heart" }, icon("heart")),
+    h("span", { class: `pair-note tone-pink hand ${theirs ? "" : "empty"}` }, theirs || "?"));
+}
+
+function codeInput(value, onInput) {
+  const el = h("input", {
+    class: "row-input mono invite-input", value, placeholder: "XXXX-XXXX", "aria-label": "קוד ההזמנה",
+    autocomplete: "off", autocapitalize: "characters", spellcheck: false, dir: "ltr", maxLength: 80,
+  });
+  el.addEventListener("input", () => onInput(el.value));
+  return el;
+}
+function nameInput(id, value, placeholder, onInput) {
+  const el = h("input", { class: "row-input", id, value, placeholder, maxLength: 30, autocomplete: "off", "aria-label": placeholder });
+  el.addEventListener("input", () => onInput(el.value));
+  return el;
+}
+
+function renderPartnerSheet() {
+  const d = $("#sheet-partner");
+  if (!P) return;
+  const b = (t) => h("b", {}, t);
+  const step = (n, ...content) => h("li", { class: "install-step share-step" },
+    h("span", { class: "install-num" }, String(n)), h("div", { class: "share-step-text" }, ...content));
+  const body = [];
+
+  if (S.partner) {
+    const name = partnerName();
+    const since = S.partner.since ? ` מ־${dayMonthLong.format(new Date(S.partner.since))}` : "";
+    body.push(pairHero(S.me?.name, name),
+      h("p", { class: "share-intro center" }, `נודניק לשניים עם ${name}${since}.`),
+      h("section", { class: "section" },
+        h("h3", { class: "list-header" }, "איך זה עובד"),
+        h("ol", { class: "install-steps" },
+          step(1, "בפתק, ב", b("של מי"), ", בוחרים ", b(name), " או ", b("שנינו"), `. אפשר גם לכתוב או להגיד לסירי ״תזכיר ${toP(name)} לקנות חלב״.`),
+          step(2, `הנודניק מציק בטלפון של ${name} עד שמסמנים בוצע. כשזה בוצע, מגיעה אליך התראה.`),
+          step(3, `משימה שמגיעה ${fromP(name)} אפשר לסמן בוצע, לדחות או להחזיר.`),
+          step(4, `בשיחה מוואטסאפ עם ${name}, Claude מחלק את המשימות לפי מי שהתחייב.`),
+          step(5, "הכל נמצא במגירה ", b(`💞 עם ${name}`), "."))),
+      h("section", { class: "section" },
+        h("div", { class: "list" },
+          h("label", { class: "row" }, h("span", { class: "row-title nowrap" }, "השם שלי"),
+            nameInput("pair-my-name", S.me?.name || "", "השם שלך", (v) => saveMyName(v)))),
+        h("p", { class: "list-footer" }, `ככה ${name} רואה את השם שלך בהתראות.`)),
+      h("section", { class: "section" },
+        h("div", { class: "list" },
+          h("button", {
+            class: "row action destructive", disabled: P.busy,
+            onclick: (e) => openMenu(e.currentTarget, [{ label: `לנתק את החיבור עם ${name}`, destructive: true, run: unlinkPartner }]),
+          }, "ניתוק")),
+        h("p", { class: "list-footer" }, "בניתוק כל משימה חוזרת למי שכתב אותה, וכל אחד ממשיך עם החשבון שלו.")));
+  } else {
+    body.push(pairHero(P.myName.trim() || S.me?.name, P.partnerName.trim() || S.invite?.name));
+    if (P.code) {
+      body.push(
+        h("section", { class: "section" },
+          h("h3", { class: "list-header" }, "ההזמנה מוכנה"),
+          h("div", { class: "invite-card" },
+            h("div", { class: "invite-code mono", dir: "ltr" }, P.code),
+            h("div", { class: "invite-actions" },
+              h("button", { class: "btn btn-prominent", onclick: () => sendInvite(P.code) }, icon("share"), "שליחה"),
+              h("button", { class: "btn btn-tinted", onclick: () => copyText(P.code).then(() => toast("הקוד הועתק")) }, "העתקת הקוד"))),
+          h("p", { class: "list-footer" }, `הקוד מוצג רק עכשיו, ועובד פעם אחת עד ${dayMonthLong.format(new Date(S.invite?.expires_at || Date.now() + 7 * 864e5))}. מי שמחזיק בו יכול להתחבר, אז שולחים רק לבן או לבת הזוג.`)),
+        h("section", { class: "section" },
+          h("h3", { class: "list-header" }, "בטלפון השני"),
+          h("ol", { class: "install-steps" },
+            step(1, "פותחים את הקישור מההזמנה באייפון, ב", b("ספארי"), "."),
+            step(2, "כפתור השיתוף ", h("span", { class: "install-glyph" }, icon("share")), " ← ", b("הוספה למסך הבית"), "."),
+            step(3, "פותחים את נודניק ממסך הבית, מקלידים את הקוד ומפעילים התראות."))));
+    } else if (S.invite) {
+      body.push(
+        h("p", { class: "share-intro center" }, "ההזמנה נשלחה ומחכה. ברגע שהקוד יוקלד בטלפון השני, תגיע אליך התראה."),
+        h("section", { class: "section" },
+          h("div", { class: "list" },
+            h("div", { class: "row" }, settingIcon("clock", "var(--c-orange)"),
+              h("span", { class: "row-title" }, S.invite.name ? `הזמנה ${toP(S.invite.name)}` : "הזמנה פתוחה"),
+              h("span", { class: "row-value" }, `עד ${dayMonthLong.format(new Date(S.invite.expires_at))}`)),
+            h("button", { class: "row action", disabled: P.busy, onclick: makeInvite }, "הזמנה חדשה (עם קוד חדש)"),
+            h("button", { class: "row action destructive", disabled: P.busy, onclick: cancelInvite }, "ביטול ההזמנה")),
+          h("p", { class: "list-footer" }, "את הקוד רואים רק כשיוצרים אותו. אם הוא אבד, יוצרים הזמנה חדשה והקודמת מפסיקה לעבוד.")));
+    } else {
+      body.push(
+        h("p", { class: "share-intro center" },
+          "מעבירים משימה לבן או לבת הזוג, והנודניק מציק בטלפון שלהם עד שזה נעשה. כשזה בוצע, מגיעה אליך התראה. כל חשבון נשאר נפרד: משותף רק מה שמעבירים או מסמנים ״ביחד״."),
+        h("section", { class: "section" },
+          h("h3", { class: "list-header" }, "להזמין"),
+          h("div", { class: "list" },
+            h("label", { class: "row" }, h("span", { class: "row-title nowrap" }, "השם שלי"),
+              nameInput("pair-my-name", P.myName, "כמו שיופיע בהתראות", (v) => { P.myName = v; syncHero(); })),
+            h("label", { class: "row" }, h("span", { class: "row-title nowrap" }, "בן או בת הזוג"),
+              nameInput("pair-partner-name", P.partnerName, "השם (לא חובה)", (v) => { P.partnerName = v; syncHero(); }))),
+          h("button", { class: "btn btn-prominent btn-large btn-block pair-cta", disabled: P.busy, onclick: makeInvite },
+            P.busy ? h("span", { class: "spinner" }) : icon("heart"), "יצירת הזמנה"),
+          h("p", { class: "list-footer" }, "ההזמנה היא קוד של 8 תווים, טובה לשבוע ולפעם אחת. שולחים אותה בוואטסאפ, ובצד השני מקלידים אותה בנודניק.")));
+    }
+    if (!P.code) {
+      const join = h("button", { class: "btn btn-tinted btn-small", disabled: P.busy }, "חיבור");
+      join.addEventListener("click", async () => {
+        P.busy = true;
+        join.disabled = true;
+        const ok = await joinWithInvite(P.joinCode, S.me?.name || P.myName);
+        if (P) { P.busy = false; ok ? renderPartnerSheet() : (join.disabled = false); }
+        render();
+      });
+      body.push(h("section", { class: "section" },
+        h("h3", { class: "list-header" }, "קיבלתי הזמנה"),
+        h("div", { class: "list" },
+          h("div", { class: "row" }, codeInput(P.joinCode, (v) => { P.joinCode = v; }), join)),
+        h("p", { class: "list-footer" }, "מקלידים כאן את הקוד שהגיע. החשבון הזה מתחבר, והתזכורות שבו נשארות.")));
+    }
+  }
+
+  d.replaceChildren(
+    h("div", { class: "sheet-head" },
+      h("div", { class: "sheet-grabber" }),
+      h("div", { class: "sheet-bar" },
+        h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closePartnerSheet }, icon("xmark")),
+        h("h2", { id: "partner-title" }, "נודניק לשניים"),
+        h("span", {}))),
+    h("div", { class: "sheet-body" }, ...body));
+}
+/** The names on the two notes follow what is typed, without re-rendering the inputs. */
+function syncHero() {
+  const notes = $("#sheet-partner .pair-hero")?.querySelectorAll(".pair-note");
+  if (!notes) return;
+  notes[0].textContent = P.myName.trim() || "אני";
+  notes[1].textContent = P.partnerName.trim() || "?";
+  notes[1].classList.toggle("empty", !P.partnerName.trim());
+}
+
 // ============================================================ deep links from notifications
 function handleDeepLink(href = location.href) {
   const u = new URL(href, location.href);
+  if (u.searchParams.get("shared")) {
+    history.replaceState(null, "", location.pathname);
+    navigate(() => { S.tab = "cats"; S.catId = "partner"; });
+    return;
+  }
   const id = u.searchParams.get("r");
   if (!id) return;
   const action = u.searchParams.get("action");
@@ -1786,6 +2297,9 @@ async function refresh() {
     S.settings = st.settings || DEFAULT_SETTINGS;
     S.share = st.share ?? null;
     S.telegram = st.telegram ?? null;
+    S.me = st.me || S.me;
+    S.partner = st.partner ?? null;
+    S.invite = st.invite ?? null;
     S.loaded = true;
     saveCache();
     if (!document.querySelector("dialog.sheet[open]")) render();
@@ -1806,6 +2320,12 @@ async function ensureSession() {
       showView();
       return false;
     }
+    if (!key && S.pendingInvite) {
+      // An invited phone: its account comes from the invitation, on the join screen.
+      S.joined = false;
+      showView();
+      return false;
+    }
     if (!key) {
       const k = newKey();
       await api.session(S.tz, { key: k });
@@ -1818,6 +2338,22 @@ async function ensureSession() {
     if (e.code === "signup_closed" || e.code === "unknown_code") { S.joined = false; showView(); return false; }
     if (e.code === "offline") toast("אין חיבור. מוצג המידע האחרון");
     return Boolean(getKey());
+  }
+}
+
+/** An invitation link (?invite=K7MPQ3XD): keep the code for the join screen and clean the address. */
+function readInviteParam() {
+  const u = new URL(location.href);
+  const code = normInvite(u.searchParams.get("invite") || "");
+  if (code.length === 8) {
+    S.pendingInvite = code;
+    try { localStorage.setItem(INVITE_STORE, code); } catch { /* ignore */ }
+  } else {
+    try { S.pendingInvite = localStorage.getItem(INVITE_STORE) || null; } catch { /* ignore */ }
+  }
+  if (u.searchParams.has("invite")) {
+    u.searchParams.delete("invite");
+    history.replaceState(null, "", u.pathname + u.search + u.hash);
   }
 }
 
@@ -1836,8 +2372,10 @@ async function boot() {
   makeSheet($("#sheet-join"));
   makeSheet($("#sheet-share"), { onRequestClose: () => { closeSheet($("#sheet-share")); SH = null; } });
   makeSheet($("#sheet-telegram"), { onRequestClose: closeTelegramSheet });
+  makeSheet($("#sheet-partner"), { onRequestClose: closePartnerSheet });
 
   loadCache();
+  readInviteParam();
   showView();
   registerServiceWorker();
   navigator.serviceWorker?.addEventListener("message", (e) => {
@@ -1853,6 +2391,10 @@ async function boot() {
     syncPush(api, S.config.vapidPublicKey).then(async () => { S.push = await pushStatus(); render(); });
   }
   handleDeepLink();
+  if (S.pendingInvite && !isDemo) {
+    if (S.partner) forgetPendingInvite();
+    else openPartnerSheet({ joinCode: S.pendingInvite });
+  }
 
   let ticks = 0;
   setInterval(() => {

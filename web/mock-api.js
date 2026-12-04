@@ -66,7 +66,10 @@ export class MockApi {
   async session() { return { created: false, tz: "Asia/Jerusalem", settings: this.db.settings }; }
   async state() {
     await wait(120);
-    return { categories: this.cats(), reminders: this.db.reminders, settings: this.db.settings, tz: "Asia/Jerusalem" };
+    return {
+      categories: this.cats(), reminders: this.db.reminders, settings: this.db.settings, tz: "Asia/Jerusalem",
+      me: { name: this.db.name || null }, partner: null, invite: this.db.invite || null,
+    };
   }
   async parse(text) {
     await wait(900);
@@ -165,6 +168,17 @@ export class MockApi {
     return { settings: this.db.settings };
   }
   async transcribe() { throw new Error("stt_unavailable"); }
+  // נודניק לשניים needs a second phone, so the demo only shows the screens.
+  async saveName(name) { this.db.name = name; this.save(); return { name }; }
+  async invitePartner(name, partnerName) {
+    this.db.name = name;
+    this.db.invite = { name: partnerName || null, created_at: new Date().toISOString(), expires_at: new Date(Date.now() + 7 * 864e5).toISOString() };
+    this.save();
+    return { code: "K7MP-Q3XD", invite: this.db.invite, me: { name } };
+  }
+  async cancelInvite() { delete this.db.invite; this.save(); return { invite: null }; }
+  async joinPartner() { throw new Error("demo"); }
+  async unlinkPartner() { return { partner: null }; }
 }
 
 export { toLocalInput };

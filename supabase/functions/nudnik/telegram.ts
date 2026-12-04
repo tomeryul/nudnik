@@ -586,7 +586,8 @@ async function sendList(sql: Sql, bot: Bot, userId: string, chatId: number) {
   const rows = await sql`
     select r.id, r.title, r.priority, r.due_at, r.ignored_nags, c.emoji
     from nudnik.reminders r left join nudnik.categories c on c.id = r.category_id
-    where r.user_id = ${userId} and r.done_at is null and r.due_at is not null and r.due_at < ${endOfToday}
+    where ((r.user_id = ${userId} and (r.assignee_id is null or r.together)) or r.assignee_id = ${userId}) -- theirs to do
+      and r.done_at is null and r.due_at is not null and r.due_at < ${endOfToday}
     order by r.due_at limit 8`;
   if (!rows.length) {
     await tgTry(bot.token, "sendMessage", { chat_id: chatId, text: "אין כרגע כלום באיחור או להיום 🎉" });
