@@ -354,6 +354,7 @@ function reminderRow(r, now, { showCategory = true, when = null, showWho = true 
   if (r.done_at && dayDiff(new Date(r.done_at), now) !== 0) meta.push(h("span", { class: "meta" }, `הושלם ${formatDue(r.done_at, now)}`));
   else if (overdue) meta.push(h("span", { class: "meta overdue" }, `באיחור של ${formatAgo(r.due_at, now)}`));
   else if (r.due_at && !r.done_at && !when) meta.push(h("span", { class: "meta" }, icon("clock"), formatDue(r.due_at, now)));
+  if (r.progress && !r.done_at) meta.push(h("span", { class: "meta progress" }, icon("pencil"), h("span", {}, r.progress)));
   if (waitsForPlace(r)) meta.push(h("span", { class: "meta place" }, icon("pin"), placeText(r.place)));
   if (r.repeat && !r.done_at) meta.push(h("span", { class: "meta" }, icon("repeat"), repeatText(r.repeat)));
   if (!r.done_at && r.nag_count > 0) {
@@ -1675,9 +1676,13 @@ function renderDetail() {
           : waitsForPlace(r) ? placeText(r.place) : "בלי מועד"),
       r.repeat ? h("div", { class: "hero-nag hand" }, icon("repeat"), " ", repeatText(r.repeat)) : null,
       nagInfo ? h("div", { class: "hero-nag hand" }, nagInfo) : null,
+      r.progress ? h("div", { class: "progress-last" }, icon("pencil"), h("span", {}, r.progress),
+        r.progress_at ? h("span", { class: "progress-ago" }, ` · ${agoText(r.progress_at, now)}`) : null) : null,
       h("div", { class: "hero-actions" },
         h("button", { class: "btn btn-success", onclick: () => { closeSheet(d); D = null; setDone(r.id, true); } }, icon("check"), "בוצע"),
-        snoozeBtn));
+        snoozeBtn,
+        h("button", { class: "btn btn-tinted hero-progress", onclick: () => { const id = r.id; closeSheet(d); D = null; openProgress(id); } },
+          icon("send"), "מה התקדם?")));
   }
 
   const title = h("input", { class: "title-input hand", value: D.title, "aria-label": "כותרת", maxLength: 300 });
@@ -1749,6 +1754,170 @@ function renderDetail() {
     h("p", { class: "meta-foot" }, [created, theirs ? `נכתב ${fromP()}` : null,
       { voice: "מהקלטה", share: "מקיצור הדרך באייפון", telegram: "מטלגרם" }[r.source]].filter(Boolean).join(" · ")));
   fillSheet(d, D.id, head, body);
+}
+
+// ============================================================ "מה התקדם?" (progress)
+// A reminder's notification opens this. iPhone shows no buttons or reply field on a
+// Home Screen web app's notification, so the answer is typed here (or dictated with
+// the keyboard's mic). Claude marks it done, or notes where it stands and when to
+// remind next; that time can be changed right here.
+let PG = null; // { id, text, phase: "write" | "busy" | "done", out }
+const PROGRESS_CHIPS = ["התחלתי", "עשיתי חצי", "מחכה לתשובה", "לא הספקתי היום"];
+const agoText = (iso, now) => { const a = formatAgo(iso, now); return a === "עכשיו" ? a : `לפני ${a}`; };
+
+function openProgress(id) {
+  const r = S.reminders.find((x) => x.id === id);
+  if (!r) { toast("התזכורת לא נמצאה"); return; }
+  if (r.done_at) { openDetail(id); return; }
+  PG = { id, text: "", phase: "write", out: null };
+  renderProgress();
+  openSheet($("#sheet-progress"));
+}
+function closeProgress() {
+  closeSheet($("#sheet-progress"));
+  PG = null;
+}
+
+async function sendProgress() {
+  if (!PG || PG.phase !== "write" || !PG.text.trim()) return;
+  const id = PG.id;
+  PG.phase = "busy";
+  document.activeElement?.blur?.();
+  renderProgress();
+  try {
+    const res = await api.progress(id, PG.text.trim());
+    upsertReminder(res.reminder);
+    if (res.next) upsertReminder(res.next); // done, and it repeats: its next time
+    saveCache();
+    render();
+    updateBadge();
+    if (PG?.id !== id) { toast(res.done ? "סומן בוצע" : "עודכן"); return; }
+    PG.phase = "done";
+    PG.out = res;
+    renderProgress();
+  } catch (e) {
+    if (PG?.id === id) { PG.phase = "write"; renderProgress(); }
+    toast(errorText(e));
+  }
+}
+
+/** The next reminder after an update, picked again by hand. A repeating one is snoozed, so its series keeps its days. */
+async function moveProgressTime(r, iso) {
+  try {
+    const res = await api.updateReminder(r.id, r.repeat ? { snooze_until: iso } : { due_at: iso });
+    upsertReminder(res.reminder);
+    saveCache();
+    render();
+    if (PG?.out) { PG.out.next_at = iso; PG.out.kept = false; }
+    toast(`נודניק ${formatDue(iso)}`);
+  } catch (e) { toast(errorText(e)); }
+}
+
+function renderProgress() {
+  const d = $("#sheet-progress");
+  if (!PG) return;
+  const r = S.reminders.find((x) => x.id === PG.id);
+  if (!r) { closeProgress(); return; }
+  const now = new Date();
+  const busy = PG.phase === "busy";
+  const finished = PG.phase === "done";
+  const send = h("button", {
+    class: "circle-btn primary", id: "progress-send", "aria-label": finished ? "סיום" : "עדכון",
+    disabled: !finished && (busy || !PG.text.trim()),
+    onclick: finished ? closeProgress : sendProgress,
+  }, busy ? h("span", { class: "spinner" }) : icon(finished ? "check" : "send"));
+  const head = h("div", { class: "sheet-head" },
+    h("div", { class: "sheet-grabber" }),
+    h("div", { class: "sheet-bar" },
+      h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeProgress }, icon("xmark")),
+      h("h2", { id: "progress-title" }, finished ? (PG.out.done ? "כל הכבוד!" : "עודכן") : "מה התקדם?"),
+      send));
+
+  const rc = catById(r.category_id);
+  const overdue = isOverdue(r, now);
+  const when = r.done_at ? `הושלם ${formatDue(r.done_at, now)}`
+    : overdue ? `באיחור של ${formatAgo(r.due_at, now)}`
+    : r.due_at ? formatDue(r.due_at, now) : waitsForPlace(r) ? placeText(r.place) : "בלי מועד";
+  const note = h("div", { class: `hero progress-note tone-${r.done_at ? "green" : overdue ? "yellow" : toneOf(rc)}` },
+    rc ? h("div", { class: "hero-cat" }, catTag(rc)) : null,
+    h("div", { class: "progress-title hand" }, r.title),
+    h("div", { class: `hero-status hand ${overdue && !r.done_at ? "" : "ok"}` }, when),
+    r.progress && !finished
+      ? h("div", { class: "progress-last" }, icon("pencil"), h("span", {}, r.progress),
+        r.progress_at ? h("span", { class: "progress-ago" }, ` · ${agoText(r.progress_at, now)}`) : null)
+      : null);
+
+  const body = h("div", { class: "sheet-body" }, note);
+  if (!finished) {
+    const ta = h("textarea", {
+      class: "compose-text hand", id: "progress-text", rows: 3, maxLength: 600,
+      placeholder: "למשל: עשיתי חצי, נשאר רק הסיכום. אמשיך בערב",
+      "aria-label": "מה התקדם", value: PG.text, readOnly: busy,
+    });
+    ta.addEventListener("input", () => {
+      PG.text = ta.value;
+      const btn = $("#progress-send");
+      if (btn) btn.disabled = !PG.text.trim();
+    });
+    ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) sendProgress(); });
+    const add = (chip) => {
+      PG.text = PG.text.trim() ? `${PG.text.trim()}, ${chip}` : chip;
+      ta.value = PG.text;
+      $("#progress-send").disabled = false;
+      ta.focus();
+    };
+    const snoozeBtn = h("button", { class: "btn btn-tinted", disabled: busy }, icon("clock"), "אחר כך");
+    snoozeBtn.addEventListener("click", () => snoozeMenu(snoozeBtn, r.id, closeProgress));
+    body.append(
+      h("div", { class: "pad progress-pad" }, h("div", { class: "pad-bind", "aria-hidden": "true" }), ta),
+      busy
+        ? h("div", { class: "progress-busy" }, h("span", { class: "spinner" }), h("span", { class: "hand" }, "Claude מעדכן…"))
+        : h("div", { class: "examples progress-chips" }, PROGRESS_CHIPS.map((c) => h("button", { class: "chip", onclick: () => add(c) }, c))),
+      h("p", { class: "hint" }, "Claude יעדכן את הפתק ויקבע מתי להזכיר שוב. אפשר לכתוב גם מתי, או להכתיב עם המיקרופון שבמקלדת."),
+      h("div", { class: "progress-actions" },
+        h("button", { class: "btn btn-success", disabled: busy, onclick: () => { const id = r.id; closeProgress(); setDone(id, true); } },
+          icon("check"), "בוצע"),
+        snoozeBtn),
+      h("button", { class: "btn btn-plain btn-block progress-open", disabled: busy,
+        onclick: () => { const id = r.id; closeProgress(); openDetail(id); } }, "לפתק המלא"));
+  } else if (PG.out.done) {
+    const next = PG.out.next?.due_at;
+    body.append(
+      h("p", { class: "hint progress-said" }, `״${PG.text.trim()}״`),
+      h("div", { class: "progress-result" },
+        h("p", { class: "hand progress-big ok" }, icon("scribble"), " סומן בוצע"),
+        next ? h("p", { class: "progress-line" }, icon("repeat"), `הפעם הבאה ${formatDue(next, now)}`) : null),
+      h("button", { class: "btn btn-gray btn-block", onclick: () => { const id = r.id; closeProgress(); setDone(id, false); } },
+        "זה עוד לא נגמר, להחזיר לרשימה"));
+  } else {
+    const at = PG.out.next_at ? new Date(PG.out.next_at) : null;
+    const timeText = h("span", {}, at ? formatDue(at.toISOString(), now) : "בלי מועד");
+    let picked = null;
+    const picker = pickerInput({ type: "datetime-local", "aria-label": "מתי להזכיר שוב", value: at ? toLocalInput(at) : "" }, {
+      onPick: (v) => {
+        if (!v) return false;
+        picked = new Date(v).toISOString();
+        timeText.textContent = formatDue(picked);
+      },
+      onDone: () => { if (picked && PG) moveProgressTime(r, picked).then(() => PG && renderProgress()); },
+    });
+    body.append(
+      h("p", { class: "hint progress-said" }, `״${PG.text.trim()}״`),
+      h("div", { class: "progress-result" },
+        h("p", { class: "label" }, icon("sparkles"), PG.out.ai === false ? "בלי Claude הפעם: נשמר כמו שכתבת" : "Claude עדכן"),
+        h("p", { class: "hand progress-big" }, PG.out.status || r.progress || "עודכן")),
+      h("section", { class: "section" },
+        h("div", { class: "list" },
+          h("label", { class: "row" },
+            settingIcon("bell", "var(--c-red)"),
+            h("span", { class: "row-title" }, PG.out.kept ? "התזכורת נשארת ל" : "אזכיר שוב"),
+            h("span", { class: "time-pill" }, timeText, picker))),
+        h("p", { class: "list-footer" }, PG.out.kept
+          ? "המועד של הפתק עוד לא הגיע, אז הוא נשאר. אפשר לשנות בהקשה."
+          : PG.out.ai === false ? "בלי Claude זה פשוט בעוד שעתיים. אפשר לשנות בהקשה."
+          : "Claude בחר לפי מה שכתבת. אפשר לשנות בהקשה.")));
+  }
+  fillSheet(d, `${PG.id}:${PG.phase}`, head, body);
 }
 
 // ============================================================ organize sheet
@@ -2391,6 +2560,7 @@ const USAGE_KINDS = {
     label: "תזכורת מוקדמת", icon: "sparkles", color: "linear-gradient(135deg,#8B7CFF,#5A45E6)",
     count: (n) => (n === 1 ? "בדיקה יומית אחת" : `${numFmt.format(n)} בדיקות יומיות`),
   },
+  progress: { label: "״מה התקדם?״", icon: "send", color: "var(--c-purple)", count: (n) => (n === 1 ? "עדכון אחד" : `${numFmt.format(n)} עדכונים`) },
 };
 
 let usageAt = 0;
@@ -3058,6 +3228,7 @@ function handleDeepLink(href = location.href) {
   history.replaceState(null, "", location.pathname);
   if (action === "done") setDone(id, true);
   else if (action === "snooze") snooze(id, { snooze_min: 10 }, "בעוד 10 דקות");
+  else if (u.searchParams.has("update")) openProgress(id); // a reminder's notification: "מה התקדם?"
   else openDetail(id);
 }
 
@@ -3141,6 +3312,7 @@ async function boot() {
   $("#mic-btn").addEventListener("click", openComposeVoice);
   makeSheet($("#sheet-compose"), { onRequestClose: closeCompose });
   makeSheet($("#sheet-detail"), { onRequestClose: () => { closeSheet($("#sheet-detail")); D = null; } });
+  makeSheet($("#sheet-progress"), { onRequestClose: closeProgress });
   makeSheet($("#sheet-organize"), { onRequestClose: () => { O = null; closeSheet($("#sheet-organize")); } });
   makeSheet($("#sheet-category"));
   makeSheet($("#sheet-join"));

@@ -266,6 +266,7 @@ export function escalationMessage(r: EscalatedReminder, nag: string, tz: string,
     r.ignored > 0 ? (r.ignored === 1 ? "התראה אחת בלי תגובה" : `${r.ignored} התראות בלי תגובה`) : null,
   ].filter(Boolean);
   if (meta.length) lines.push(`<i>${meta.join(" · ")}</i>`);
+  lines.push("<i>↩︎ אפשר לענות להודעה הזאת במה שהתקדם, ואעדכן מתי להזכיר שוב</i>");
   const id = hex(r.id);
   const keyboard: Record<string, unknown>[][] = [
     [{ text: "✓ בוצע", callback_data: `d:${id}` }],
@@ -284,9 +285,26 @@ export function escalationMessage(r: EscalatedReminder, nag: string, tz: string,
   };
 }
 
-/** The message after it was handled: no buttons, and what happened. */
-export function closedMessage(title: string, emoji: string | null, state: { done: true } | { until: Date; tz: string }, now = new Date()) {
+/**
+ * The message after it was handled: what happened, and no buttons. After a progress
+ * update it stays the reminder's message: where it stands, when it comes again, and ✓.
+ */
+export function closedMessage(
+  title: string,
+  emoji: string | null,
+  state: { done: true } | { until: Date; tz: string; progress?: string | null },
+  now = new Date(),
+  id: string | null = null,
+) {
   const name = esc(`${emoji ? emoji + " " : ""}${title}`);
+  if ("progress" in state && id) {
+    const lines = [`📝 <b>${name}</b>`, state.progress ? esc(state.progress) : null, `<i>⏰ אזכיר ${whenLabel(state.until, state.tz, now)}</i>`];
+    return {
+      text: lines.filter(Boolean).join("\n"),
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: [[{ text: "✓ בוצע", callback_data: `d:${hex(id)}` }]] },
+    };
+  }
   const text = "done" in state
     ? `✅ <s>${name}</s>\nבוצע. כל הכבוד!`
     : `💤 <b>${name}</b>\n${snoozedLabel(state.until, state.tz, now)}`;
@@ -374,7 +392,11 @@ export async function escalate(sql: Sql, rows: EscalationRow[], nagFor: (r: Esca
 }
 
 export type LiveMessage = { chat_id: string | number; message_id: string | number };
-export type CloseState = { done: true } | { until: Date; tz: string } | { deleted: true };
+export type CloseState =
+  | { done: true }
+  | { until: Date; tz: string }
+  | { until: Date; tz: string; progress: string | null } // a progress update: the message stays, with ✓
+  | { deleted: true };
 
 /** The open Telegram messages of a reminder (one per person it went to). */
 export async function liveMessages(sql: Sql, reminderId: string): Promise<LiveMessage[]> {
@@ -384,6 +406,7 @@ export async function liveMessages(sql: Sql, reminderId: string): Promise<LiveMe
 /**
  * The reminder was done, snoozed, moved or deleted: its open Telegram messages
  * lose their buttons and say what happened (or go away, when it was deleted).
+ * After a progress update they stay its messages (a reply or ✓ still reaches it).
  * Pass `live` when the reminder is already gone.
  */
 export async function closeLive(
@@ -392,8 +415,10 @@ export async function closeLive(
   state: CloseState,
   live?: LiveMessage[],
 ): Promise<LiveMessage[]> {
-  const msgs: LiveMessage[] = live ?? await sql<LiveMessage[]>`
-    delete from nudnik.telegram_messages where reminder_id = ${r.id} returning chat_id, message_id`;
+  const msgs: LiveMessage[] = live ?? ("progress" in state
+    ? await sql<LiveMessage[]>`select chat_id, message_id from nudnik.telegram_messages where reminder_id = ${r.id}`
+    : await sql<LiveMessage[]>`
+      delete from nudnik.telegram_messages where reminder_id = ${r.id} returning chat_id, message_id`);
   if (!msgs.length) return [];
   const bot = await loadBot(sql);
   if (bot) {
@@ -406,7 +431,7 @@ export async function closeLive(
     for (const m of msgs) {
       const where = { chat_id: num(m.chat_id), message_id: num(m.message_id) };
       if ("deleted" in state) await tgTry(bot.token, "deleteMessage", where, 4000);
-      else await tgTry(bot.token, "editMessageText", { ...where, ...closedMessage(r.title, emoji ?? null, state) }, 4000);
+      else await tgTry(bot.token, "editMessageText", { ...where, ...closedMessage(r.title, emoji ?? null, state, new Date(), r.id) }, 4000);
     }
   }
   return msgs;
@@ -422,6 +447,12 @@ export interface WebhookDeps {
    * (which also closes its Telegram messages). null when it isn't theirs to change.
    */
   update: (userId: string, id: string, action: Exclude<ButtonAction, { kind: "test" }>) => Promise<ButtonOutcome | null>;
+  /**
+   * A reply to a reminder's message, as `userId`: Claude reads how it's going and
+   * updates it, the same way the app's "מה התקדם?" does. Returns the answer to
+   * send, or null when the reminder isn't theirs (any more).
+   */
+  progress?: (userId: string, id: string, text: string) => Promise<string | null>;
 }
 
 /** Runs work after the response when the platform allows it (Supabase), else before. */
@@ -435,7 +466,7 @@ function later(work: Promise<unknown>): Promise<unknown> {
 }
 
 const NOT_LINKED = "הבוט הזה שולח תזכורות מנודניק. מחברים אותו מהאפליקציה: הגדרות ← טלגרם ← חיבור.";
-const HOW_TO = "כשמתעלמים מתזכורת היא מגיעה גם לכאן, עם ✓ בוצע ודחייה.\nאפשר גם לכתוב לי פתק, למשל ״מחר בשמונה להתקשר לאמא״, או להעביר לכאן הודעה, והוא יישמר בנודניק.\n/list מראה מה פתוח עכשיו.";
+const HOW_TO = "כשמתעלמים מתזכורת היא מגיעה גם לכאן, עם ✓ בוצע ודחייה. אפשר גם לענות לה במה שהתקדם (״עשיתי חצי, אמשיך בערב״), ואעדכן מתי להזכיר שוב.\nאפשר גם לכתוב לי פתק, למשל ״מחר בשמונה להתקשר לאמא״, או להעביר לכאן הודעה, והוא יישמר בנודניק.\n/list מראה מה פתוח עכשיו.";
 
 /** POST /telegram/webhook: button taps, /start <code>, and notes sent to the bot. */
 export async function handleWebhook(sql: Sql, req: Request, deps: WebhookDeps): Promise<Response> {
@@ -531,6 +562,15 @@ async function onMessage(sql: Sql, bot: Bot, msg: any, deps: WebhookDeps) {
   if (/^\/list(?:@\w+)?$/.test(text)) return void await sendList(sql, bot, link.user_id, chat.id);
   if (/^\/help(?:@\w+)?$/.test(text)) return void await reply(HOW_TO);
 
+  // A reply to a reminder's message: how it's going ("עשיתי חצי, אמשיך בערב").
+  // Telegram on iPhone sends a reply typed into a notification this way too.
+  const about = text && deps.progress ? await repliedReminder(sql, chat.id, msg.reply_to_message) : null;
+  if (about) {
+    await tgTry(bot.token, "sendChatAction", { chat_id: chat.id, action: "typing" });
+    const out = await deps.progress!(link.user_id, about, text);
+    if (out) return void await reply(out, { reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true } });
+  }
+
   // A note (typed or forwarded), maybe with a picture: save it, like the Shortcut does.
   let image: { media_type: string; data: string } | null = null;
   if (Array.isArray(msg.photo) && msg.photo.length) image = await downloadPhoto(bot, msg.photo);
@@ -549,6 +589,21 @@ async function onMessage(sql: Sql, bot: Bot, msg: any, deps: WebhookDeps) {
     out = "משהו השתבש בשמירה. כדאי לנסות שוב עוד מעט.";
   }
   await reply(out.replace(/^[‏\s]+/, ""), { reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true } });
+}
+
+/** The reminder a replied-to bot message is about: a reminder's message (by its row, or by its ✓ button). */
+async function repliedReminder(sql: Sql, chatId: number, m: any): Promise<string | null> {
+  if (!m?.message_id || !m.from?.is_bot) return null;
+  const [row] = await sql`
+    select reminder_id from nudnik.telegram_messages where chat_id = ${chatId} and message_id = ${m.message_id}`;
+  if (row) return row.reminder_id;
+  for (const line of m.reply_markup?.inline_keyboard ?? []) {
+    for (const b of line ?? []) {
+      const a = parseButton(b?.callback_data);
+      if (a && a.kind !== "test") return a.id;
+    }
+  }
+  return null;
 }
 
 function forwardName(msg: any): string | null {

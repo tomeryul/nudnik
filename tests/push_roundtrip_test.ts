@@ -106,7 +106,7 @@ const p1 = await decrypt(first.body);
 console.log("payload 1:", p1);
 check(p1.kind === "nag" && p1.title === "🏠 להוציא את הזבל", "title carries category emoji");
 check(p1.body === "⏰ הגיע הזמן!", "first notification says it is time");
-check(p1.url === `./?r=${rid}` && p1.badge === 1, "deep link + badge count");
+check(p1.url === `./?r=${rid}&update=1` && p1.badge === 1, "deep link (opens \"מה התקדם?\") + badge count");
 
 // Second nag: pretend the interval passed.
 await sql`update nudnik.reminders set next_nag_at = now() - interval '1 second' where id = ${rid}`;

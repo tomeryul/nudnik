@@ -35,7 +35,8 @@ const msg = escalationMessage(
   { id, title: "לשלם <ארנונה>", emoji: "🏠", priority: "high", due_at: new Date("2026-12-03T15:30:00Z"), ignored: 3 },
   "עדיין מחכה פה", tz, "https://x.github.io/nudnik/", now,
 );
-check(msg.text === "‼︎ <b>🏠 לשלם &lt;ארנונה&gt;</b>\nעדיין מחכה פה\n<i>⏰ היום ב-17:30 · 3 התראות בלי תגובה</i>", "message text", msg.text);
+check(msg.text === "‼︎ <b>🏠 לשלם &lt;ארנונה&gt;</b>\nעדיין מחכה פה\n<i>⏰ היום ב-17:30 · 3 התראות בלי תגובה</i>\n" +
+  "<i>↩︎ אפשר לענות להודעה הזאת במה שהתקדם, ואעדכן מתי להזכיר שוב</i>", "message text", msg.text);
 check(msg.reply_markup.inline_keyboard.flat().every((b: any) => !b.callback_data || new TextEncoder().encode(b.callback_data).length <= 64), "button data fits 64 bytes");
 check((msg.reply_markup.inline_keyboard.at(-1)![0] as any).url === `https://x.github.io/nudnik/?r=${id}`, "open-in-app link");
 check(closedMessage("א", null, { until: new Date("2026-12-04T07:00:00Z"), tz }, now).text.endsWith("נדחה למחר ב-09:00"), "snoozed text");

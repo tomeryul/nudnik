@@ -222,3 +222,30 @@ export function heuristicHeadsUp(items) {
       : { id: it.id, reason: "heuristic", heads_up: false, lead: null, note: null };
   });
 }
+
+// Offline stand-in for a progress update ("עשיתי חצי, אמשיך בערב"): done when it
+// says so without "half"/"almost"; a time it names; what is left after "נשאר".
+export function heuristicProgress(text, reminder, nowLocal) {
+  const t = text.trim();
+  const partial = /(?:חצי|חלק|כמעט|התחלתי|באמצע|עוד לא|נשאר|מחכה)/.test(t);
+  const done = !partial && /(?:סיימתי|סיימנו|גמרתי|בוצע|עשיתי את זה|הכל מוכן|שילמתי|שלחתי|קניתי)/.test(t);
+  if (done) return { done: true, status: null, next_local: null };
+  const now = fromLocal(nowLocal);
+  const at = (days, hh, mm = 0) => {
+    const d = new Date(now);
+    d.setUTCDate(d.getUTCDate() + days);
+    d.setUTCHours(hh, mm, 0, 0);
+    return d;
+  };
+  let next = null;
+  const inMin = /בעוד\s+(?:(חצי שעה)|(שעתיים)|(שעה)|(\d+)\s*דק)/.exec(t);
+  if (inMin) next = new Date(now.getTime() + (inMin[1] ? 30 : inMin[2] ? 120 : inMin[3] ? 60 : Number(inMin[4])) * 60000);
+  else if (/מחר/.test(t)) next = at(1, /בערב/.test(t) ? 19 : 9);
+  else if (/בערב/.test(t)) next = at(0, 19);
+  else if (/אחרי הצהריים/.test(t)) next = at(0, 16);
+  else if (/מחכה/.test(t)) next = at(1, 10);
+  if (next && next <= now) next = new Date(next.getTime() + 864e5);
+  const left = /נשאר(?:ה|ו)?\s+(?:לי\s+)?(?:רק\s+)?([^,.]+)/.exec(t);
+  const status = left ? `נשאר ${left[1].trim()}`.slice(0, 60) : t.split(/[,.]/)[0].slice(0, 60);
+  return { done: false, status, said_when: Boolean(next) && !/מחכה/.test(t), next_local: next ? toLocal(next) : null };
+}

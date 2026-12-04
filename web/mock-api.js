@@ -1,6 +1,6 @@
 // Demo backend: same interface as the real API, stored in localStorage.
 // Used when no server is configured (e.g. a design preview).
-import { heuristicCommands, heuristicOrganize, heuristicParse } from "./parse-heuristic.js";
+import { heuristicCommands, heuristicOrganize, heuristicParse, heuristicProgress } from "./parse-heuristic.js";
 import { leadTime, nowLocal, toLocalInput } from "./ui.js";
 
 const STORE = "nudnik.demo";
@@ -197,6 +197,24 @@ export class MockApi {
     if ((patch.snooze_min || patch.snooze_until) && !r.due_at) r.due_at = r.next_nag_at;
     this.save();
     return copy({ reminder: r, next, removed, categories: this.cats() });
+  }
+  /** "מה התקדם?": like the server, but read by rough rules instead of Claude. */
+  async progress(id, text) {
+    await wait(900);
+    const r = this.db.reminders.find((x) => x.id === id);
+    if (!r) throw new Error("not found");
+    const now = new Date();
+    const out = heuristicProgress(text, r, nowLocal());
+    const ahead = r.due_at && new Date(r.due_at) > now;
+    let next = out.done ? null : out.next_local ? new Date(out.next_local)
+      : ahead ? null : new Date(now.getTime() + 2 * 36e5);
+    r.progress = out.status ?? r.progress ?? null;
+    r.progress_at = now.toISOString();
+    const patch = out.done ? { done: true } : !next ? {}
+      : r.repeat ? { snooze_until: next.toISOString() } : { due_at: next.toISOString() };
+    const res = await this.updateReminder(id, patch);
+    const at = out.done ? null : res.reminder.next_nag_at || res.reminder.due_at;
+    return { ...res, done: out.done, status: out.status, next_at: at, kept: !out.done && !next };
   }
   async deleteReminder(id) {
     const r = this.db.reminders.find((x) => x.id === id);
