@@ -552,7 +552,11 @@ async function deleteReminder(id, rowEl) {
   }
 }
 
-/** The snooze choices for a reminder. `first` runs before the snooze (a sheet closes and saves its edits). */
+/**
+ * The snooze choices for a reminder: "later" puts the note off to that time (the server
+ * moves its time, so it leaves the fridge). `first` runs before the snooze (a sheet closes
+ * and saves its edits).
+ */
 function snoozeMenu(anchor, id, first) {
   const at = (d) => ({ snooze_until: d.toISOString() });
   const go = (patch, label) => async () => { await first?.(); snooze(id, patch, label); };
@@ -567,13 +571,26 @@ function snoozeMenu(anchor, id, first) {
   const morning = presetTime("tomorrow", now);
   if (now.getHours() < 5) morning.setDate(morning.getDate() - 1);
   const morningLabel = now.getHours() < 5 ? "הבוקר ב־09:00" : "מחר ב־09:00";
-  openMenu(anchor, [...skip,
-    { label: "עוד 10 דקות", icon: "clock", run: go({ snooze_min: 10 }, "בעוד 10 דקות") },
-    { label: "עוד 30 דקות", icon: "clock", run: go({ snooze_min: 30 }, "בעוד חצי שעה") },
-    { label: "עוד שעה", icon: "clock", run: go({ snooze_min: 60 }, "בעוד שעה") },
-    evening ? { label: "הערב ב־19:00", icon: "moon", run: go(at(evening), "הערב ב־19:00") } : null,
-    { label: morningLabel, icon: "sun", run: go(at(morning), morningLabel) },
-  ].filter(Boolean));
+  const inMin = (m) => new Date(now.getTime() + m * 60_000);
+  // "Later" never brings a note forward: a choice before its own time (the one in the
+  // open sheet, which is saved first) is left out. Further ahead than all of them, it
+  // can go a day after its time.
+  const dueIso = D?.id === id ? D.due_at : r?.due_at;
+  const due = dueIso && new Date(dueIso) > now ? new Date(dueIso) : null;
+  const times = [
+    { label: "עוד 10 דקות", icon: "clock", at: inMin(10), run: go({ snooze_min: 10 }, "בעוד 10 דקות") },
+    { label: "עוד 30 דקות", icon: "clock", at: inMin(30), run: go({ snooze_min: 30 }, "בעוד חצי שעה") },
+    { label: "עוד שעה", icon: "clock", at: inMin(60), run: go({ snooze_min: 60 }, "בעוד שעה") },
+    evening ? { label: "הערב ב־19:00", icon: "moon", at: evening, run: go(at(evening), "הערב ב־19:00") } : null,
+    { label: morningLabel, icon: "sun", at: morning, run: go(at(morning), morningLabel) },
+  ].filter((x) => x && (!due || x.at > due));
+  if (due && !times.length) {
+    const next = new Date(due);
+    next.setDate(next.getDate() + 1);
+    const when = formatDue(next.toISOString(), now);
+    times.push({ label: `יום אחרי, ${when}`, icon: "calendar", run: go(at(next), when) });
+  }
+  openMenu(anchor, [...skip, ...times]);
 }
 
 // ============================================================ home: the fridge and the notebook

@@ -150,13 +150,24 @@ export function nextLocal(r: Repeat, date: string): string {
 }
 
 /**
+ * The first time of the series later than `local` ("YYYY-MM-DDTHH:mm"). One time a day at
+ * most, so this is the next day's time, unless `local` is earlier than the series' hour on
+ * a day of the series: a time put off with "later" past midnight still has that day's own time ahead.
+ */
+export function nextAfter(r: Repeat, local: string): string {
+  const date = local.slice(0, 10);
+  const onDay = nextLocal(r, addDays(date, -1)); // the first time on `date` or later
+  return onDay > local ? onDay : nextLocal(r, date);
+}
+
+/**
  * The latest occurrence at or before `nowLocal` ("YYYY-MM-DDTHH:mm"), starting
  * from the occurrence `dueLocal`. Equal to `dueLocal` when no later one has come.
  */
 export function latestDue(r: Repeat, dueLocal: string, nowLocal: string): string {
   let cur = dueLocal;
   for (let i = 0; i < 1000; i++) {
-    const next = nextLocal(r, cur.slice(0, 10));
+    const next = nextAfter(r, cur);
     if (next > nowLocal) return cur;
     cur = next;
   }

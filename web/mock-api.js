@@ -192,9 +192,12 @@ export class MockApi {
     if (patch.skip && r.repeat && r.due_at) {
       r.due_at = demoNext(r.repeat, r.due_at); r.next_nag_at = r.due_at; r.nag_count = 0;
     }
-    if (patch.snooze_min) r.next_nag_at = new Date(now.getTime() + patch.snooze_min * 60000).toISOString();
-    if (patch.snooze_until) r.next_nag_at = patch.snooze_until;
-    if ((patch.snooze_min || patch.snooze_until) && !r.due_at) r.due_at = r.next_nag_at;
+    if (patch.snooze_min || patch.snooze_until) {
+      // Like the server: "later" puts it off to that time (never earlier than its own time).
+      const until = patch.snooze_until || new Date(now.getTime() + patch.snooze_min * 60000).toISOString();
+      r.next_nag_at = until;
+      if (!r.due_at || new Date(until) > new Date(r.due_at)) Object.assign(r, { due_at: until, nag_count: 0 });
+    }
     this.save();
     return copy({ reminder: r, next, removed, categories: this.cats() });
   }

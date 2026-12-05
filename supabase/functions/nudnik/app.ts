@@ -38,11 +38,11 @@ import {
   PROGRESS_EFFORT, readCommands, readProgress, remindersMentioned, type SharedImage,
 } from "./ai.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
-import { asRepeat, latestDue, makeRepeat, nextLocal, type Repeat } from "./repeat.ts";
+import { asRepeat, latestDue, makeRepeat, nextAfter, nextLocal, type Repeat } from "./repeat.ts";
 import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
   type ButtonAction, type ButtonOutcome, closeLive, type CloseState, escalate, type EscalationRow, handleWebhook, liveMessages,
-  makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, tomorrowMorning, unlink,
+  makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, nextMorning, unlink,
 } from "./telegram.ts";
 import {
   CallError, callText, callUsage, normalizeCallee, placeCall, refundCallSlot, takeCallSlot, TEST_CALLS_PER_DAY,
@@ -433,11 +433,11 @@ function repeatFor(input: unknown, dueLocal: string | null, tz: string): { rule:
   return { rule, dueLocal: first };
 }
 
-/** The next time of a series that is later than now. */
+/** The next time of a series after this one (`dueLocal`, maybe put off with "later") that is later than now. */
 function nextAfterNow(rule: Repeat, dueLocal: string, tz: string): string {
   const nowLocal = localDateTimeStr(new Date(), tz);
-  let n = nextLocal(rule, dueLocal.slice(0, 10));
-  for (let i = 0; i < 1000 && n <= nowLocal; i++) n = nextLocal(rule, n.slice(0, 10));
+  let n = nextAfter(rule, dueLocal);
+  for (let i = 0; i < 1000 && n <= nowLocal; i++) n = nextAfter(rule, n);
   return n;
 }
 
@@ -919,7 +919,14 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       set.next_nag_at = until;
       set.ignored_nags = 0; // a snooze is an answer: escalation counts again from zero
       set.called_at = null;
-      if (!cur.due_at && set.due_at === undefined) set.due_at = until;
+      // "Later" puts the reminder off to that time: it leaves the fridge, shows on its new
+      // day, and its notifications start over from there. Not its heads-up, which already
+      // came or still comes before. A repeating one moves just this time: the series keeps
+      // its days and hour. A nag asked for before its time only comes early.
+      const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
+      if (!due || until > new Date(due)) {
+        Object.assign(set, { due_at: until, nag_count: 0, last_nagged_at: null });
+      }
     }
   }
   // Handing it over (or back): the new doer starts from the first notification.
@@ -1012,7 +1019,7 @@ async function telegramButton(
     await updateReminder(sql, user, id, { done: true });
     return out;
   }
-  const until = action.min === "morning" ? tomorrowMorning(user.tz) : new Date(Date.now() + action.min * 60_000);
+  const until = action.min === "morning" ? nextMorning(user.tz) : new Date(Date.now() + action.min * 60_000);
   const { reminder } = await updateReminder(sql, user, id, { snooze_until: until.toISOString() });
   return { ...out, until: reminder.next_nag_at ?? until };
 }
