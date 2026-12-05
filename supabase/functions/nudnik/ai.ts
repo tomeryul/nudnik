@@ -958,7 +958,7 @@ export async function readCommands(
 // ---------------------------------------------------------------- progress
 //
 // "עשיתי חצי, נשאר רק הסיכום. אמשיך בערב": the user tapped a reminder's
-// notification (or replied to its Telegram message) and said how it is going.
+// notification and said how it is going.
 // One small call about that one reminder: is it done, where does it stand (a
 // short line for the next notifications), and when to remind next.
 

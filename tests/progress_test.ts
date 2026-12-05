@@ -1,11 +1,10 @@
 // "מה התקדם?": a progress update on one reminder, in the user's words. Claude says
 // whether it's done, where it stands and when to remind next; the reminder moves
-// there (a repeating one only this time), the next notifications say where it stands,
-// and a reply to the reminder's Telegram message does the same. Runs the function
-// in-process against the local database, a fake Claude and a fake Telegram:
+// there (a repeating one only this time), and the next notifications say where it stands.
+// Runs the function in-process against the local database and a fake Claude:
 //
 //   deno run -A tests/progress_test.ts
-// It empties nudnik.users and the Telegram settings in the local database, so it refuses any other database.
+// It empties nudnik.users in the local database, so it refuses any other database.
 import postgres from "npm:postgres@3.4.10";
 
 const DB = Deno.env.get("NUDNIK_DB_URL") ?? "postgres://postgres:postgres@127.0.0.1:5432/nudnik_dev";
@@ -47,30 +46,13 @@ const claude = Deno.serve({ port: 8797, hostname: "127.0.0.1", onListen() {} }, 
   });
 });
 
-// ---- a fake Telegram Bot API
-const TOKEN = "123456789:AAH-fake_token_for_tests_0123456789ab";
-const CHAT = 777000222;
-const tgCalls: { method: string; body: any }[] = [];
-let nextMessageId = 500;
-const tg = Deno.serve({ port: 8799, hostname: "127.0.0.1", onListen() {} }, async (req) => {
-  const m = /^\/bot([^/]+)\/(\w+)$/.exec(new URL(req.url).pathname);
-  if (!m || m[1] !== TOKEN) return Response.json({ ok: false, error_code: 401, description: "Unauthorized" }, { status: 401 });
-  const body = await req.json().catch(() => ({}));
-  tgCalls.push({ method: m[2], body });
-  if (m[2] === "sendMessage") return Response.json({ ok: true, result: { message_id: ++nextMessageId, chat: { id: body.chat_id } } });
-  return Response.json({ ok: true, result: true });
-});
-const sentBy = (method: string) => tgCalls.filter((c) => c.method === method);
-
 Deno.env.set("NUDNIK_DB_URL", DB);
 Deno.env.set("ANTHROPIC_API_KEY", "sk-test");
 Deno.env.set("ANTHROPIC_BASE_URL", "http://127.0.0.1:8797");
-Deno.env.set("NUDNIK_TELEGRAM_API", "http://127.0.0.1:8799");
 Deno.env.delete("NUDNIK_FAKE_AI");
 Deno.env.delete("CLAUDE_MODEL");
 Deno.env.delete("CLAUDE_PROGRESS_EFFORT");
 const { handle, nagBody, defaultNext } = await import("../supabase/functions/nudnik/app.ts");
-const { closedMessage } = await import("../supabase/functions/nudnik/telegram.ts");
 const { outOfQuiet } = await import("../supabase/functions/nudnik/ai.ts");
 const { localDateTimeStr, zonedToUtc } = await import("../supabase/functions/nudnik/time.ts");
 
@@ -112,14 +94,9 @@ check(outOfQuiet("2026-12-05T06:00", Q) === "2026-12-05T07:30", "a pick before t
 check(outOfQuiet("2026-12-04T19:00", Q) === "2026-12-04T19:00" && outOfQuiet("2026-12-04T22:40", null) === "2026-12-04T22:40",
   "outside the quiet hours (or with none) it stays");
 check(outOfQuiet("2026-12-04T14:00", { from: "13:00", to: "16:00" }) === "2026-12-04T16:00", "a daytime quiet window works too");
-const id0 = "0f8fad5b-d9cb-469f-a165-70867728950e";
-const pm = closedMessage("לסיים <דוח>", "💼", { until: new Date("2026-12-04T17:00:00Z"), tz, progress: "נשאר הסיכום" }, at, id0);
-check(pm.text === "📝 <b>💼 לסיים &lt;דוח&gt;</b>\nנשאר הסיכום\n<i>⏰ אזכיר היום ב-19:00</i>", "Telegram message after an update", pm.text);
-check(pm.reply_markup.inline_keyboard[0][0].callback_data === `d:${id0.replaceAll("-", "")}`, "…keeps a ✓ button");
 
 // ---------------------------------------------------------------- the app's "מה התקדם?"
 await sql`delete from nudnik.users`;
-await sql`delete from nudnik.config where key like 'telegram_%'`;
 const s = await api("/session", "POST", { tz });
 check(s.status === 200, "the account is made", s.data);
 await api("/settings", "PUT", { settings: { quiet: { enabled: false }, summary: { enabled: false }, wrap: { enabled: false } } });
@@ -132,7 +109,7 @@ async function make(item: Record<string, unknown>) {
 
 // 1. Overdue, ignored three times; "half done, more this evening".
 const report = await make({ title: "לסיים את הדוח לרו״ח", due_at: iso(minutes(-90)), notes: "בתיק הכחול" });
-await sql`update nudnik.reminders set nag_count = 3, ignored_nags = 3, next_nag_at = ${minutes(5)} where id = ${report.id}`;
+await sql`update nudnik.reminders set nag_count = 3, next_nag_at = ${minutes(5)} where id = ${report.id}`;
 const evening = laterLocal(3);
 answers.push({ done: false, status: "חצי מהדוח מוכן · נשאר הסיכום", next_local: evening });
 let res = await api(`/reminders/${report.id}/progress`, "POST", { text: "עשיתי חצי, נשאר רק הסיכום. אמשיך בערב" });
@@ -141,9 +118,7 @@ let r = res.data.reminder;
 check(iso(r.due_at) === iso(zonedToUtc(evening, tz)) && iso(r.next_nag_at) === iso(r.due_at), "its time moved to when Claude said", r);
 check(r.nag_count === 0 && r.progress === "חצי מהדוח מוכן · נשאר הסיכום" && r.progress_at, "nags start over; where it stands is kept", r);
 check(res.data.done === false && res.data.kept === false && iso(res.data.next_at) === iso(r.due_at), "answer: not done, next time", res.data);
-check(/^📝 חצי מהדוח מוכן · נשאר הסיכום\n⏰ אזכיר /.test(res.data.reply), "a one-line answer for Telegram", res.data.reply);
-let row = (await sql`select ignored_nags, progress_log from nudnik.reminders where id = ${report.id}`)[0];
-check(row.ignored_nags === 0, "escalation counts from zero again");
+let row = (await sql`select progress_log from nudnik.reminders where id = ${report.id}`)[0];
 check(row.progress_log.length === 1 && row.progress_log[0].said === "עשיתי חצי, נשאר רק הסיכום. אמשיך בערב" && row.progress_log[0].done === false,
   "the update is in the log", row.progress_log);
 let p = prompts.at(-1)!;
@@ -179,7 +154,6 @@ check(res.data.reminder.progress === "נשאר רק לשלוח", "no status from
 answers.push({ done: true, status: null, next_local: null });
 res = await api(`/reminders/${report.id}/progress`, "POST", { text: "שלחתי לו הכל" });
 check(res.data.done === true && res.data.reminder.done_at && res.data.reminder.next_nag_at === null, "done in words marks it done", res.data);
-check(res.data.reply === "✓ סומן בוצע. כל הכבוד!", "done answer", res.data.reply);
 row = (await sql`select progress, progress_log from nudnik.reminders where id = ${report.id}`)[0];
 check(row.progress === "נשאר רק לשלוח" && row.progress_log.length === 4 && row.progress_log[3].done === true, "the log has all four", row);
 res = await api(`/reminders/${report.id}/progress`, "POST", { text: "עוד משהו" });
@@ -213,7 +187,6 @@ res = await api(`/reminders/${gym.id}/progress`, "POST", { text: "סיימתי" 
 const gymNext = later2.slice(11) < gym.repeat.time ? `${later2.slice(0, 10)}T${gym.repeat.time}`
   : `${local(new Date(zonedToUtc(`${later2.slice(0, 10)}T12:00`, tz).getTime() + 86_400_000)).slice(0, 10)}T${gym.repeat.time}`;
 check(res.data.done && res.data.next?.due_at && local(new Date(res.data.next.due_at)) === gymNext, "done: the next time of the series is made", { next: res.data.next, gymNext });
-check(/^✓ סומן בוצע\. כל הכבוד! הפעם הבאה /.test(res.data.reply), "…and the answer says when", res.data.reply);
 check(prompts.at(-2)!.user.includes("Repeats: "), "Claude is told it repeats", prompts.at(-2)!.user);
 
 // 6. Still ahead, getting ready: Claude keeps its time.
@@ -221,7 +194,7 @@ const test = await make({ title: "טסט לאוטו", due_at: iso(minutes(24 * 6
 answers.push({ done: false, status: "הרישיון מוכן", next_local: null });
 res = await api(`/reminders/${test.id}/progress`, "POST", { text: "הכנתי את הרישיון והביטוח" });
 check(res.data.kept === true && iso(res.data.reminder.due_at) === iso(test.due_at), "a reminder still ahead keeps its time", res.data);
-check(/^📝 הרישיון מוכן\n⏰ אזכיר מחר ב-/.test(res.data.reply), "…and the answer says when it comes", res.data.reply);
+check(iso(res.data.next_at) === iso(test.due_at), "…and the answer says when it comes", res.data.next_at);
 check(prompts.at(-1)!.user.includes("(still ahead)"), "Claude is told its time is ahead", prompts.at(-1)!.user);
 
 // 7. A time Claude picked keeps out of the quiet hours; a time the user asked for stays.
@@ -239,108 +212,8 @@ check(local(new Date(res.data.reminder.due_at)) === night, "a time the user aske
 check(!prompts.at(-1)!.user.includes("Quiet"), "the quiet hours are not sent to Claude (the code handles them)");
 await api("/settings", "PUT", { settings: { quiet: { enabled: false } } });
 
-// ---------------------------------------------------------------- Telegram: a reply to the reminder's message
-const SECRET = "s".repeat(40);
-await sql`insert into nudnik.config (key, value) values
-  ('telegram_token', ${TOKEN}), ('telegram_bot', 'nudnik_test_bot'), ('telegram_secret', ${SECRET}), ('telegram_owner', ${userId})`;
-await sql`insert into nudnik.telegram_links (user_id, chat_id, name) values (${userId}, ${CHAT}, 'תומר')`;
-await api("/settings", "PUT", { settings: { escalate: { enabled: true, after: 0 } } });
-async function hook(update: unknown) {
-  const res = await handle(new Request("http://local/functions/v1/nudnik/telegram/webhook", {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": SECRET },
-    body: JSON.stringify(update),
-  }));
-  await res.body?.cancel();
-  return res.status;
-}
-const [{ value: cronSecret }] = await sql`select value from nudnik.config where key = 'cron_secret'`;
-const tick = async () => {
-  const res = await handle(new Request("http://local/functions/v1/nudnik/tick", { method: "POST", headers: { "x-cron-secret": cronSecret } }));
-  return await res.json();
-};
-
-// 8. A reminder with progress escalates: its Telegram message says where it stands and how to reply.
-const bill = await make({ title: "לשלם ארנונה", due_at: iso(minutes(-5)) });
-await sql`update nudnik.reminders set progress = 'מחכה לחשבון מהעירייה', next_nag_at = ${minutes(-1)} where id = ${bill.id}`;
-const t = await tick();
-check(t.telegram === 1, "the reminder went to Telegram", t);
-const esc = sentBy("sendMessage").at(-1)!.body;
-check(esc.text.includes("📝 מחכה לחשבון מהעירייה") && esc.text.includes("אפשר לענות להודעה הזאת"), "its message says where it stands and that a reply works", esc.text);
-const live = (await sql`select message_id from nudnik.telegram_messages where reminder_id = ${bill.id}`)[0];
-check(Boolean(live), "its message is the live one");
-
-// 9. Reply to it (as iPhone's Telegram does from the notification).
-const tomorrow10 = local(new Date(zonedToUtc(laterLocal(24).slice(0, 10) + "T10:00", tz)));
-answers.push({ done: false, status: "מחכה לחשבון מהעירייה", next_local: tomorrow10 });
-const n0 = tgCalls.length;
-await hook({
-  update_id: 10,
-  message: {
-    message_id: 900, chat: { id: CHAT, type: "private" }, text: "עדיין לא הגיע, מחר",
-    reply_to_message: { message_id: Number(live.message_id), from: { id: 123456789, is_bot: true }, text: "…" },
-  },
-});
-const after = tgCalls.slice(n0);
-const answer = after.find((c) => c.method === "sendMessage")?.body;
-check(answer?.text?.startsWith("📝 מחכה לחשבון מהעירייה\n⏰ אזכיר מחר ב-10:00") && answer.reply_parameters?.message_id === 900,
-  "the bot answers the reply with where it stands and when", answer);
-const edited = after.find((c) => c.method === "editMessageText")?.body;
-check(edited?.message_id === Number(live.message_id) && edited.text.startsWith("📝 <b>לשלם ארנונה</b>") &&
-  edited.reply_markup.inline_keyboard[0][0].text === "✓ בוצע", "its message now shows the update, with ✓", edited);
-r = (await sql`select due_at, progress from nudnik.reminders where id = ${bill.id}`)[0];
-check(local(r.due_at) === tomorrow10, "the reminder moved to tomorrow 10:00", r);
-check((await sql`select 1 from nudnik.telegram_messages where reminder_id = ${bill.id}`).length === 1,
-  "the message stays the reminder's (a second reply still reaches it)");
-check(prompts.at(-1)!.user.includes('Reminder: "לשלם ארנונה"'), "Claude read it as an update on that reminder");
-
-// 10. A reply to a message whose row is gone still finds the reminder by its ✓ button.
-await sql`delete from nudnik.telegram_messages where reminder_id = ${bill.id}`;
-answers.push({ done: true, status: null, next_local: null });
-await hook({
-  update_id: 11,
-  message: {
-    message_id: 901, chat: { id: CHAT, type: "private" }, text: "שילמתי",
-    reply_to_message: {
-      message_id: 42, from: { id: 123456789, is_bot: true }, text: "…",
-      reply_markup: { inline_keyboard: [[{ text: "✓ בוצע", callback_data: `d:${bill.id.replaceAll("-", "")}` }]] },
-    },
-  },
-});
-check(sentBy("sendMessage").at(-1)!.body.text === "✓ סומן בוצע. כל הכבוד!", "done by a reply", sentBy("sendMessage").at(-1)!.body);
-check(Boolean((await sql`select done_at from nudnik.reminders where id = ${bill.id}`)[0].done_at), "…and it is done");
-
-// 11. A reply to a done reminder says so; a plain message is still a note.
-await hook({
-  update_id: 12,
-  message: {
-    message_id: 902, chat: { id: CHAT, type: "private" }, text: "עוד משהו",
-    reply_to_message: {
-      message_id: 42, from: { id: 123456789, is_bot: true }, text: "…",
-      reply_markup: { inline_keyboard: [[{ text: "✓ בוצע", callback_data: `d:${bill.id.replaceAll("-", "")}` }]] },
-    },
-  },
-});
-check(sentBy("sendMessage").at(-1)!.body.text === "הפתק הזה כבר סומן בוצע ✓", "a reply to a done reminder", sentBy("sendMessage").at(-1)!.body);
-const progressCalls = prompts.length;
-await hook({ update_id: 13, message: { message_id: 903, chat: { id: CHAT, type: "private" }, text: "מחר לקנות חלב" } });
-// (The fake Claude finds nothing in it, so the bot says it found nothing to save.)
-check(prompts.length === progressCalls && /לשמור/.test(sentBy("sendMessage").at(-1)!.body.text),
-  "a plain message goes to the note reader, not read as progress", sentBy("sendMessage").at(-1)!.body.text);
-// A reply to the bot's other messages (the test message) is a note too.
-await hook({
-  update_id: 14,
-  message: {
-    message_id: 904, chat: { id: CHAT, type: "private" }, text: "לקנות לחם",
-    reply_to_message: { message_id: 43, from: { id: 123456789, is_bot: true }, text: "…", reply_markup: { inline_keyboard: [[{ text: "✓", callback_data: "t" }]] } },
-  },
-});
-check(prompts.length === progressCalls, "a reply to the test message is not progress");
-
 await sql`delete from nudnik.users`;
-await sql`delete from nudnik.config where key like 'telegram_%'`;
 await sql.end();
 await claude.shutdown();
-await tg.shutdown();
 console.log(failures ? `\n${failures} failed` : "\nall passed");
 Deno.exit(failures ? 1 : 0);

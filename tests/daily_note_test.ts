@@ -60,7 +60,7 @@ const nowHm = localDateTimeStr(new Date(), tz).slice(11, 16);
 await api("/settings", "PUT", {
   settings: {
     quiet: { enabled: false }, summary: { enabled: true, at: nowHm }, wrap: { enabled: true, at: nowHm },
-    heads_up: { enabled: false }, escalate: { enabled: false }, shabbat: { enabled: false },
+    heads_up: { enabled: false }, shabbat: { enabled: false },
   },
 });
 const sub = await api("/push/subscribe", "POST", {

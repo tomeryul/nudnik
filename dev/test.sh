@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the tests in tests/ against a local dev server with a fake Claude, Telegram and CallMeBot.
+# Runs the tests in tests/ against a local dev server (Claude is faked where a test needs it).
 #   ./dev/test.sh                          all of them
 #   ./dev/test.sh repeat_test share_test   just these
 # Needs the local database (see README). Some tests delete the accounts in it.
@@ -13,8 +13,7 @@ if curl -s "$HEALTH" >/dev/null 2>&1; then
   echo "Something already listens on 8787 (./dev/run.sh?). Stop it first: the tests need their own server." >&2
   exit 1
 fi
-NUDNIK_ALLOW_ANY_PUSH_ENDPOINT=1 NUDNIK_TELEGRAM_API=http://127.0.0.1:8798 NUDNIK_CALLMEBOT_API=http://127.0.0.1:8797 \
-  NUDNIK_PUBLIC_URL=http://127.0.0.1:8787/functions/v1/nudnik ANTHROPIC_API_KEY= DENO="$DENO" ./dev/run.sh >"$LOG" 2>&1 &
+NUDNIK_ALLOW_ANY_PUSH_ENDPOINT=1 ANTHROPIC_API_KEY= DENO="$DENO" ./dev/run.sh >"$LOG" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null' EXIT INT TERM
 for _ in $(seq 1 60); do curl -s "$HEALTH" >/dev/null 2>&1 && break; sleep 0.5; done

@@ -74,13 +74,6 @@ class HttpApi {
   saveSettings(settings, tz) { return this.req("/settings", { method: "PUT", body: { settings, tz } }); }
   shareCode() { return this.req("/share-code", { method: "POST", body: {} }); }
   revokeShareCode() { return this.req("/share-code", { method: "DELETE" }); }
-  telegramStatus() { return this.req("/telegram/status"); }
-  telegramBot(token, appUrl) { return this.req("/telegram/bot", { method: "POST", body: { token, app_url: appUrl } }); }
-  removeTelegramBot() { return this.req("/telegram/bot", { method: "DELETE" }); }
-  telegramLink(appUrl) { return this.req("/telegram/link", { method: "POST", body: { app_url: appUrl } }); }
-  telegramUnlink() { return this.req("/telegram/link", { method: "DELETE" }); }
-  telegramTest() { return this.req("/telegram/test", { method: "POST", body: {} }); }
-  testCall() { return this.req("/call/test", { method: "POST", body: {} }); }
   // נודניק לשניים
   saveName(name) { return this.req("/settings", { method: "PUT", body: { name } }); }
   invitePartner(name, partnerName) { return this.req("/partner/invite", { method: "POST", body: { name, partner_name: partnerName } }); }

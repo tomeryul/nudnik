@@ -1,12 +1,11 @@
 // Shared pictures are shrunk before Claude reads them (Claude bills by the pixel):
 // the JPEG and PNG readers, the box-filter shrink, EXIF turning, and what the
-// share and Telegram paths send. The small fixtures were made with Pillow.
+// share path sends. The small fixtures were made with Pillow.
 //
 //   deno run -A tests/image_test.ts
 import { decodeBase64 } from "jsr:@std/encoding@1/base64";
 import { encodePng, jpegSize, MAX_PIXELS, readPicture, shrinkImage } from "../supabase/functions/nudnik/image.ts";
 import { readShare } from "../supabase/functions/nudnik/app.ts";
-import { photoSize } from "../supabase/functions/nudnik/telegram.ts";
 
 const eq = (a: unknown, b: unknown, msg: string) => { if (String(a) !== String(b)) { console.error("✘", msg, a, "!==", b); Deno.exit(1); } console.log("✔", msg); };
 
@@ -102,14 +101,5 @@ const tiny = await readShare(new Request("http://x/share", {
   body: JSON.stringify({ token: "t", image: FIXTURES.jpeg420rst }),
 }));
 eq(tiny.image!.media_type + " " + (tiny.image!.data === FIXTURES.jpeg420rst), "image/jpeg true", "a small picture is sent unchanged");
-
-// ---- Telegram: the photo size nearest MAX_PIXELS, not the original
-const sizes = (w: number, h: number) => [90, 320, 800, 1280, 2560].map((side) => {
-  const k = side / Math.max(w, h);
-  return { width: Math.round(w * k), height: Math.round(h * k), file_size: Math.round(w * k * h * k * 0.3) };
-});
-eq(JSON.stringify(photoSize(sizes(1179, 2556))), JSON.stringify(sizes(1179, 2556)[3]), "a screenshot: the 1280 size (590×1280)");
-eq(photoSize(sizes(4032, 3024))!.width, 1280, "a photo: 1280×960, shrunk the rest of the way");
-eq(photoSize([{ width: 3000, height: 3000, file_size: 100 }])!.width, 3000, "only a big one: that one");
 
 console.log("all good");

@@ -67,7 +67,7 @@ await sql`delete from nudnik.users`;
 const s = await api("/session", "POST", { tz });
 check(s.status === 200, "the account is made", s.data);
 await api("/settings", "PUT", {
-  settings: { summary: { enabled: false }, wrap: { enabled: false }, heads_up: { enabled: true }, escalate: { enabled: false } },
+  settings: { summary: { enabled: false }, wrap: { enabled: false }, heads_up: { enabled: true } },
 });
 
 // The offline parser turns a list into one reminder with subtasks (Claude does the same, by its instructions).
