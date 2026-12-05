@@ -358,6 +358,14 @@ function whoTag(r) {
   return null;
 }
 
+/** A reminder's list on a row: "3/12" ticked, or null when it has none. */
+function listCount(r) {
+  const all = Array.isArray(r.subtasks) ? r.subtasks.length : 0;
+  if (!all) return null;
+  const done = r.subtasks.filter((x) => x.done).length;
+  return { short: `${done}/${all}`, label: `${done} מתוך ${all} ברשימה` };
+}
+
 function reminderRow(r, now, { showCategory = true, when = null, showWho = true } = {}) {
   const cat = catById(r.category_id);
   const overdue = isOverdue(r, now);
@@ -369,6 +377,8 @@ function reminderRow(r, now, { showCategory = true, when = null, showWho = true 
   if (r.progress && !r.done_at) meta.push(h("span", { class: "meta progress" }, icon("pencil"), h("span", {}, r.progress)));
   if (waitsForPlace(r)) meta.push(h("span", { class: "meta place" }, icon("pin"), placeText(r.place)));
   if (r.repeat && !r.done_at) meta.push(h("span", { class: "meta" }, icon("repeat"), repeatText(r.repeat)));
+  const list = listCount(r);
+  if (list && !r.done_at) meta.push(h("span", { class: "meta list-count", "aria-label": list.label }, icon("list"), list.short));
   if (!r.done_at && r.nag_count > 0) {
     meta.push(h("span", { class: "pill nag", "aria-label": `נדנדתי ${r.nag_count} פעמים` }, icon("bell"), String(r.nag_count)));
   }
@@ -628,6 +638,7 @@ function stickyNote(r, now, i) {
     h("span", { class: "sticky-title hand" }, r.title),
     h("span", { class: "sticky-when" },
       when ? h("span", { class: "hand" }, when) : null,
+      listCount(r) ? h("span", { class: "hand sticky-list" }, `☐ ${listCount(r).short}`) : null,
       h("span", { class: "stamp" }, overdue ? "באיחור" : "חשוב")),
     r.nag_count ? h("span", { class: "sticky-nag hand" },
       r.nag_count === 1 ? "הזכרתי פעם אחת" : `הזכרתי ${r.nag_count} פעמים`) : null);
@@ -1419,7 +1430,7 @@ function renderSettings() {
       h("div", { class: "list" },
         switchRow("תזכורת מוקדמת", s.heads_up?.enabled !== false, (on) => changeSettings({ heads_up: { enabled: on } }),
           settingIcon("sparkles", "linear-gradient(135deg,#8B7CFF,#5A45E6)"))),
-      h("p", { class: "list-footer" }, "פעם ביום Claude עובר על השבועיים הקרובים, ומה שצריך להתכונן אליו מראש (תשלום, משלוח, אירוע, תור) מקבל עוד התראה אחת, יום או כמה ימים לפני.")),
+      h("p", { class: "list-footer" }, "מה שצריך להתכונן אליו מראש (טיסה, תור, אירוע, תשלום, הגשה) מקבל עוד התראה אחת, יום או כמה ימים לפני, עם מה להכין. נקבע לפי כללים קבועים, בלי Claude.")),
 
     h("section", { class: "section" },
       h("h3", { class: "list-header" }, "Claude"),
@@ -1506,13 +1517,23 @@ let C = null;
 // The note being written is kept on the phone too: iPhone often closes a Home Screen
 // app in the background, and "הטיוטה נשמרה" should still be true when it opens again.
 const DRAFT = "nudnik.draft";
+// Only while the pad is open: closing it means "not now" (with an undo), so nothing lingers
+// as a draft. An old plain-text draft (from before Dec 5 2026) is dropped.
 function keepDraft() {
   try {
-    if (C?.text?.trim() && C.phase !== "saving") localStorage.setItem(DRAFT, C.text);
-    else localStorage.removeItem(DRAFT);
+    if (C?.text?.trim() && C.phase !== "saving" && $("#sheet-compose")?.open) {
+      localStorage.setItem(DRAFT, JSON.stringify({ text: C.text, at: Date.now() }));
+    } else localStorage.removeItem(DRAFT);
   } catch { /* storage blocked */ }
 }
-const savedDraft = () => { try { return localStorage.getItem(DRAFT) || ""; } catch { return ""; } };
+function savedDraft() {
+  try {
+    const d = JSON.parse(localStorage.getItem(DRAFT) || "null");
+    if (d && typeof d.text === "string" && Date.now() - d.at < 24 * 3600e3) return d.text;
+  } catch { /* an old plain-text draft */ }
+  try { localStorage.removeItem(DRAFT); } catch { /* ignore */ }
+  return "";
+}
 function freshCompose() {
   return {
     phase: "input", text: "", items: [], actions: [], source: "text", aiNote: null, voice: null, base: "", chat: false, fallback: false,
@@ -1532,25 +1553,49 @@ function looksLikeChat(text) {
   return lines.length >= 15 && text.length >= 500;
 }
 function openCompose({ focus = false } = {}) {
+  // A note is still on the pad only when the app was closed while writing it (iPhone does that in the background).
   if (!C) C = { ...freshCompose(), text: savedDraft() };
   else if (C.phase === "saving") C = freshCompose();
-  if (C.phase === "listening") C.phase = "input";
+  if (C.phase === "listening" || C.phase === "starting") C.phase = "input";
   renderCompose();
   openSheet($("#sheet-compose"));
   if (focus && C.phase === "input") $("#compose-text")?.focus({ preventScroll: true });
 }
-/** The dock's mic: open the pad and start listening in the same tap (iOS needs the gesture). */
+/**
+ * The dock's mic: the pad opens already listening, in the same tap (iOS needs the gesture),
+ * so there is nothing more to press. Where this device can't record, the keyboard comes up
+ * instead, with its own dictation key.
+ */
 function openComposeVoice() {
+  if (!C || C.phase === "saving") C = { ...freshCompose(), text: savedDraft() };
+  if (!voiceAvailable({ serverStt: S.config?.stt })) {
+    C.voiceNote = KEYBOARD_MIC;
+    openCompose({ focus: true });
+    return;
+  }
+  const busy = C.phase !== "input"; // still busy with the last one (Claude reading, a review open)
   openCompose();
-  if (C.phase === "input" && voiceAvailable({ serverStt: S.config?.stt })) toggleMic();
+  if (!busy) startListening();
 }
+const KEYBOARD_MIC = "אפשר להכתיב עם המיקרופון שבמקלדת";
+/**
+ * Closing the pad (✕, a swipe down, a tap outside) leaves nothing behind: what was written
+ * is dropped, with an undo for a few seconds. tomer (Dec 5 2026): a half-written note stayed
+ * as a draft with no way to clear it short of deleting the text by hand.
+ */
 function closeCompose() {
-  if (C?.voice && C.phase === "listening") C.voice.cancel();
-  if (C && C.phase === "listening") C.phase = "input";
+  const c = C;
+  if (c?.voice && (c.phase === "listening" || c.phase === "starting")) c.voice.cancel();
+  if (c && (c.phase === "listening" || c.phase === "starting")) c.phase = "input";
   closeSheet($("#sheet-compose"));
-  if (C && (C.text.trim() || C.items.length || C.actions.length) && C.phase !== "saving") toast("הטיוטה נשמרה");
-  else C = null;
+  C = null;
   keepDraft();
+  if (c && c.phase !== "saving" && (c.text.trim() || c.items.length || c.actions.length)) {
+    toast(c.phase === "review" ? "הפתקים לא נשמרו" : "הפתק לא נשמר", {
+      label: "להחזיר",
+      run: () => { C = c; openCompose(); keepDraft(); },
+    });
+  }
 }
 
 const EXAMPLES = [
@@ -1579,20 +1624,22 @@ function renderCompose() {
   if (!reviewing) {
     const ta = h("textarea", {
       class: "compose-text hand", id: "compose-text", placeholder: "מה צריך לזכור?", rows: 4,
-      "aria-label": "מה צריך לזכור", value: C.text, readOnly: C.phase === "thinking" || C.phase === "transcribing",
+      "aria-label": "מה צריך לזכור", value: C.text, readOnly: ["thinking", "transcribing", "starting", "listening"].includes(C.phase),
     });
     ta.addEventListener("input", () => { C.text = ta.value; syncComposeDone(); keepDraft(); });
     ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitCompose(); });
     const canVoice = voiceAvailable({ serverStt: S.config?.stt });
-    const listening = C.phase === "listening";
+    const listening = C.phase === "listening" || C.phase === "starting";
     const mic = h("button", {
       class: `mic ${listening ? "recording" : ""}`, id: "compose-mic",
-      "aria-label": listening ? "סיום הקלטה" : "הקלטה",
+      "aria-label": C.phase === "starting" ? "ביטול" : listening ? "סיום הקלטה ושליחה" : "הקלטה",
       disabled: busy, onclick: toggleMic,
     }, icon(listening ? "stop" : "mic"));
+    const recording = C.voice?.mode === "record";
     const status = {
-      input: ["להקליט", canVoice ? "הקשה אחת כדי לדבר, עוד אחת לסיום" : "אפשר גם להכתיב עם המיקרופון שבמקלדת"],
-      listening: ["מקשיב…", "הקשה על הריבוע לסיום"],
+      input: ["להקליט", C.voiceNote || (canVoice ? "הקשה אחת כדי לדבר, עוד אחת לסיום" : `${KEYBOARD_MIC} 🎤`)],
+      starting: ["מקשיב…", "אפשר לדבר"],
+      listening: [recording ? "מקליט…" : "מקשיב…", "לסיום: הקשה על הריבוע, ו־Claude יסדר"],
       transcribing: ["מתמלל…", "רגע אחד"],
       thinking: C.chat
         ? ["Claude קורא את השיחה…", "מוציא ממנה את כל המשימות. בשיחה ארוכה זה לוקח עד דקה"]
@@ -1602,7 +1649,7 @@ function renderCompose() {
       h("div", { class: "pad" }, h("div", { class: "pad-bind", "aria-hidden": "true" }), ta),
       h("div", { class: "rec" }, mic,
         h("div", { class: "mic-status", id: "mic-status" }, h("strong", { class: "hand" }, status[0]), h("span", {}, status[1]))));
-    if (C.phase === "input" && !C.text.trim()) {
+    if (C.phase === "input" && !C.text.trim() && !C.voiceNote) {
       body.append(
         h("p", { class: "hint" }, "אפשר כמה דברים ביחד, עם זמן או בלי, וגם להדביק שיחה שלמה מוואטסאפ. Claude יפצל לפתקים, יבין מתי וימיין למגירות.",
           S.partner ? ` ״תזכיר ${toP()}…״ עובר ישר ${toP()}, ובשיחה Claude מחלק לפי מי שהתחייב.` : ""),
@@ -1632,7 +1679,7 @@ function renderCompose() {
 function syncComposeDone() {
   const btn = $("#compose-done");
   if (!btn || !C) return;
-  const busy = ["thinking", "transcribing", "saving", "listening"].includes(C.phase);
+  const busy = ["thinking", "transcribing", "saving", "listening", "starting"].includes(C.phase);
   const ok = C.phase === "review"
     ? C.items.some((it) => it.title.trim()) || C.actions.length > 0
     : C.text.trim().length > 0;
@@ -1718,8 +1765,13 @@ function proposalRow(it, i) {
       h("span", {}, who === "me" ? "אני" : who === "partner" ? labels.partner : "שנינו"), whoSel);
   }
 
+  // The list Claude made (a packing list…): every item, a tap on ✕ drops one before saving.
+  const subs = (it.subtasks || []).length ? h("ul", { class: "proposal-subs", "aria-label": `רשימה, ${it.subtasks.length} פריטים` },
+    it.subtasks.map((t, k) => h("li", {}, h("span", { class: "sub-dot", "aria-hidden": "true" }), h("span", { class: "sub-t" }, t),
+      h("button", { class: "sub-x", "aria-label": `להסיר מהרשימה: ${t}`, onclick: () => { it.subtasks.splice(k, 1); renderCompose(); } }, icon("xmark"))))) : null;
+
   return h("div", { class: "proposal", style: { "--c": chosen ? `var(--c-${chosen.color || "gray"})` : "var(--c-gray)", "--tilt": i % 2 ? ".7deg" : "-.6deg" } },
-    h("div", { class: "proposal-main" }, title,
+    h("div", { class: "proposal-main" }, title, subs,
       h("div", { class: "proposal-chips" }, whoChip,
         it.place ? placeChip : timeChip,
         it.place ? null : repChip,
@@ -1788,50 +1840,54 @@ async function applyComposeActions(actions) {
   return count;
 }
 
-function fallbackItems(text) {
+function fallbackItems(text, chat = C?.chat) {
   // A whole chat makes a poor title: keep it in the notes of one "go over it" reminder.
-  const chat = C?.chat;
   return [{
     title: chat ? "לעבור על השיחה שהודבקה" : text.trim().slice(0, 300), notes: chat ? text.trim().slice(0, 2000) : null,
     due_at: null, category_id: null, new_category: null,
-    catChoice: "", priority: "normal", nag_every_min: null, nag_lines: [],
+    catChoice: "", priority: "normal", nag_every_min: null, nag_lines: [], subtasks: [],
   }];
 }
 
 async function submitCompose() {
   if (!C) return;
   if (C.phase === "input") {
-    const text = C.text.trim();
+    const c = C; // the pad can be closed while Claude reads; the answer still lands here (and an undo brings it back)
+    const text = c.text.trim();
     if (!text) return;
     if (S.config && S.config.ai === false) {
-      C.items = fallbackItems(text);
-      C.fallback = true;
-      C.aiNote = "Claude לא מחובר, אז נשמר כמו שכתבת. אפשר להוסיף זמן וקטגוריה.";
-      C.phase = "review";
+      c.items = fallbackItems(text);
+      c.fallback = true;
+      c.aiNote = "Claude לא מחובר, אז נשמר כמו שכתבת. אפשר להוסיף זמן וקטגוריה.";
+      c.phase = "review";
       renderCompose();
       return;
     }
-    C.chat = looksLikeChat(text);
-    C.phase = "thinking";
+    c.chat = looksLikeChat(text);
+    c.phase = "thinking";
+    c.voiceNote = null;
     renderCompose();
     try {
       const res = await api.parse(text, S.tz);
-      C.chat = res.chat ?? C.chat;
-      C.items = (res.items || []).map((it) => ({
+      c.chat = res.chat ?? c.chat;
+      c.items = (res.items || []).map((it) => ({
         ...it, catChoice: it.category_id || (it.new_category ? "new" : ""),
       }));
-      C.actions = (res.actions || []).filter((a) => ACTION_LOOK[a.action]);
-      C.fallback = !C.items.length && !C.actions.length;
-      if (C.fallback) C.items = fallbackItems(text);
-      C.aiNote = !res.cut ? null : C.chat
+      c.actions = (res.actions || []).filter((a) => ACTION_LOOK[a.action]);
+      c.fallback = !c.items.length && !c.actions.length;
+      if (c.fallback) c.items = fallbackItems(text, c.chat);
+      c.aiNote = !res.cut ? null : c.chat
         ? "השיחה ארוכה, אז נקרא רק החלק האחרון שלה. אפשר לשנות הכל לפני השמירה"
         : "הטקסט ארוך, אז נקרא רק החלק הראשון שלו. אפשר לשנות הכל לפני השמירה";
     } catch (e) {
-      C.items = fallbackItems(text);
-      C.fallback = true;
-      C.aiNote = `${errorText(e)}. נשמר כמו שכתבת.`;
+      c.items = fallbackItems(text, c.chat);
+      c.fallback = true;
+      c.aiNote = `${errorText(e)}. נשמר כמו שכתבת.`;
     }
-    if (C.phase === "thinking") { C.phase = "review"; renderCompose(); }
+    if (c.phase === "thinking") {
+      c.phase = "review";
+      if (C === c) renderCompose();
+    }
     return;
   }
   if (C.phase === "review") {
@@ -1846,6 +1902,7 @@ async function submitCompose() {
       priority: it.priority,
       nag_every_min: it.nag_every_min ?? S.settings.nag_every_min,
       nag_lines: it.nag_lines || [],
+      subtasks: it.subtasks || [],
       source: C.source,
       raw_text: C.text,
       who: S.partner ? it.who || "me" : "me",
@@ -1889,50 +1946,82 @@ async function submitCompose() {
   }
 }
 
-async function toggleMic() {
+/** The pad's mic button: start, or stop and send what was said. */
+function toggleMic() {
   if (!C) return;
-  if (C.phase === "listening") {
-    const voice = C.voice;
-    C.phase = voice.mode === "record" ? "transcribing" : "input";
-    renderCompose();
-    try {
-      const text = await voice.stop();
-      if (!C) return;
-      if (voice.mode !== "live" && text) C.text = `${C.base} ${text}`.trim();
-      if (text) C.source = "voice";
-      C.phase = "input";
-      keepDraft();
-      renderCompose();
-      if (C.text.trim()) submitCompose();
-    } catch (e) {
-      if (C) { C.phase = "input"; renderCompose(); }
-      toast(errorText(e));
-    }
-    return;
-  }
-  if (C.phase !== "input") return;
-  C.base = C.text.trim();
-  C.voice ??= new VoiceInput({
+  if (C.phase === "listening") return stopListening();
+  if (C.phase === "starting") return cancelListening();
+  if (C.phase === "input") startListening();
+}
+
+/**
+ * Starts listening at once. The pad shows "מקשיב…" from the tap on, not after the
+ * browser is ready, so there is never a moment that looks like it waits for another
+ * tap; a tap while it starts cancels.
+ */
+function startListening() {
+  const c = C;
+  if (!c || c.phase !== "input") return;
+  c.base = c.text.trim();
+  c.voiceNote = null;
+  c.voice ??= new VoiceInput({
     serverStt: S.config?.stt,
     transcribe: (blob) => api.transcribe(blob, "he"),
     lang: "he-IL",
     onPartial: (t) => {
-      if (!C) return;
-      C.text = `${C.base} ${t}`.trim();
+      if (C !== c) return;
+      c.text = `${c.base} ${t}`.trim();
       const ta = $("#compose-text");
-      if (ta) ta.value = C.text;
+      if (ta) ta.value = c.text;
       syncComposeDone();
     },
     onLevel: (l) => $("#compose-mic")?.style.setProperty("--level", String(1 + l * 0.35)),
   });
-  C.voice.onAutoStop = () => C?.phase === "listening" && toggleMic();
-  try {
-    $("#compose-text")?.blur();
-    await C.voice.start();
-    C.phase = "listening";
+  c.voice.onAutoStop = () => C === c && c.phase === "listening" && stopListening();
+  $("#compose-text")?.blur();
+  c.phase = "starting";
+  const started = c.voice.start(); // in the tap itself: iPhone allows the mic only from a gesture
+  renderCompose();
+  started.then(() => {
+    if (C !== c || c.phase !== "starting") { c.voice.cancel(); return; } // closed or cancelled meanwhile
+    c.phase = "listening";
     renderCompose();
+  }).catch((e) => {
+    if (C !== c) return;
+    c.phase = "input";
+    c.voiceNote = e?.message === "mic_denied" ? "אין גישה למיקרופון. אפשר לאשר בהגדרות, או להכתיב עם המיקרופון שבמקלדת"
+      : e?.message === "voice_unavailable" ? `ההקלטה לא עובדת כאן. ${KEYBOARD_MIC}`
+      : errorText(e);
+    renderCompose();
+  });
+}
+
+function cancelListening() {
+  if (!C) return;
+  C.voice?.cancel();
+  C.phase = "input";
+  renderCompose();
+}
+
+/** Stops, writes down what was said, and sends it to Claude right away. */
+async function stopListening() {
+  const c = C;
+  if (!c || c.phase !== "listening") return;
+  const voice = c.voice;
+  c.phase = voice.mode === "record" ? "transcribing" : "input";
+  renderCompose();
+  try {
+    const text = await voice.stop();
+    if (voice.mode !== "live" && text) c.text = `${c.base} ${text}`.trim();
+    if (text) c.source = "voice";
+    c.phase = "input";
+    if (C !== c) return;
+    keepDraft();
+    if (c.text.trim()) submitCompose();
+    else { c.voiceNote = "לא נקלט כלום. אפשר לנסות שוב"; renderCompose(); }
   } catch (e) {
-    toast(errorText(e));
+    c.phase = "input";
+    if (C === c) { c.voiceNote = errorText(e); renderCompose(); }
   }
 }
 
@@ -1946,11 +2035,12 @@ function openDetail(id) {
     id, title: r.title, notes: r.notes || "", due_at: r.due_at, category_id: r.category_id || "",
     nag_every_min: r.nag_every_min, priority: r.priority, who: r.who || "me",
     repeat: r.repeat || null, place: waitsForPlace(r) ? r.place : null, heads_up: headsUpValue(r),
+    subtasks: (r.subtasks || []).map((x) => ({ ...x })),
   };
   renderDetail();
   openSheet($("#sheet-detail"));
 }
-/** The heads-up as the sheet shows it: a lead, "auto" (the daily check decides) or "off". */
+/** The heads-up as the sheet shows it: a lead, "auto" (the rules decide) or "off". */
 function headsUpValue(r) {
   if (["set", "sent"].includes(r.heads_up_state) && LEADS.includes(r.heads_up_lead)) return r.heads_up_lead;
   return r.heads_up_state == null ? "auto" : "off";
@@ -1959,7 +2049,7 @@ const headsUpOn = () => S.settings?.heads_up?.enabled !== false;
 
 function headsUpSection(r, now) {
   const leads = LEADS.filter((l) => l === D.heads_up || leadTime(D.due_at, l) > now);
-  const options = [["auto", "ש־Claude יחליט"], ["off", "בלי"], ...leads.map((l) => [l, LEAD_LABELS[l]])];
+  const options = [["auto", "אוטומטית"], ["off", "בלי"], ...leads.map((l) => [l, LEAD_LABELS[l]])];
   const same = D.heads_up === headsUpValue(r) && D.due_at === r.due_at;
   let foot = "";
   if (LEADS.includes(D.heads_up)) {
@@ -1967,9 +2057,9 @@ function headsUpSection(r, now) {
     const note = same && r.heads_up_note ? ` · ${r.heads_up_note}` : "";
     foot = same && r.heads_up_state === "sent" ? `נשלחה ${formatDue(at.toISOString(), now)}${note}` : `תגיע ${formatDue(at.toISOString(), now)}${note}`;
   } else if (D.heads_up === "auto") {
-    foot = "בבדיקה היומית Claude יחליט אם צריך להתכונן לזה מראש, ואם כן יוסיף התראה מוקדמת.";
+    foot = "נודניק בודק לפי סוג הפתק (טיסה, תור, אירוע, תשלום…) אם צריך להתכונן לזה מראש, ואם כן מוסיף התראה מוקדמת.";
   } else if (same && r.heads_up_state === "none") {
-    foot = "Claude בדק ולא נראה שצריך להתכונן לזה מראש.";
+    foot = "לא נראה שצריך להתכונן לזה מראש. אפשר לבחור מתי בכל זאת.";
   }
   return h("section", { class: "section" },
     h("div", { class: "list" },
@@ -1994,6 +2084,7 @@ function detailDirty() {
   if (D.who !== (r.who || "me")) patch.who = D.who;
   if (!isMine(r)) delete patch.category_id;
   if (D.due_at && D.heads_up !== headsUpValue(r)) patch.heads_up = D.heads_up;
+  if (listEdited(r)) patch.subtasks = D.subtasks.filter((x) => x.text.trim()).map((x) => ({ ...x, text: x.text.trim() }));
   return patch;
 }
 /**
@@ -2011,7 +2102,7 @@ async function saveDetail({ quiet = false } = {}) {
   // The list shows the edit at once (and a note opened again right away has it).
   const r0 = S.reminders.find((x) => x.id === id);
   const prev = r0 ? { ...r0 } : null;
-  if (r0) for (const k of ["title", "notes", "due_at", "category_id", "nag_every_min", "priority", "repeat", "place", "who"]) {
+  if (r0) for (const k of ["title", "notes", "due_at", "category_id", "nag_every_min", "priority", "repeat", "place", "who", "subtasks"]) {
     if (k in patch) r0[k] = patch[k];
   }
   render();
@@ -2110,6 +2201,7 @@ function renderDetail() {
   const created = r.created_at ? `נוצר ${formatDue(r.created_at, now)}` : "";
   const body = h("div", { class: "sheet-body" },
     hero,
+    subtasksSection(r),
     h("section", { class: "section" }, h("div", { class: "list" }, listRow(notes))),
     h("section", { class: "section" },
       h("div", { class: "list" },
@@ -2154,6 +2246,113 @@ function renderDetail() {
     h("p", { class: "meta-foot" }, [created, theirs ? `נכתב ${fromP()}` : null,
       { voice: "מהקלטה", share: "מקיצור הדרך באייפון", telegram: "מטלגרם" }[r.source]].filter(Boolean).join(" · ")));
   fillSheet(d, D.id, head, body);
+}
+
+// ============================================================ a note's list (subtasks)
+// "רשימת אריזה", "קניות לשבת": items ticked off one by one. A tick is saved at once
+// (and the last one closes the note, like "בוצע"); text, new and removed items are
+// saved with the rest of the note.
+const newSubId = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
+
+/** Whether the note's list changed other than ticks: an item added, removed, reworded or moved. */
+function listEdited(r) {
+  const a = (r.subtasks || []).map((x) => `${x.id}\u0001${x.text}`);
+  const b = D.subtasks.filter((x) => x.text.trim()).map((x) => `${x.id}\u0001${x.text.trim()}`);
+  return a.join("\u0002") !== b.join("\u0002");
+}
+
+function listHeadText() {
+  const all = D.subtasks.length;
+  const done = D.subtasks.filter((x) => x.done).length;
+  return !all ? "" : done ? `רשימה · ${done} מתוך ${all}` : `רשימה · ${all === 1 ? "פריט אחד" : `${all} פריטים`}`;
+}
+const syncListHead = () => { const el = $("#sub-head"); if (el && D) el.textContent = listHeadText(); };
+
+function subtaskRow(r, item) {
+  const check = h("button", { class: `check ${item.done ? "on" : ""}`, "aria-label": `${item.done ? "לבטל סימון" : "לסמן"}: ${item.text}` },
+    icon("scribble"));
+  const text = growing(h("textarea", { class: `sub-text ${item.done ? "done" : ""}`, value: item.text, "aria-label": "פריט", maxLength: 200 }),
+    { oneLine: true });
+  text.addEventListener("input", () => { item.text = text.value; });
+  const x = h("button", { class: "sub-x", "aria-label": `להסיר מהרשימה: ${item.text}` }, icon("xmark"));
+  const row = h("div", { class: "row sub-row" }, check, text, x);
+  check.addEventListener("click", () => tickSubtask(r.id, item, row));
+  x.addEventListener("click", () => {
+    if (!D) return;
+    D.subtasks = D.subtasks.filter((s) => s !== item);
+    row.remove();
+    syncListHead();
+  });
+  return row;
+}
+
+function subtasksSection(r) {
+  const list = h("div", { class: "list sub-list" });
+  for (const item of D.subtasks) list.append(subtaskRow(r, item));
+  const add = h("input", {
+    class: "sub-add", type: "text", maxLength: 200, enterkeyhint: "enter", "aria-label": "פריט חדש ברשימה",
+    placeholder: D.subtasks.length ? "פריט נוסף" : "רשימה: להוסיף פריט",
+  });
+  const addRow = h("label", { class: "row sub-add-row" }, h("span", { class: "sub-plus" }, icon("plus")), add);
+  // Enter adds the item and keeps the keyboard up for the next one; leaving the field keeps what was typed.
+  const addIt = () => {
+    const t = add.value.trim();
+    if (!t || !D) return;
+    const item = { id: newSubId(), text: t, done: false };
+    D.subtasks.push(item);
+    addRow.before(subtaskRow(r, item));
+    add.value = "";
+    add.placeholder = "פריט נוסף";
+    syncListHead();
+  };
+  add.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); addIt(); } });
+  add.addEventListener("blur", addIt);
+  list.append(addRow);
+  return h("section", { class: "section sub-section" }, h("h3", { class: "list-header", id: "sub-head" }, listHeadText()), list);
+}
+
+/** Ticks one item at once. The last open one closes the note (the server does the same), with an undo. */
+async function tickSubtask(id, item, row) {
+  const r = S.reminders.find((x) => x.id === id);
+  if (!r || !D || D.id !== id) return;
+  item.done = !item.done;
+  row.querySelector(".check")?.classList.toggle("on", item.done);
+  row.querySelector(".sub-text")?.classList.toggle("done", item.done);
+  syncListHead();
+  const patch = { check: { id: item.id, done: item.done } };
+  if (listEdited(r)) patch.subtasks = D.subtasks.filter((x) => x.text.trim()).map((x) => ({ ...x, text: x.text.trim() }));
+  const wasDone = Boolean(r.done_at);
+  const prev = r.subtasks;
+  r.subtasks = D.subtasks.map((x) => ({ ...x }));
+  try {
+    const res = await api.updateReminder(id, patch);
+    upsertReminder(res.reminder);
+    if (res.next) upsertReminder(res.next);
+    saveCache();
+    if (res.reminder.done_at && !wasDone) {
+      if (D?.id === id) await saveDetail({ quiet: true }); // the rest of the note's edits, and it closes
+      render();
+      updateBadge();
+      toast(res.next ? `הרשימה הושלמה. הפעם הבאה: ${formatDue(res.next.due_at)}` : `הרשימה הושלמה · בוצע: ${res.reminder.title}`,
+        { label: "ביטול", run: () => undoListDone(id, item.id) });
+    }
+  } catch (e) {
+    item.done = !item.done;
+    r.subtasks = prev;
+    if (D?.id === id) renderDetail();
+    toast(errorText(e));
+  }
+}
+
+async function undoListDone(id, subId) {
+  try {
+    const res = await api.updateReminder(id, { done: false, check: { id: subId, done: false } });
+    upsertReminder(res.reminder);
+    if (res.removed) S.reminders = S.reminders.filter((x) => x.id !== res.removed);
+    saveCache();
+    render();
+    updateBadge();
+  } catch (e) { toast(errorText(e)); }
 }
 
 // ============================================================ "מה התקדם?" (progress)

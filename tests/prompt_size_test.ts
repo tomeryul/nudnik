@@ -52,11 +52,13 @@ eq(Object.values(ai.noteNeeds("", true)).join(","), "true,false,false,false", "a
 reply = {
   reminders: [{
     title: "להתקשר לאמא", notes: null, due_local: "2026-12-04T08:00", category: "c1", new_category: null,
-    priority: "normal", nag_lines: ["א", "ב", "ג", "ד"],
+    priority: "normal", subtasks: [],
   }],
 };
 const plain = await ai.parseNote("להתקשר לאמא מחר בשמונה", now, [{ id: "cat-family", name: "משפחה", emoji: "❤️" }]);
-eq(fields().join(","), "title,notes,due_local,category,new_category,priority,nag_lines", "the answer has only the everyday fields");
+eq(fields().join(","), "title,notes,due_local,category,new_category,priority,subtasks", "the answer has only the everyday fields");
+eq(last.system.includes("nag_lines") || last.system.includes("notification lines"), false, "no nag lines asked for: the app's own lines are used");
+eq(last.system.includes("## subtasks") && last.system.includes("packing list"), true, "lists for one goal become subtasks");
 eq(last.system.includes("## repeat") || last.system.includes("## place") || last.system.includes("Hebrew dates"), false, "no optional rules in the instructions");
 eq(user().includes("Holidays") || user().includes("Hebrew date"), false, "no holiday list or Hebrew date");
 eq(user().includes("- 2026-12-04 Fri = מחר (tomorrow), סוף השבוע"), true, "the calendar marks tomorrow and the weekend");
@@ -80,10 +82,11 @@ reply = { candidates: [], reminders: [] };
 await ai.parseNote("נועה: תקנה חלב\nתומר: בסדר", now, [], { chat: true });
 eq(Object.keys(last.output_config.format.schema.properties).join(","), "candidates,reminders", "a chat answer lists candidates first");
 
-// ---- heads-ups: each line carries its own date, so only the NOW line
-reply = { reminders: [] };
-await ai.planHeadsUps([{ id: "x", title: "לשלם לאולם", notes: null, category: null, due_local: "2026-12-13T10:00" }], now);
-eq(user().startsWith("NOW: 2026-12-03 15:31, Thursday.\n\nReminders to decide on (1)"), true, "heads-up: no calendar or holidays");
+// ---- the list comes back as subtasks
+reply = { reminders: [{ title: "לארוז לסופ״ש", notes: null, due_local: null, category: null, new_category: null, priority: "normal", subtasks: ["חליפה", "גרביים", "מטען"] }] };
+const packed = await ai.parseNote("לארוז לסופ״ש: חליפה, גרביים, מטען", now, []);
+eq(packed.reminders[0].subtasks.join(","), "חליפה,גרביים,מטען", "subtasks are kept in order");
+eq("planHeadsUps" in ai, false, "no Claude call for early heads-ups any more (rules in headsup.ts)");
 
 // ---- the command reader runs only for messages that name an open reminder
 const open = [

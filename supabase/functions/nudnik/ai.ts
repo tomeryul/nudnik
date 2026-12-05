@@ -28,7 +28,6 @@ export const CHAT_EFFORT = effortFromEnv("CLAUDE_CHAT_EFFORT", "low");
 // Thinking stays on for chats: without it the model is 3x faster but erratic (3
 // tasks in one run, 23 noisy ones in the next). CLAUDE_CHAT_THINKING=off switches it off.
 export const CHAT_THINKING = Deno.env.get("CLAUDE_CHAT_THINKING") !== "off";
-export const HEADS_UP_EFFORT = effortFromEnv("CLAUDE_HEADS_UP_EFFORT", "medium");
 // A progress update ("עשיתי חצי, אמשיך בערב"): one reminder, one short answer. Low was
 // as right as medium on 22 updates (64/66 vs 61/66 over three runs) and twice as fast (~0.9 s).
 export const PROGRESS_EFFORT = effortFromEnv("CLAUDE_PROGRESS_EFFORT", "low");
@@ -229,7 +228,7 @@ function reminderSchema(needs: NoteNeeds) {
     new_category: nullable(NEW_CATEGORY_SCHEMA),
     priority: { type: "string", enum: ["low", "normal", "high"] },
     ...(needs.nag ? { nag_every_min: nullable({ type: "integer", enum: [...NAG_CHOICES] }) } : {}),
-    nag_lines: { type: "array", items: { type: "string" } },
+    subtasks: { type: "array", items: { type: "string" } },
   };
   return { type: "object", additionalProperties: false, required: Object.keys(properties), properties };
 }
@@ -278,16 +277,19 @@ const PARSE_CORE = `You are the brain of "נודניק" (Nudnik), a Hebrew remin
 
 # How to work
 1. Dictated notes can have speech-recognition mistakes: fix obvious ones and drop filler ("אממ", "כאילו", "תזכיר לי ש…", "תרשום ש…"), but never change the meaning or invent details.
-2. One reminder per distinct thing to do: "לקנות חלב ולהתקשר לאמא" is two. A shopping list for one trip is one reminder ("לקנות חלב, ביצים ולחם"); a long list gets the title "קניות בסופר" and the items in notes.
+2. Split by goal. Separate things to do are separate reminders: "לקנות חלב ולהתקשר לאמא" is two. But a list of items or steps that all serve one goal is ONE reminder with subtasks, never a reminder per item: a shopping list for one trip, a packing list, things to bring or prepare for one event, the steps of one chore. A note can mix both: a list and, after it, a separate task.
 3. Fill every field by its rules below.
 
 # Fields
 
 ## title
-Short and actionable, in the note's language, up to about 60 characters, usually an infinitive: "להתקשר לאמא", "לקבוע תור לרופא שיניים". Keep names, places and objects. Leave out time words ("מחר", "בשמונה", "בעוד שעה"), repeat words ("כל יום") and place triggers ("כשאגיע הביתה").
+Short and actionable, in the note's language, up to about 60 characters, usually an infinitive: "להתקשר לאמא", "לקבוע תור לרופא שיניים". Keep names, places and objects. Leave out time words ("מחר", "בשמונה", "בעוד שעה"), repeat words ("כל יום") and place triggers ("כשאגיע הביתה"). A reminder with subtasks names their goal: "לארוז לסופ״ש אצל ההורים", "קניות לשבת", "להכין את הדירה לשוכרים".
 
 ## notes
-Details that don't fit in the title: items to buy, an address, a phone number, a link, an amount, a deadline. Otherwise null. Never repeat the title or explain your choices.
+Details that don't fit in the title or the subtasks: an address, a phone number, a link, an amount, a deadline, who asked. Otherwise null. Never repeat the title or the subtasks, and never explain your choices.
+
+## subtasks
+The items of a list, or the steps of one task, that the user ticks off one by one. Each a few words in the note's language, as written, keeping its amount and details ("4 זוגות גרביים", "עדשות מגע + נוזל + קופסה"). Every item, in the note's order: never drop, merge or summarize items ("וכו׳"), and never put them in notes instead. Use them for 3 or more items for one goal, or for longer items; two short ones fit in the title ("לקנות סוללות ונורות", subtasks []). Otherwise [] (most reminders).
 
 ## due_local
 The first notification, as local time "YYYY-MM-DDTHH:mm". Read dates and weekdays from NOW and the calendar in the user message, don't work them out. Weekdays: ראשון Sun, שני Mon, שלישי Tue, רביעי Wed, חמישי Thu, שישי Fri, שבת Sat.
@@ -314,13 +316,7 @@ Categories are the folders the user browses.
 ## priority
 "high" only for urgency or a hard deadline ("דחוף", "חייב", "לא לשכוח!", "בהקדם", "עד מחר"); "low" for nice-to-haves ("אם יהיה זמן", "מתישהו", "לא דחוף"); otherwise "normal".
 
-## nag_lines
-Exactly 4 notification lines, sent one after another while the user ignores the reminder: (1) a friendly nudge, (2) a gentle reminder, (3) cheeky and persistent, (4) a funny, over-the-top nudnik who won't give up.
-- In the note's language, at most 70 characters, about this specific task (who, what, why it matters), at most one emoji each, not just the title again. Warm and playful, never rude, guilt-tripping or passive-aggressive.
-- The app doesn't know the user's gender, so never address the user with a gendered verb or pronoun: no "אתה" / "את", no "תתקשר", "תסיים", "שתאשר", "תעשה", "בוא נ…". Use the infinitive ("רק להתקשר ולסמן בוצע"), the impersonal plural ("מתקשרים?", "סוגרים את זה?"), the task as the subject ("אמא מחכה לטלפון", "החשבון לא ישלם את עצמו") or the nudnik about itself ("אמשיך להזכיר", "אני פה").
-- Fresh lines for every reminder, from its own details; vary them and don't reuse this example, for "להחזיר את הספר לספרייה": "הספר מתגעגע למדף בספרייה 📚" / "עדיין לא החזרנו את הספר, וזה בדרך" / "אמשיך להזכיר עד שהספר יחזור למדף 😅" / "ספר, ספרייה, בוצע. שלוש מילים ואני נעלם"
-
-# Worked examples (the reasoning only: always fill every field, with 4 nag_lines each)
+# Worked examples (the reasoning only: always fill every field)
 
 NOW 2026-05-12 20:30, Tuesday. Categories: c1 🛒 קניות, c2 💼 עבודה.
 "אממ תזכיר לי מחר בבוקר לקנות חלב וביצים, ולהתקשר לאמא בשמונה. ודחוף לשלוח לדני את המצגת עד מחר בצהריים"
@@ -333,7 +329,12 @@ NOW 2026-05-14 10:05, Thursday. Categories: none.
 - "להוציא את הכביסה": 2026-05-14T10:20; new_category בית 🏠 orange.
 - "לקבוע תור לרופא שיניים": 2026-05-17T09:00 (the day marked השבוע הבא); new_category בריאות 🩺 red.
 - "לחדש מרשם לכדורים": 2026-05-17T09:00; the same new_category בריאות 🩺 red.
-- "לסדר את המחסן": no time cue, so null; the same new_category בית 🏠 orange; low.`;
+- "לסדר את המחסן": no time cue, so null; the same new_category בית 🏠 orange; low.
+
+NOW 2026-05-14 10:05, Thursday. Categories: c1 🛒 קניות.
+"לארוז לחתונה של דני בשישי: חליפה ונעליים, 3 חולצות, גרביים, מטען, משקפי שמש, מתנה. ולקנות לשבת חלות, יין ופרחים"
+- "לארוז לחתונה של דני": 2026-05-15T09:00; subtasks ["חליפה ונעליים", "3 חולצות", "גרביים", "מטען", "משקפי שמש", "מתנה"]; new_category אירועים 🎉 purple.
+- "קניות לשבת": 2026-05-15T09:00 (the day the list is for); subtasks ["חלות", "יין", "פרחים"]; c1.`;
 
 const REPEAT_RULES = `
 
@@ -383,6 +384,7 @@ This note did not come from the app's compose box but from an iPhone Shortcut. E
 - A shared message is often written by someone else, to the user: "תביא מחר את המסמכים", "הפגישה נדחתה ליום שלישי ב-10". Turn it into the user's own task ("להביא את המסמכים") and keep who asked in the title or notes ("דני ביקש").
 - An appointment or event at a set time (a doctor, a meeting, a class, a flight, a delivery): the title names the event ("תור לרופא שיניים"), due_local is 1 hour before it starts (3 hours before a flight; 5 minutes from NOW if that time already passed), and notes hold the exact time and place ("ביום שלישי ב-10:00, הרצל 5, תל אביב").
 - A bill, a payment or a form with a due date is a deadline (see due_local). Keep the amount and the due date in notes.
+- A list (shopping, packing, things to bring, a checklist, also handwritten) is one reminder: the title says what the list is for ("לארוז לסופ״ש אצל ההורים"), and every line or item is a subtask, as written.
 - Copy useful details exactly into notes: addresses, phone numbers, codes, amounts, links. Never copy a whole message. Write a date in notes as its weekday from the calendar and the date ("יום שבת 5.12 ב-08:15").
 - Give a task its context in the title when it would be unclear alone: "להגיד לדנה על הארוחה אצל סבתא", not "להגיד לדנה".
 - Ignore what is not for the user to do: ads, signatures, greetings, small talk, and a screenshot's status bar, clock and app buttons.
@@ -417,7 +419,7 @@ Your answer has two lists, filled in this order.
 
 ## How to write them
 - One reminder per task. When the same task comes up several times, one reminder collects all its details.
-- Things to buy: whenever anyone in the chat asks to buy something or add it to the shopping list, there is one shopping reminder ("קניות לבית") and its notes list every item asked for anywhere in the chat: when one message asks for milk and a later one for bread and basil, the notes are "חלב, לחם, בזיליקום". Checking a past purchase (a refund, a receipt against the bill) is a separate task, not part of the shopping list.
+- Things to buy: whenever anyone in the chat asks to buy something or add it to the shopping list, there is one shopping reminder ("קניות לבית") and its subtasks are every item asked for anywhere in the chat: when one message asks for milk and a later one for bread and basil, the subtasks are ["חלב", "לחם", "בזיליקום"]. A list for one goal (packing, what to bring) is one reminder with subtasks the same way. Checking a past purchase (a refund, a receipt against the bill) is a separate task, not part of the shopping list.
 - The title must make sense on its own a week later: the action and its object, with the context from the chat ("לשלם לצלם באשראי של נועה", "להעביר לאחי 300 ₪ על המתנה לאבא"), never a vague "לענות לנועה", "לענות על ההודעות" or "לבדוק את זה". When someone asks for answers, the reminder is the specific question they asked.
 - A place mentioned in the chat is usually where a task happens, not a task of its own: "נלך אחר כך לסניף ברמת אביב" goes in the notes of the bank errand it belongs to.
 - notes: the details needed to do it, in a few words: amounts, which account or card, who to call, places, dates, and "מהשיחה עם <name>" when the name is known. Never copy whole messages.
@@ -470,7 +472,7 @@ The user shares נודניק with ${p}, their partner. Each of them has their ow
 - "both": the two of them together: something to decide, choose or plan together, or that they do as a pair ("להחליט ביחד על הצלם", "לבחור יחד מתנה לאמא", "שנינו צריכים לחתום אצל עורך הדין"). Both are nagged, and either one can close it.
 - A task about ${p} is not a task for ${p}: "לקנות מתנה ל${p}", "לאסוף את ${p} מהרכבת" and "להזמין ל${p} תור" are the user's ("me").
 
-A "partner" reminder is read by ${p}, in ${p}'s own app. Write its title and notes for ${p}: the action in the infinitive, without ${p}'s name ("תזכיר ל${p} לקנות חלב" → title "לקנות חלב", assignee "partner"). Where the user is part of the task, name the user (${me ? `"${me}"` : meName}) instead of words like "me" or "you": "לאסוף את ${me ?? "X"} מהרכבת". Its nag_lines speak to ${p} in the same gender-neutral way.`;
+A "partner" reminder is read by ${p}, in ${p}'s own app. Write its title and notes for ${p}: the action in the infinitive, without ${p}'s name ("תזכיר ל${p} לקנות חלב" → title "לקנות חלב", assignee "partner"). Where the user is part of the task, name the user (${me ? `"${me}"` : meName}) instead of words like "me" or "you": "לאסוף את ${me ?? "X"} מהרכבת".`;
   if (!chat) return base;
   return base + `
 
@@ -549,7 +551,7 @@ export interface ParsedReminder {
   new_category: { name: string; emoji: string; color: string } | null;
   priority: "low" | "normal" | "high";
   nag_every_min: number | null;
-  nag_lines: string[];
+  subtasks: string[];
   assignee?: Assignee; // only for a user with a partner
 }
 
@@ -781,7 +783,7 @@ export async function parseNote(
       new_category: r.new_category ?? null,
       priority: r.priority ?? "normal",
       nag_every_min: r.nag_every_min ?? null,
-      nag_lines: Array.isArray(r.nag_lines) ? r.nag_lines : [],
+      subtasks: Array.isArray(r.subtasks) ? r.subtasks.filter((x) => typeof x === "string") : [],
       ...(partner ? { assignee: isAssignee(assignee) ? assignee : "me" as Assignee } : {}),
     };
   });
@@ -1231,159 +1233,4 @@ export function leadsThatFit(dueLocal: string, nowLocal: string): Lead[] {
 export function fitLead(want: Lead, fits: Lead[]): Lead | null {
   for (let i = LEADS.indexOf(want); i >= 0; i--) if (fits.includes(LEADS[i])) return LEADS[i];
   return null;
-}
-
-const HEADS_UP_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["reminders"],
-  properties: {
-    reminders: {
-      type: "array",
-      description: "One entry per reminder handle, in order",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["handle", "reason", "heads_up", "lead", "note"],
-        properties: {
-          handle: { type: "string", description: "Like r1" },
-          reason: { type: "string", description: "A few words: what the task needs first, or why nothing" },
-          heads_up: { type: "boolean" },
-          lead: nullable({ type: "string", enum: [...LEADS] }),
-          note: nullable({ type: "string", description: "Hebrew, up to about 60 characters, starts with an infinitive" }),
-        },
-      },
-    },
-  },
-};
-
-export const HEADS_UP_SYSTEM = `You are the planner of "נודניק" (Nudnik), a Hebrew reminders app. Every reminder already sends a push notification at its own time and keeps nagging until it is done. Once a day you look at the reminders coming up in the next two weeks and decide which of them also deserve ONE early heads-up ("תזכורת מוקדמת"): a single notification a day or more before, so the user has time to get ready. The heads-up does not replace the reminder.
-
-# When a heads-up helps
-Give one when, by the reminder's own time, it would be too late to do something the task needs first:
-- Money: a payment, transfer, bill, check or deposit. The money, the card or the papers have to be ready, and a bank transfer can take a day or two.
-- Deliveries, pickups, technicians, installations: someone has to be home, clear the space, confirm the time.
-- Events: a birthday, wedding, party, holiday dinner, guests coming. A gift, food to cook, clothes, a ride, a booking.
-- Appointments: a doctor, tests, a government office, the bank, a meeting. Documents, a referral, fasting, a ride, questions to bring.
-- Deadlines: a form, a document, taxes, homework, a work task to hand in. What it needs has to be gathered, and the work started in time.
-- Trips and flights: packing, tickets, passport, the car, someone for the kids, the pets or the house.
-- Renewals and bookings that take weeks: a passport, a license, insurance, a venue, a vacation.
-- Buying or ordering something for a set day.
-
-# When not to
-Most reminders don't need one. The app already nags, and a heads-up nobody needs is noise that teaches people to ignore notifications. Say no when:
-- The task is quick and done on the spot at its time: a phone call, a message, a pill, taking out the trash, buying milk, watering plants.
-- Nothing has to happen before it: "לצפות במשחק", "להתקשר לסבתא".
-- The reminder is itself the getting-ready step: "לקנות מתנה לנועה" is already the preparation for her birthday.
-- Another reminder on the list already covers the preparation: with "לקנות מתנה לנועה" on Tuesday, "יום הולדת לנועה" on Thursday needs no heads-up about the gift.
-- It is routine that needs nothing new each time.
-
-# How early (lead)
-Choose only from the leads listed as still fitting for that reminder:
-- "1e": the evening before, at 20:00. Things to set up the night before: pack a bag, put out documents, an early-morning appointment or flight, cooking the night before.
-- "1": the day before, at 09:00. Needs a day: buy something, confirm a time, arrange a ride, print, withdraw cash.
-- "2" or "3": two or three days before, at 09:00. Bank transfers and payments, ordering something, buying a gift, planning food for guests.
-- "7": a week before. Bookings, invitations, online orders, big events, collecting documents.
-- "14": two weeks before. Renewals, travel abroad, big projects.
-Take the lead that leaves just enough time, not more. When the right lead no longer fits, take the earliest one that still does.
-
-# The note
-One short line in Hebrew, up to about 60 characters: what to do ahead, from the user's side. Start with an infinitive, which is also gender-neutral: "להכין את ההפניה ותעודת הזהות", "לוודא שיש מספיק כסף בחשבון", "לקנות מתנה ולתאם הסעה". Don't say when (the app adds "מחר ב-10:00"), and don't just repeat the title.
-
-# Output
-One entry per handle (r1, r2, …), in the order given, each exactly once:
-- reason: a few words, before deciding: what the task needs first, or why nothing.
-- heads_up: true or false.
-- lead and note: filled when heads_up is true, otherwise null.
-
-# Examples (NOW is Thursday 3.12, 10:00)
-- r1 לשלם לאולם · Sunday 13.12 10:00 · fits 1e, 1, 2, 3, 7 → reason "תשלום, להכין כסף", heads_up true, lead "3", note "לוודא שיש מסגרת באשראי או כסף בחשבון"
-- r2 תור לרופא עור · Monday 7.12 08:15 · fits 1e, 1, 2, 3 → reason "תור מוקדם, צריך מסמכים", heads_up true, lead "1e", note "להכין את ההפניה ואת תעודת הזהות"
-- r3 להתקשר לאמא · Friday 4.12 18:00 · fits 1e → reason "שיחה קצרה", heads_up false, lead null, note null
-- r4 יום הולדת לנועה · Wednesday 9.12 09:00 · fits 1e, 1, 2, 3 → reason "צריך מתנה", heads_up true, lead "3", note "לקנות מתנה לנועה"
-- r5 להוציא את הזבל · Sunday 6.12 20:00 · fits 1e, 1, 2 → reason "משימה של רגע", heads_up false, lead null, note null
-- r6 לחדש דרכון לפני הטיסה · Thursday 17.12 09:00 · fits 1e, 1, 2, 3, 7 → reason "חידוש לוקח זמן", heads_up true, lead "7" (14 no longer fits), note "לקבוע תור ולהצטלם לדרכון"`;
-
-export interface HeadsUpItem {
-  id: string;
-  title: string;
-  notes: string | null;
-  category: string | null; // "💍 חתונה"
-  due_local: string; // YYYY-MM-DDTHH:mm
-}
-
-export interface HeadsUpDecision {
-  id: string;
-  lead: Lead | null; // null: no heads-up
-  note: string | null;
-  reason: string;
-}
-
-const dayLabel = (dateStr: string) => {
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-  return `${EN_WEEKDAYS[wd]} ${d}.${m}`;
-};
-const daysBetween = (a: string, b: string) =>
-  Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
-
-/** Which upcoming reminders get an early heads-up, how early, and what to get ready. */
-export async function planHeadsUps(
-  items: HeadsUpItem[],
-  now: NowInfo,
-  context: { title: string; due_local: string | null }[] = [],
-  opts: { effort?: Effort; system?: string; meter?: Meter } = {},
-): Promise<{ decisions: HeadsUpDecision[]; usage: AiUsage | null }> {
-  const fits = new Map(items.map((it) => [it.id, leadsThatFit(it.due_local, now.local)]));
-  const open = items.filter((it) => fits.get(it.id)!.length > 0);
-  if (!open.length) return { decisions: [], usage: null };
-  if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
-    const m = await fakeModule();
-    const raw = await m.heuristicHeadsUp(open, now.local);
-    return { decisions: cleanHeadsUps(raw, open, fits), usage: null };
-  }
-  const today = now.local.slice(0, 10);
-  const byHandle = new Map<string, string>();
-  const list = open.map((it, i) => {
-    const handle = `r${i + 1}`;
-    byHandle.set(handle, it.id);
-    const [date, time] = it.due_local.split("T");
-    const n = daysBetween(today, date);
-    const notes = it.notes ? ` · notes: ${it.notes.slice(0, 200).replace(/\s+/g, " ")}` : "";
-    return `- ${handle}: ${it.title}${it.category ? ` [${it.category}]` : ""} · ${dayLabel(date)} ${time} (in ${n} day${n === 1 ? "" : "s"})${notes} · fits ${fits.get(it.id)!.join(", ")}`;
-  }).join("\n");
-  const others = context.length
-    ? `\n\nTheir other upcoming reminders, already planned (context only, no answer needed):\n${
-      context.slice(0, 40).map((c) => `- ${c.title}${c.due_local ? ` · ${dayLabel(c.due_local.slice(0, 10))} ${c.due_local.slice(11)}` : ""}`).join("\n")
-    }`
-    : "";
-  const { data, usage } = await callJson<{ reminders: { handle: string; reason: string; heads_up: boolean; lead: string | null; note: string | null }[] }>({
-    system: opts.system ?? HEADS_UP_SYSTEM,
-    // Each line already says its day and how far away it is: no calendar needed.
-    user: `${describeNow(now, { calendar: false })}\n\nReminders to decide on (${open.length}):\n${list}${others}`,
-    schema: HEADS_UP_SCHEMA,
-    effort: opts.effort ?? HEADS_UP_EFFORT,
-    maxTokens: 16000,
-    meter: opts.meter,
-  });
-  const raw = (data.reminders ?? []).map((r) => ({ ...r, id: byHandle.get(String(r.handle).trim()) }));
-  return { decisions: cleanHeadsUps(raw, open, fits), usage };
-}
-
-function cleanHeadsUps(
-  raw: { id?: string; reason?: string; heads_up?: boolean; lead?: string | null; note?: string | null }[],
-  open: HeadsUpItem[],
-  fits: Map<string, Lead[]>,
-): HeadsUpDecision[] {
-  const known = new Set(open.map((it) => it.id));
-  const seen = new Set<string>();
-  const out: HeadsUpDecision[] = [];
-  for (const r of raw) {
-    if (!r.id || !known.has(r.id) || seen.has(r.id)) continue;
-    seen.add(r.id);
-    const lead = r.heads_up && isLead(r.lead) ? fitLead(r.lead, fits.get(r.id)!) : null;
-    const note = lead && typeof r.note === "string" && r.note.trim() ? r.note.trim().slice(0, 120) : null;
-    out.push({ id: r.id, lead, note, reason: String(r.reason ?? "").slice(0, 200) });
-  }
-  return out;
 }

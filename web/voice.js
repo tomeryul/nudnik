@@ -1,13 +1,19 @@
-// Voice input. Prefers live dictation (words appear while you speak); if the
-// browser blocks it — common in home-screen apps on iPhone — falls back to
-// recording audio and letting the server transcribe it.
+// Voice input. Prefers live dictation (words appear while you speak); where the
+// browser blocks it, records audio and lets the server transcribe it.
+//
+// iPhone Home Screen apps have webkitSpeechRecognition but WebKit doesn't let it run
+// there ("service-not-allowed", WebKit bug 225298), so they record from the start when
+// the server can transcribe. A device where live dictation failed that way is remembered.
 
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const MIME_TYPES = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"];
+const LIVE_BROKEN = "nudnik.liveDictationBroken";
+const homeScreenApp = () => navigator.standalone === true;
+const liveKnownBroken = () => { try { return localStorage.getItem(LIVE_BROKEN) === "1"; } catch { return false; } };
+const canRecord = () => !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
 
 export function voiceAvailable({ serverStt }) {
-  const canRecord = !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
-  return Boolean(SR) || (serverStt && canRecord);
+  return (Boolean(SR) && !liveKnownBroken()) || Boolean(serverStt && canRecord());
 }
 
 export class VoiceInput {
@@ -21,19 +27,30 @@ export class VoiceInput {
     this.mode = null;
   }
 
+  /** Starts at once (call it inside the tap): live dictation, or a recording for the server. */
   async start() {
-    if (SR && !this.liveBroken) {
+    const record = this.serverStt && canRecord();
+    if (SR && !this.liveBroken && !liveKnownBroken() && !(record && homeScreenApp())) {
       try {
         await this.startLive();
         this.mode = "live";
         return "live";
       } catch (e) {
-        if (e === "not-allowed" && !this.serverStt) throw new Error("mic_denied");
+        if (e === "not-allowed" && !record) throw new Error("mic_denied");
         this.liveBroken = true;
+        // In a Home Screen app that's WebKit's block, not a "no" from the user: next time, record right away.
+        if (homeScreenApp() && ["service-not-allowed", "not-allowed", "timeout"].includes(e)) {
+          try { localStorage.setItem(LIVE_BROKEN, "1"); } catch { /* ignore */ }
+        }
       }
     }
-    if (this.serverStt && navigator.mediaDevices?.getUserMedia && window.MediaRecorder) {
-      await this.startRecording();
+    if (record) {
+      try {
+        await this.startRecording();
+      } catch (e) {
+        if (e?.name === "NotAllowedError") throw new Error("mic_denied");
+        throw e;
+      }
       this.mode = "record";
       return "record";
     }
