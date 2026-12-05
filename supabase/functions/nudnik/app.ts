@@ -1,7 +1,7 @@
 // HTTP API for נודניק. One edge function, many routes:
 //   GET  /config                 public: VAPID key + which features are on
 //   POST /session                create/load the account for this device key
-//   GET  /state                  categories + reminders + settings
+//   GET  /state                  categories + reminders + settings + the last morning/evening messages
 //   POST /parse                  Claude: note or pasted chat -> proposed reminders (not saved)
 //   POST /reminders              save reminders (creates categories as needed)
 //   PATCH/DELETE /reminders/:id  edit, complete, snooze, delete
@@ -504,7 +504,7 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share, telegram, pair, [place], calls] = await Promise.all([
+  const [categories, reminders, share, telegram, pair, [place], calls, daily] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
@@ -516,6 +516,7 @@ async function routeState(sql: Sql, user: User) {
     pairInfo(sql, user),
     sql`select last_place_event from nudnik.users where id = ${user.id}`,
     user.settings.escalate.call.enabled ? callUsage(sql, user.id) : null, // today's calls, for Settings
+    dailyMessages(sql, user.id),
   ]);
   return json({
     categories,
@@ -527,8 +528,21 @@ async function routeState(sql: Sql, user: User) {
     ...pair,
     place_event: place?.last_place_event ?? null,
     calls,
+    daily,
     server_time: new Date().toISOString(),
   });
+}
+
+/**
+ * The last morning and evening messages, for the note on the home screen. Only recent ones:
+ * the app shows those of its own today, so yesterday's evening one is enough to send.
+ */
+async function dailyMessages(sql: Sql, userId: string) {
+  const rows = await sql`
+    select kind, title, body, url, sent_at from nudnik.daily_messages
+    where user_id = ${userId} and sent_at > now() - interval '36 hours'
+    order by sent_at asc`;
+  return rows.map((r) => ({ kind: r.kind, title: r.title, body: r.body, url: r.url, sent_at: new Date(r.sent_at).toISOString() }));
 }
 
 async function routeParse(sql: Sql, req: Request, user: User) {
@@ -2448,6 +2462,20 @@ async function dueDaily(
 const names = (rows: readonly any[], n = 3) =>
   rows.slice(0, n).map((r) => r.title).join(", ") + (rows.length > n ? ` ועוד ${rows.length - n}` : "");
 
+/**
+ * Sends the morning or evening message, and keeps it word for word for the home screen
+ * (nudnik.daily_messages, one per kind), so the app shows what was sent today even when
+ * the notification was missed. Kept first: a push that fails still leaves the note.
+ */
+async function sendDaily(sql: Sql, userId: string, kind: "summary" | "wrap", payload: PushPayload) {
+  await sql`
+    insert into nudnik.daily_messages (user_id, kind, title, body, url, sent_at)
+    values (${userId}, ${kind}, ${payload.title}, ${payload.body.slice(0, 2000)}, ${payload.url ?? null}, now())
+    on conflict (user_id, kind) do update
+    set title = excluded.title, body = excluded.body, url = excluded.url, sent_at = excluded.sent_at`;
+  return await pushToUser(sql, userId, payload, kind);
+}
+
 /** The morning: what's on today, and the notes with no time, to plan. Tapping opens the planning sheet. */
 async function sendSummaries(sql: Sql, now: Date, rest: Map<string, Date | null>) {
   let count = 0;
@@ -2467,14 +2495,14 @@ async function sendSummaries(sql: Sql, now: Date, rest: Map<string, Date | null>
     const plan = undated.length
       ? `\n${undated.length === 1 ? "פתק אחד בלי מועד" : `${undated.length} פתקים בלי מועד`} (${names(undated, 2)}). לתכנן אותם להיום?`
       : "";
-    await pushToUser(sql, u.id, {
+    await sendDaily(sql, u.id, "summary", {
       kind: "summary",
       title: "☀️ בוקר טוב",
       body: head + plan,
       tag: "summary",
       url: undated.length ? "./?plan=1" : "./",
       badge: overdue,
-    }, "summary");
+    });
     count++;
   }
   return count;
@@ -2490,14 +2518,14 @@ async function sendWraps(sql: Sql, now: Date, rest: Map<string, Date | null>) {
       order by priority = 'high' desc, due_at asc limit 30`;
     if (!rows.length) continue;
     const head = rows.length === 1 ? "נשאר פתק אחד פתוח מהיום" : `נשארו ${rows.length} פתקים פתוחים`;
-    await pushToUser(sql, u.id, {
+    await sendDaily(sql, u.id, "wrap", {
       kind: "summary",
       title: "🌙 סוגרים את היום",
       body: `${head}: ${names(rows)}. מסמנים מה נעשה ומעבירים את השאר למחר?`,
       tag: "wrap",
       url: "./?wrap=1",
       badge: rows.length,
-    }, "wrap");
+    });
     count++;
   }
   return count;

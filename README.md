@@ -30,7 +30,7 @@ web/                      האפליקציה (HTML/CSS/JS בלי build)
   mock-api.js             מצב הדגמה מקומי (?demo)
   parse-heuristic.js      פענוח בסיסי בלי Claude (למצב הדגמה ולפיתוח)
 supabase/
-  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם, 0008 ספירת טוקנים, 0009 מה התקדם
+  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם, 0008 ספירת טוקנים, 0009 מה התקדם, 0010 תקציב שיחות, 0011 הודעות בוקר וערב
   functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), telegram.ts, call.ts, push.ts, time.ts, db.ts
 dev/                      שרת פיתוח מקומי (Deno + Postgres)
 tests/                    בדיקות זמן ובדיקת Web Push מקצה לקצה
@@ -219,6 +219,9 @@ tools/make-icons.mjs      יצירת האייקונים
 
 - **תוכנית בוקר** (`settings.summary`): מה שמחכה היום ומה שעוד בלי מועד; ההתראה פותחת את `?plan=1` כדי לתת זמן לכל פתק.
 - **סיכום ערב** (`settings.wrap`, ברירת מחדל 21:00): מה שנשאר פתוח; ההתראה פותחת את `?wrap=1` כדי לסמן ולהעביר הלאה.
+- **הפתק בעמוד הראשי**: כל הודעה נשמרת מילה במילה כשהיא יוצאת (`nudnik.daily_messages`, אחת מכל סוג, גם כשההתראה לא הגיעה),
+  ו-`daily` ב-`/state` מחזיר את האחרונות. בעמוד הראשי פתק קטן מראה את מה שנשלח היום: האחרונה פתוחה, הקודמת מקופלת לשורה,
+  והכפתור עושה מה שהלחיצה על ההתראה עשתה (לתכנן / לסגור את היום) כל עוד יש מה.
 
 ## גיבוי הקוד האישי
 
@@ -243,7 +246,7 @@ createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema
   -f supabase/migrations/0004_nudnik_heads_up.sql -f supabase/migrations/0005_nudnik_repeat_places.sql \
   -f supabase/migrations/0006_nudnik_partners.sql -f supabase/migrations/0007_nudnik_escalation.sql \
   -f supabase/migrations/0008_nudnik_ai_usage.sql -f supabase/migrations/0009_nudnik_progress.sql \
-  -f supabase/migrations/0010_nudnik_call_budget.sql
+  -f supabase/migrations/0010_nudnik_call_budget.sql -f supabase/migrations/0011_nudnik_daily_messages.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 ./dev/test.sh          # כל הבדיקות, מול שרת מקומי עם Claude, טלגרם ו-CallMeBot מזויפים (./dev/test.sh repeat_test לבדיקה אחת)
 deno check tests/*.ts   # בדיקת טיפוסים
