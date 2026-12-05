@@ -104,6 +104,7 @@ export class MockApi {
     return copy({
       categories: this.cats(), reminders: this.db.reminders, settings: this.db.settings, tz: "Asia/Jerusalem",
       me: { name: this.db.name || null }, partner: null, invite: this.db.invite || null,
+      daily: this.db.daily || [], // the server's last morning/evening messages (seeded for previews)
     });
   }
   async parse(text) {

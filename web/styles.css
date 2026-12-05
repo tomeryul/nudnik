@@ -293,6 +293,66 @@ svg.icon { inline-size: 1em; block-size: 1em; flex: none; }
 .empty-note .sticky-title { font-size: 2.1rem; }
 .empty-text { margin: 10px 0 0; font-size: .94rem; line-height: 1.45; color: rgba(43, 38, 32, .78); }
 
+/* ------------------------------------------------------------ today's messages: a little note from נודניק */
+/* Taped to the top of home: the morning message, and later the evening one, word for word.
+   Sky paper by day, lavender once the evening one came. Dark ink always, dimmed at night like the stickies. */
+.daily {
+  --tone: #DCE9FF;
+  position: relative; margin: 10px var(--margin) 28px; padding: 18px 16px 6px;
+  background: var(--tone); color: var(--note-ink); border-radius: 3px 3px 3px 18px;
+  rotate: -.7deg; box-shadow: var(--note-shadow); filter: var(--paper-dim);
+}
+.daily.tone-night { --tone: #E6DDFB; }
+/* striped washi tape, torn at both ends */
+.daily::before {
+  content: ""; position: absolute; inset-block-start: -11px; inset-inline-start: 26px;
+  inline-size: 86px; block-size: 24px; rotate: -4deg; opacity: .92;
+  background: repeating-linear-gradient(-45deg, rgba(255, 255, 255, .5) 0 5px, transparent 5px 10px), #F5B8C8;
+  clip-path: polygon(0 0, 100% 0, 96% 25%, 100% 50%, 96% 75%, 100% 100%, 0 100%, 4% 75%, 0 50%, 4% 25%);
+}
+.daily.tone-night::before { background: repeating-linear-gradient(-45deg, rgba(255, 255, 255, .45) 0 5px, transparent 5px 10px), #F7D27A; }
+.daily-msg + .daily-msg { margin-block-start: 10px; padding-block-start: 12px; border-block-start: 1.5px dashed rgba(43, 38, 32, .2); }
+.daily-msg.folded + .daily-msg { margin-block-start: 8px; }
+.daily-head {
+  display: flex; align-items: center; gap: 8px; inline-size: 100%; padding: 0;
+  border: 0; background: transparent; color: inherit; text-align: start;
+}
+button.daily-head { min-block-size: 44px; }
+.daily-fold { display: grid; place-items: center; flex: none; inline-size: 18px; color: rgba(43, 38, 32, .45); font-size: 12px; rotate: -90deg; transition: rotate 200ms var(--ease-out); }
+.daily-msg.folded .daily-fold { rotate: 0deg; }
+/* an earlier message of today, folded to one line */
+.daily-msg.folded .daily-body {
+  display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;
+  margin-block-start: 0; white-space: normal; color: rgba(43, 38, 32, .6);
+}
+.daily-icon {
+  display: grid; place-items: center; flex: none; inline-size: 28px; block-size: 28px; border-radius: 50%;
+  background: rgba(255, 255, 255, .62); color: #D99A00; font-size: 17px;
+}
+.daily-msg.wrap .daily-icon { color: #6B4FC4; font-size: 15px; }
+.daily-title { flex: 1; min-inline-size: 0; margin: 0; font-size: 1.6rem; line-height: 1; color: #2648A8; }
+.daily-time { flex: none; font: 700 .78rem var(--font); color: rgba(43, 38, 32, .55); font-variant-numeric: tabular-nums; }
+.daily-body {
+  margin: 7px 0 0; padding-inline-start: 36px; font-size: .94rem; line-height: 1.45;
+  color: rgba(43, 38, 32, .86); white-space: pre-line; overflow-wrap: anywhere;
+}
+.daily-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-block-size: 34px; margin-block-start: 2px; }
+.daily-go {
+  display: inline-flex; align-items: center; gap: 6px; min-block-size: 44px; margin-inline-start: 36px; padding: 0;
+  border: 0; background: transparent; color: #2648A8; font-weight: 800; font-size: .9rem;
+}
+.daily-go svg { font-size: 13px; }
+.daily-go:active { opacity: .6; }
+.daily-count {
+  display: inline-grid; place-items: center; min-inline-size: 20px; block-size: 20px; padding-inline: 6px;
+  border-radius: var(--r-capsule); background: #2648A8; color: #fff; font-size: .74rem; font-weight: 800;
+}
+.daily-sign {
+  display: flex; align-items: center; gap: 4px; margin-inline-start: auto;
+  font-size: 1.3rem; line-height: 1; color: rgba(43, 38, 32, .5);
+}
+.daily-sign svg { font-size: 14px; color: #C0392B; rotate: 16deg; }
+
 /* ------------------------------------------------------------ the notebook: ruled page with a red margin */
 .notebook {
   --gutter: 46px;
