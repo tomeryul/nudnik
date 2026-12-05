@@ -23,7 +23,6 @@ Deno.env.set("NUDNIK_FAKE_AI", "1"); // nothing here calls Claude; a tick's dail
 Deno.env.delete("ANTHROPIC_API_KEY");
 const { handle, runTick } = await import("../supabase/functions/nudnik/app.ts");
 const { db } = await import("../supabase/functions/nudnik/db.ts");
-const { escalationMessage, nextMorning } = await import("../supabase/functions/nudnik/telegram.ts");
 const { addDays, localDateTimeStr, zonedToUtc } = await import("../supabase/functions/nudnik/time.ts");
 
 const tz = "Asia/Jerusalem";
@@ -44,26 +43,15 @@ const minutes = (n: number) => new Date(Date.now() + n * 60_000);
 const laterLocal = (h: number) => local(new Date(Math.ceil((Date.now() + h * 3600_000) / 3600_000) * 3600_000));
 const near = (a: Date | string, b: Date, ms = 5000) => Math.abs(new Date(a).getTime() - b.getTime()) <= ms;
 
-// ---------------------------------------------------------------- the morning button in Telegram
-const night = new Date("2026-12-04T23:01:00Z"); // Saturday 01:01 in Israel
-check(local(nextMorning(tz, night)) === "2026-12-05T09:00", "after midnight the morning button is this morning, not the next", local(nextMorning(tz, night)));
-check(local(nextMorning(tz, new Date("2026-12-04T19:00:00Z"))) === "2026-12-05T09:00", "in the evening it is tomorrow morning");
-check(local(nextMorning(tz, new Date("2026-12-05T03:30:00Z"))) === "2026-12-06T09:00", "from 05:00 the next morning is tomorrow's");
-const button = (now: Date) => (escalationMessage(
-  { id: "0f8fad5b-d9cb-469f-a165-70867728950e", title: "א", emoji: null, priority: "normal", due_at: null, ignored: 2 },
-  "עדיין מחכה", tz, null, now,
-).reply_markup.inline_keyboard[1][2] as { text: string }).text;
-check(button(night) === "הבוקר ב-09:00" && button(new Date("2026-12-04T19:00:00Z")) === "מחר ב-09:00", "…and its label says which", [button(night)]);
-
 // ---------------------------------------------------------------- the app's "אחר כך"
 await sql`delete from nudnik.users`;
 const s = await api("/session", "POST", { tz });
 check(s.status === 200, "the account is made", s.data);
-// As on tomer's phone: quiet hours 22:30–07:30. No morning summary, wrap-up, heads-ups or Telegram.
+// As on tomer's phone: quiet hours 22:30–07:30. No morning summary, wrap-up or heads-ups.
 await api("/settings", "PUT", {
   settings: {
     quiet: { enabled: true, from: "22:30", to: "07:30" }, summary: { enabled: false }, wrap: { enabled: false },
-    heads_up: { enabled: false }, escalate: { enabled: false },
+    heads_up: { enabled: false },
   },
 });
 async function make(item: Record<string, unknown>) {

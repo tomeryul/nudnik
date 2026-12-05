@@ -17,15 +17,13 @@ const DEFAULT_SETTINGS = {
   wrap: { enabled: true, at: "21:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
-  escalate: { enabled: true, after: 2, only_high: false, call: { enabled: false, user: null, after: 4, every: 30 } },
 };
 const NESTED = ["quiet", "summary", "wrap", "shabbat", "heads_up"];
 /** Settings from the server or the cache, with defaults for anything an older version didn't have. */
 const withDefaults = (st) => {
   const out = { ...DEFAULT_SETTINGS, ...(st || {}) };
   for (const k of NESTED) out[k] = { ...DEFAULT_SETTINGS[k], ...((st || {})[k] || {}) };
-  const e = (st || {}).escalate || {};
-  out.escalate = { ...DEFAULT_SETTINGS.escalate, ...e, call: { ...DEFAULT_SETTINGS.escalate.call, ...(e.call || {}) } };
+  delete out.escalate; // Telegram and calls were removed (Dec 2026); older caches still have it
   return out;
 };
 const COLORS = ["red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray"];
@@ -45,7 +43,6 @@ const S = {
   joined: true,
   installGate: false,
   share: null, // the iPhone Shortcut's connection: { since, last_used_at } or null
-  telegram: null, // escalation bot: { bot, can_setup, linked: { name, since } | null }
   // נודניק לשניים
   me: { name: null },
   partner: null, // { name, since } once linked
@@ -53,7 +50,6 @@ const S = {
   pendingInvite: null, // a code from an invitation link (?invite=…), waiting to be used
   placeEvent: null, // the last place automation that reached the server: { place, at }
   usage: null, // Claude tokens used (GET /usage), loaded when Settings opens
-  calls: null, // Telegram calls today: { today, per_day, tests_left } (only while calls are on)
   daily: [], // the last morning and evening messages: [{ kind: "summary" | "wrap", title, body, url, sent_at }]
 };
 const scrollPos = {};
@@ -191,7 +187,7 @@ function saveCache() {
   if (isDemo) return;
   try {
     localStorage.setItem(CACHE, JSON.stringify({
-      categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share, telegram: S.telegram,
+      categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share,
       me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent, daily: S.daily,
     }));
   } catch { /* storage full or blocked */ }
@@ -1265,10 +1261,6 @@ const settingsPending = () => settingsSaved !== settingsSeq;
 function changeSettings(patch, { rerender = true } = {}) {
   const next = { ...S.settings, ...patch };
   for (const k of NESTED) next[k] = { ...S.settings[k], ...(patch[k] || {}) };
-  next.escalate = {
-    ...DEFAULT_SETTINGS.escalate, ...S.settings.escalate, ...(patch.escalate || {}),
-    call: { ...DEFAULT_SETTINGS.escalate.call, ...S.settings.escalate?.call, ...(patch.escalate?.call || {}) },
-  };
   S.settings = next;
   saveCache();
   if (rerender) render();
@@ -1443,8 +1435,6 @@ function renderSettings() {
         ? "Claude עוד לא מחובר: צריך להוסיף את מפתח ה־API בהגדרות השרת."
         : "Claude מפצל כל פתק לתזכורות, מבין מתי, וממיין למגירות לפי מה שקשור.")),
   ];
-  if (!isDemo) sections.push(escalationSection(s));
-  if (!isDemo) sections.push(callSection(s));
   sections.splice(1, 0, h("section", { class: "section" },
     h("h3", { class: "list-header" }, "נודניק לשניים"),
     h("div", { class: "list" },
@@ -2244,7 +2234,7 @@ function renderDetail() {
           : h("button", { class: "row action destructive", onclick: () => { const id = D.id; D = null; closeSheet(d); deleteReminder(id); } },
             "מחיקת הפתק"))),
     h("p", { class: "meta-foot" }, [created, theirs ? `נכתב ${fromP()}` : null,
-      { voice: "מהקלטה", share: "מקיצור הדרך באייפון", telegram: "מטלגרם" }[r.source]].filter(Boolean).join(" · ")));
+      { voice: "מהקלטה", share: "מקיצור הדרך באייפון" }[r.source]].filter(Boolean).join(" · ")));
   fillSheet(d, D.id, head, body);
 }
 
@@ -3280,286 +3270,6 @@ function renderUsageSheet() {
   fillSheet(d, "usage", head, h("div", { class: "sheet-body" }, ...body));
 }
 
-// ============================================================ escalation to Telegram
-// iPhone web push shows no buttons and can't ring through Silent or Focus. A
-// reminder that keeps being ignored also comes from the owner's Telegram bot,
-// whose message has ✓ בוצע and snooze buttons. The setup is two steps here:
-// paste the token from @BotFather, then press Start in the bot (a one-time link).
-const ESCALATE_AFTER = [
-  [0, "מיד"], [1, "אחרי התראה אחת"], [2, "אחרי 2 התראות"], [3, "אחרי 3 התראות"], [5, "אחרי 5 התראות"],
-];
-const TG_BLUE = "#2AABEE";
-
-function escalationSection(s) {
-  const e = { ...DEFAULT_SETTINGS.escalate, ...(s.escalate || {}) };
-  const t = S.telegram;
-  const linked = Boolean(t?.linked);
-  const status = linked ? "מחובר" : t?.bot ? "צריך ללחוץ Start" : "לא מחובר";
-  const rows = [
-    h("button", { class: "row", onclick: openTelegramSheet }, settingIcon("send", TG_BLUE),
-      h("span", { class: "row-title" }, "טלגרם"), h("span", { class: "row-value" }, status),
-      h("span", { class: "row-chevron" }, icon("chevron"))),
-  ];
-  if (linked) {
-    rows.push(switchRow("לשלוח גם לטלגרם", e.enabled, (on) => changeSettings({ escalate: { enabled: on } }), settingIcon("alert", "var(--c-red)")));
-    if (e.enabled) rows.push(selectRow("מתי", e.after, ESCALATE_AFTER, (v) => changeSettings({ escalate: { after: Number(v) } })));
-  }
-  // Which notes escalate, for Telegram and for the phone call alike.
-  if ((linked && e.enabled) || e.call?.enabled) {
-    rows.push(selectRow("אילו פתקים", e.only_high ? "high" : "all", [["all", "כולם"], ["high", "רק דחופים ‼︎"]],
-      (v) => changeSettings({ escalate: { only_high: v === "high" } })));
-  }
-  const footer = !linked && t?.bot
-    ? "הבוט מוכן, אבל הצ׳אט עוד לא מחובר, אז שום דבר לא מגיע לטלגרם. נכנסים ל״טלגרם״, פותחים את הבוט ולוחצים ״התחל״."
-    : !linked
-    ? "באייפון אין כפתורים בהתראה, והיא לא מצלצלת במצב שקט. מחברים בוט טלגרם, ופתק שמתעלמים ממנו יגיע גם משם, עם ✓ בוצע ודחייה."
-    : !e.enabled
-    ? "ההצקות נשארות רק בהתראות של האפליקציה."
-    : e.after === 0
-    ? "כל התראה מגיעה גם מהבוט בטלגרם, עם ✓ בוצע ודחייה."
-    : `פתק שלא סימנו בוצע ולא דחו ${e.after === 1 ? "אחרי התראה אחת" : `אחרי ${e.after} התראות`} מגיע גם מהבוט בטלגרם, עם ✓ בוצע ודחייה, וכך גם כל הצקה אחריו.`;
-  return h("section", { class: "section" },
-    h("h3", { class: "list-header" }, "כשמתעלמים"),
-    h("div", { class: "list" }, ...rows),
-    h("p", { class: "list-footer" }, footer));
-}
-
-// The last step: CallMeBot (free) rings the person on Telegram and reads the
-// reminder aloud. It needs a one-time Telegram login on CallMeBot's page, and a
-// Telegram @username or phone number to call. No keys: done stays on the buttons.
-const CALL_AFTER = [[2, "אחרי 2 התראות"], [3, "אחרי 3 התראות"], [4, "אחרי 4 התראות"], [6, "אחרי 6 התראות"], [10, "אחרי 10 התראות"]];
-const CALL_EVERY = [[15, "כל רבע שעה"], [30, "כל חצי שעה"], [60, "כל שעה"], [0, "רק פעם אחת"]];
-
-/** Mirrors the server's check: a Telegram @username, or a phone number (Israeli local numbers too). */
-function normCallee(v) {
-  const t = String(v || "").trim().replace(/^https?:\/\/t\.me\//i, "@");
-  const name = /^@?([A-Za-z][A-Za-z0-9_]{3,31})$/.exec(t);
-  if (name) return `@${name[1]}`;
-  let x = t.replace(/[\s\-().\u200e\u200f]/g, "");
-  if (x.startsWith("00")) x = "+" + x.slice(2);
-  if (/^0[2-9]\d{7,8}$/.test(x)) x = "+972" + x.slice(1);
-  return /^\+[1-9]\d{7,14}$/.test(x) ? x : null;
-}
-
-function callSection(s) {
-  const c = { ...DEFAULT_SETTINGS.escalate.call, ...(s.escalate?.call || {}) };
-  const mine = S.telegram?.linked?.username ? `@${S.telegram.linked.username}` : null;
-  const rows = [switchRow("שיחה בטלגרם", c.enabled,
-    (on) => changeSettings({ escalate: { call: on && !c.user && mine ? { enabled: on, user: mine } : { enabled: on } } }),
-    settingIcon("phone", "var(--c-green)"))];
-  if (c.enabled) {
-    const input = h("input", {
-      type: "text", class: "tg-input", dir: "ltr", value: c.user || "", placeholder: mine || "@username",
-      "aria-label": "למי להתקשר", autocomplete: "off", autocapitalize: "off", spellcheck: false,
-    });
-    input.addEventListener("change", () => {
-      const user = normCallee(input.value);
-      if (input.value.trim() && !user) { toast("צריך שם משתמש בטלגרם (\u2066@name\u2069) או מספר טלפון"); return; }
-      changeSettings({ escalate: { call: { user } } });
-    });
-    rows.push(
-      h("a", { class: "row", href: "https://api2.callmebot.com/txt/login.php", target: "_blank", rel: "noopener" },
-        h("span", { class: "row-title" }, "אישור חד פעמי ל־CallMeBot"),
-        h("span", { class: "row-value" }, "התחברות"), h("span", { class: "row-chevron" }, icon("chevron"))),
-      h("label", { class: "row" }, h("span", { class: "row-title" }, "למי להתקשר"), input),
-      selectRow("מתי", c.after, CALL_AFTER, (v) => changeSettings({ escalate: { call: { after: Number(v) } } })),
-      selectRow("עד שמגיבים", c.every, CALL_EVERY, (v) => changeSettings({ escalate: { call: { every: Number(v) } } })),
-      h("button", { class: "row action", disabled: !c.user || callTesting, onclick: testCall, style: c.user ? {} : { opacity: ".4" } },
-        callTesting ? h("span", { class: "spinner" }) : "שיחת ניסיון"));
-  }
-  const used = S.calls ? ` היום ${S.calls.today === 0 ? "עוד לא היו שיחות" : S.calls.today === 1 ? "הייתה שיחה אחת" : `היו ${S.calls.today} שיחות`} מתוך ${S.calls.per_day}.` : "";
-  const footer = !c.enabled
-    ? "אם גם אחרי זה לא מגיבים, בוט מתקשר אליך בטלגרם ומקריא את הפתק. בחינם, דרך CallMeBot."
-    : `${c.every ? `השיחה חוזרת ${CALL_EVERY.find(([v]) => v === c.every)?.[1] ?? `כל ${c.every} דקות`} כל עוד לא מגיבים` : "שיחה אחת לכל סבב של התעלמות"}, עד ${S.calls?.per_day ?? 12} שיחות ביום. כמה פתקים באותו זמן נקראים בשיחה אחת, ושיחת ניסיון לא נספרת.${used} CallMeBot הוא שירות חיצוני ומקבל רק את כותרת הפתק. באייפון השיחה מצלצלת (במצב שקט רק רוטטת), ולפעמים טלגרם לא משמיע את הקול. אם אין צלצול, בודקים שאישרת את CallMeBot (השורה ״אישור חד פעמי״) ובטלגרם ← פרטיות ← שיחות.`;
-  return h("section", { class: "section" }, h("div", { class: "list" }, ...rows),
-    c.enabled && callAnswer
-      ? h("p", { class: "list-footer" }, "CallMeBot ענה לשיחת הניסיון: ", h("bdi", { dir: "ltr" }, callAnswer))
-      : null,
-    h("p", { class: "list-footer" }, footer));
-}
-let callTesting = false; // one test call at a time: a second tap while CallMeBot is dialing gets "Too many requests"
-let callAnswer = null; // what CallMeBot said to the last test call
-async function testCall() {
-  if (callTesting) return;
-  callTesting = true;
-  render();
-  try {
-    const res = await api.testCall();
-    if (res?.calls) S.calls = res.calls;
-    // CallMeBot's own answer stays under the button: when it accepted the call but can't ring, it says why.
-    const said = String(res?.answer || "").replace(/\s+/g, " ").trim();
-    callAnswer = said ? (said.length > 240 ? said.slice(0, 239) + "…" : said) : null;
-    toast("מתקשר אליך בטלגרם 📞 זה יכול לקחת דקה");
-  } catch (e) { toast(e.message && e.code?.startsWith("call_") ? e.message : errorText(e)); }
-  callTesting = false;
-  render();
-}
-
-let TG = null; // { token, busy, linkUrl, poll }
-const appBase = () => new URL("./", location.href).href;
-
-function openTelegramSheet() {
-  TG = { token: "", busy: false, linkUrl: null, poll: 0 };
-  renderTelegramSheet();
-  openSheet($("#sheet-telegram"));
-  if (S.telegram?.bot && !S.telegram?.linked) newTelegramLink();
-}
-function closeTelegramSheet() {
-  if (TG) clearInterval(TG.poll);
-  TG = null;
-  closeSheet($("#sheet-telegram"));
-  render();
-}
-
-function setTelegram(t) {
-  S.telegram = t;
-  saveCache();
-  if (TG) renderTelegramSheet();
-}
-
-/** A fresh one-time link to the bot, then watch for the Start press. */
-async function newTelegramLink() {
-  try {
-    const res = await api.telegramLink(appBase());
-    if (!TG) return;
-    TG.linkUrl = res.link_url;
-    setTelegram(res.telegram);
-    watchTelegramLink();
-  } catch (e) { toast(errorText(e)); }
-}
-function watchTelegramLink() {
-  clearInterval(TG.poll);
-  const until = Date.now() + 10 * 60_000;
-  TG.poll = setInterval(() => {
-    if (!TG || Date.now() > until) return clearInterval(TG?.poll);
-    if (document.visibilityState === "visible") checkTelegramLinked();
-  }, 3000);
-}
-async function checkTelegramLinked() {
-  try {
-    const { telegram } = await api.telegramStatus();
-    const was = Boolean(S.telegram?.linked);
-    setTelegram(telegram);
-    if (!was && telegram.linked) {
-      clearInterval(TG?.poll);
-      toast("טלגרם מחובר ✓");
-    }
-  } catch { /* try again on the next tick */ }
-}
-
-async function connectTelegramBot() {
-  const token = TG.token.trim();
-  if (!token) return;
-  TG.busy = true;
-  renderTelegramSheet();
-  try {
-    const res = await api.telegramBot(token, appBase());
-    TG.token = "";
-    TG.linkUrl = res.link_url;
-    setTelegram(res.telegram);
-    watchTelegramLink();
-  } catch (e) { toast(e.message && e.status !== 0 && e.code?.startsWith("telegram_") ? e.message : errorText(e)); }
-  if (TG) { TG.busy = false; renderTelegramSheet(); }
-}
-
-async function telegramAction(run, done) {
-  TG.busy = true;
-  renderTelegramSheet();
-  try {
-    const res = await run();
-    if (res?.telegram) setTelegram(res.telegram);
-    if (done) toast(typeof done === "function" ? done(res) : done);
-  } catch (e) { toast(errorText(e)); }
-  if (TG) { TG.busy = false; renderTelegramSheet(); }
-}
-const testTelegram = () => telegramAction(() => api.telegramTest(),
-  (res) => res.sent ? "נשלחה הודעת ניסיון לטלגרם" : "ההודעה לא נשלחה. אולי הבוט נחסם בטלגרם?");
-function askTelegramUnlink(e) {
-  openMenu(e.currentTarget, [{ label: "לנתק את הצ׳אט", destructive: true,
-    run: () => telegramAction(() => api.telegramUnlink(), "הצ׳אט נותק. תזכורות כבר לא יגיעו לטלגרם.") }]);
-}
-function askTelegramRemoveBot(e) {
-  openMenu(e.currentTarget, [{ label: "להסיר את הבוט מנודניק", destructive: true,
-    run: () => telegramAction(() => api.removeTelegramBot(), "הבוט הוסר. אפשר לחבר בוט אחר.") }]);
-}
-
-function renderTelegramSheet() {
-  const d = $("#sheet-telegram");
-  if (!TG) return;
-  const t = S.telegram || {};
-  const b = (x) => h("b", {}, x);
-  const mono = (x) => h("bdi", {}, h("code", { class: "mono", dir: "ltr" }, x));
-  const handle = (x) => h("bdi", { dir: "ltr" }, x);
-  const step = (n, ...content) => h("li", { class: "install-step share-step" },
-    h("span", { class: "install-num" }, String(n)), h("div", { class: "share-step-text" }, ...content));
-  const sections = [];
-
-  if (!t.bot) {
-    const input = h("input", {
-      class: "field", placeholder: "123456789:AA…", "aria-label": "הטוקן מ־BotFather", value: TG.token,
-      autocomplete: "off", autocapitalize: "off", spellcheck: false, inputmode: "url",
-    });
-    input.addEventListener("input", () => {
-      TG.token = input.value;
-      $("#tg-connect").disabled = TG.busy || !TG.token.trim();
-    });
-    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") connectTelegramBot(); });
-    sections.push(
-      h("section", { class: "section" },
-        h("h3", { class: "list-header" }, "בוט משלך"),
-        h("ol", { class: "install-steps" },
-          step(1, "בטלגרם פותחים את ", h("a", { href: "https://t.me/BotFather", target: "_blank", rel: "noopener" }, handle("@BotFather")),
-            " ושולחים לו ", mono("/newbot"), "."),
-          step(2, "בוחרים שם, למשל ", b("הנודניק שלי"), ", ושם משתמש באנגלית שנגמר ב־", mono("bot"), "."),
-          step(3, "BotFather עונה עם טוקן, שורה כמו ", mono("123456789:AAH…"), ". מעתיקים אותה ומדביקים כאן:"))),
-      h("section", { class: "section tg-token" },
-        input,
-        h("button", { class: "btn btn-prominent btn-large btn-block", id: "tg-connect", disabled: TG.busy || !TG.token.trim(),
-          onclick: connectTelegramBot }, TG.busy ? h("span", { class: "spinner" }) : "חיבור הבוט"),
-        h("p", { class: "list-footer" }, "הטוקן נשמר רק בשרת של נודניק ולא מוצג שוב. מי שמחזיק בו שולט בבוט, אז לא משתפים אותו.")));
-  } else if (!t.linked) {
-    sections.push(h("section", { class: "section" },
-      h("h3", { class: "list-header" }, "חיבור הצ׳אט"),
-      h("p", { class: "share-intro tg-ready" }, "הבוט ", handle(`@${t.bot}`), " מוכן. פותחים אותו בטלגרם ולוחצים ", b("התחל"), " ", h("bdi", { class: "en" }, "(Start)"), "."),
-      TG.linkUrl
-        ? h("a", { class: "btn btn-prominent btn-large btn-block", href: TG.linkUrl, target: "_blank", rel: "noopener" },
-          icon("send"), "פתיחה בטלגרם")
-        : h("button", { class: "btn btn-prominent btn-large btn-block", disabled: true }, h("span", { class: "spinner" })),
-      h("p", { class: "list-footer" }, "הקישור תקף לחצי שעה. אחרי ״התחל״ חוזרים לכאן, וזה מתעדכן לבד.")));
-  } else {
-    const since = t.linked.since ? ` · מ־${dayMonth.format(new Date(t.linked.since))}` : "";
-    sections.push(h("section", { class: "section" },
-      h("div", { class: "list" },
-        h("div", { class: "row" }, settingIcon("check", "var(--c-green)"),
-          h("span", { class: "row-title" }, "מחובר"),
-          h("span", { class: "row-value" }, `${t.linked.name || "הצ׳אט שלך"}${since}`)),
-        h("button", { class: "row action", disabled: TG.busy, onclick: testTelegram }, "שליחת הודעת ניסיון"),
-        h("button", { class: "row action destructive", disabled: TG.busy, onclick: askTelegramUnlink }, "ניתוק הצ׳אט")),
-      h("p", { class: "list-footer" },
-        "אפשר גם לכתוב לבוט פתק, או להעביר אליו הודעה מכל צ׳אט, והוא נשמר בנודניק. ", h("bdi", { dir: "ltr" }, "/list"), " מראה מה פתוח עכשיו.")));
-  }
-  if (t.bot && t.can_setup) {
-    sections.push(h("section", { class: "section" },
-      h("h3", { class: "list-header" }, "הבוט"),
-      h("div", { class: "list" },
-        h("div", { class: "row" }, settingIcon("send", TG_BLUE), h("span", { class: "row-title", dir: "ltr" }, `@${t.bot}`)),
-        h("button", { class: "row action destructive", disabled: TG.busy, onclick: askTelegramRemoveBot }, "הסרת הבוט")),
-      h("p", { class: "list-footer" }, "כדי להחליף בוט מסירים את הזה ומחברים חדש.")));
-  }
-
-  d.replaceChildren(
-    h("div", { class: "sheet-head" },
-      h("div", { class: "sheet-grabber" }),
-      h("div", { class: "sheet-bar" },
-        h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeTelegramSheet }, icon("xmark")),
-        h("h2", { id: "telegram-title" }, "טלגרם"),
-        h("span", {}))),
-    h("div", { class: "sheet-body" },
-      h("p", { class: "share-intro" },
-        "באייפון, התראה של אפליקציה כזו לא מציגה כפתורים ולא מצלצלת במצב שקט. פתק שמתעלמים ממנו יגיע גם מהבוט שלך בטלגרם, ושם ✓ בוצע ודחייה עובדים ישר מההודעה."),
-      ...sections));
-}
-
 // ============================================================ נודניק לשניים (the partner sheet)
 // One account invites the other with an 8-character code, shown once. The other
 // phone types it in: with no account yet, that makes one (even while new accounts
@@ -3876,12 +3586,10 @@ async function refresh() {
     S.reminders = st.reminders;
     if (!settingsPending()) S.settings = withDefaults(st.settings); // not while a change is being saved
     S.share = st.share ?? null;
-    S.telegram = st.telegram ?? null;
     S.me = st.me || S.me;
     S.partner = st.partner ?? null;
     S.invite = st.invite ?? null;
     S.placeEvent = st.place_event ?? null;
-    S.calls = st.calls ?? null;
     S.daily = Array.isArray(st.daily) ? st.daily : [];
     S.loaded = true;
     saveCache();
@@ -4009,7 +3717,6 @@ async function boot() {
   makeSheet($("#sheet-category"));
   makeSheet($("#sheet-join"));
   makeSheet($("#sheet-share"), { onRequestClose: () => { closeSheet($("#sheet-share")); SH = null; } });
-  makeSheet($("#sheet-telegram"), { onRequestClose: closeTelegramSheet });
   makeSheet($("#sheet-partner"), { onRequestClose: closePartnerSheet });
   makeSheet($("#sheet-triage"), { onRequestClose: closeTriage });
   makeSheet($("#sheet-key"), { onRequestClose: () => { closeSheet($("#sheet-key")); render(); } });
@@ -4052,7 +3759,6 @@ async function boot() {
     if (document.visibilityState === "visible") {
       refresh();
       checkForUpdate(); // a new version takes over, and the page reloads when calm
-      if (TG) checkTelegramLinked(); // back from Telegram after pressing Start
     }
     reloadWhenCalm();
   });
