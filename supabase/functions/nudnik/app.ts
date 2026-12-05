@@ -1,7 +1,7 @@
 // HTTP API for נודניק. One edge function, many routes:
 //   GET  /config                 public: VAPID key + which features are on
 //   POST /session                create/load the account for this device key
-//   GET  /state                  categories + reminders + settings
+//   GET  /state                  categories + reminders + settings + the last morning/evening messages
 //   POST /parse                  Claude: note or pasted chat -> proposed reminders (not saved)
 //   POST /reminders              save reminders (creates categories as needed)
 //   PATCH/DELETE /reminders/:id  edit, complete, snooze, delete
@@ -38,11 +38,11 @@ import {
   PROGRESS_EFFORT, readCommands, readProgress, remindersMentioned, type SharedImage,
 } from "./ai.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
-import { asRepeat, latestDue, makeRepeat, nextLocal, type Repeat } from "./repeat.ts";
+import { asRepeat, latestDue, makeRepeat, nextAfter, nextLocal, type Repeat } from "./repeat.ts";
 import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import {
   type ButtonAction, type ButtonOutcome, closeLive, type CloseState, escalate, type EscalationRow, handleWebhook, liveMessages,
-  makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, tomorrowMorning, unlink,
+  makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, nextMorning, unlink,
 } from "./telegram.ts";
 import {
   AUTH_URL, CallError, callText, callUsage, normalizeCallee, placeCall, refundCallSlot, takeCallSlot, TEST_CALLS_PER_DAY,
@@ -433,11 +433,11 @@ function repeatFor(input: unknown, dueLocal: string | null, tz: string): { rule:
   return { rule, dueLocal: first };
 }
 
-/** The next time of a series that is later than now. */
+/** The next time of a series after this one (`dueLocal`, maybe put off with "later") that is later than now. */
 function nextAfterNow(rule: Repeat, dueLocal: string, tz: string): string {
   const nowLocal = localDateTimeStr(new Date(), tz);
-  let n = nextLocal(rule, dueLocal.slice(0, 10));
-  for (let i = 0; i < 1000 && n <= nowLocal; i++) n = nextLocal(rule, n.slice(0, 10));
+  let n = nextAfter(rule, dueLocal);
+  for (let i = 0; i < 1000 && n <= nowLocal; i++) n = nextAfter(rule, n);
   return n;
 }
 
@@ -504,7 +504,7 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share, telegram, pair, [place], calls] = await Promise.all([
+  const [categories, reminders, share, telegram, pair, [place], calls, daily] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
@@ -516,6 +516,7 @@ async function routeState(sql: Sql, user: User) {
     pairInfo(sql, user),
     sql`select last_place_event from nudnik.users where id = ${user.id}`,
     user.settings.escalate.call.enabled ? callUsage(sql, user.id) : null, // today's calls, for Settings
+    dailyMessages(sql, user.id),
   ]);
   return json({
     categories,
@@ -527,8 +528,21 @@ async function routeState(sql: Sql, user: User) {
     ...pair,
     place_event: place?.last_place_event ?? null,
     calls,
+    daily,
     server_time: new Date().toISOString(),
   });
+}
+
+/**
+ * The last morning and evening messages, for the note on the home screen. Only recent ones:
+ * the app shows those of its own today, so yesterday's evening one is enough to send.
+ */
+async function dailyMessages(sql: Sql, userId: string) {
+  const rows = await sql`
+    select kind, title, body, url, sent_at from nudnik.daily_messages
+    where user_id = ${userId} and sent_at > now() - interval '36 hours'
+    order by sent_at asc`;
+  return rows.map((r) => ({ kind: r.kind, title: r.title, body: r.body, url: r.url, sent_at: new Date(r.sent_at).toISOString() }));
 }
 
 async function routeParse(sql: Sql, req: Request, user: User) {
@@ -919,7 +933,14 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       set.next_nag_at = until;
       set.ignored_nags = 0; // a snooze is an answer: escalation counts again from zero
       set.called_at = null;
-      if (!cur.due_at && set.due_at === undefined) set.due_at = until;
+      // "Later" puts the reminder off to that time: it leaves the fridge, shows on its new
+      // day, and its notifications start over from there. Not its heads-up, which already
+      // came or still comes before. A repeating one moves just this time: the series keeps
+      // its days and hour. A nag asked for before its time only comes early.
+      const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
+      if (!due || until > new Date(due)) {
+        Object.assign(set, { due_at: until, nag_count: 0, last_nagged_at: null });
+      }
     }
   }
   // Handing it over (or back): the new doer starts from the first notification.
@@ -1012,7 +1033,7 @@ async function telegramButton(
     await updateReminder(sql, user, id, { done: true });
     return out;
   }
-  const until = action.min === "morning" ? tomorrowMorning(user.tz) : new Date(Date.now() + action.min * 60_000);
+  const until = action.min === "morning" ? nextMorning(user.tz) : new Date(Date.now() + action.min * 60_000);
   const { reminder } = await updateReminder(sql, user, id, { snooze_until: until.toISOString() });
   return { ...out, until: reminder.next_nag_at ?? until };
 }
@@ -2445,6 +2466,20 @@ async function dueDaily(
 const names = (rows: readonly any[], n = 3) =>
   rows.slice(0, n).map((r) => r.title).join(", ") + (rows.length > n ? ` ועוד ${rows.length - n}` : "");
 
+/**
+ * Sends the morning or evening message, and keeps it word for word for the home screen
+ * (nudnik.daily_messages, one per kind), so the app shows what was sent today even when
+ * the notification was missed. Kept first: a push that fails still leaves the note.
+ */
+async function sendDaily(sql: Sql, userId: string, kind: "summary" | "wrap", payload: PushPayload) {
+  await sql`
+    insert into nudnik.daily_messages (user_id, kind, title, body, url, sent_at)
+    values (${userId}, ${kind}, ${payload.title}, ${payload.body.slice(0, 2000)}, ${payload.url ?? null}, now())
+    on conflict (user_id, kind) do update
+    set title = excluded.title, body = excluded.body, url = excluded.url, sent_at = excluded.sent_at`;
+  return await pushToUser(sql, userId, payload, kind);
+}
+
 /** The morning: what's on today, and the notes with no time, to plan. Tapping opens the planning sheet. */
 async function sendSummaries(sql: Sql, now: Date, rest: Map<string, Date | null>) {
   let count = 0;
@@ -2464,14 +2499,14 @@ async function sendSummaries(sql: Sql, now: Date, rest: Map<string, Date | null>
     const plan = undated.length
       ? `\n${undated.length === 1 ? "פתק אחד בלי מועד" : `${undated.length} פתקים בלי מועד`} (${names(undated, 2)}). לתכנן אותם להיום?`
       : "";
-    await pushToUser(sql, u.id, {
+    await sendDaily(sql, u.id, "summary", {
       kind: "summary",
       title: "☀️ בוקר טוב",
       body: head + plan,
       tag: "summary",
       url: undated.length ? "./?plan=1" : "./",
       badge: overdue,
-    }, "summary");
+    });
     count++;
   }
   return count;
@@ -2487,14 +2522,14 @@ async function sendWraps(sql: Sql, now: Date, rest: Map<string, Date | null>) {
       order by priority = 'high' desc, due_at asc limit 30`;
     if (!rows.length) continue;
     const head = rows.length === 1 ? "נשאר פתק אחד פתוח מהיום" : `נשארו ${rows.length} פתקים פתוחים`;
-    await pushToUser(sql, u.id, {
+    await sendDaily(sql, u.id, "wrap", {
       kind: "summary",
       title: "🌙 סוגרים את היום",
       body: `${head}: ${names(rows)}. מסמנים מה נעשה ומעבירים את השאר למחר?`,
       tag: "wrap",
       url: "./?wrap=1",
       badge: rows.length,
-    }, "wrap");
+    });
     count++;
   }
   return count;

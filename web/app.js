@@ -54,6 +54,7 @@ const S = {
   placeEvent: null, // the last place automation that reached the server: { place, at }
   usage: null, // Claude tokens used (GET /usage), loaded when Settings opens
   calls: null, // Telegram calls today: { today, per_day, tests_left } (only while calls are on)
+  daily: [], // the last morning and evening messages: [{ kind: "summary" | "wrap", title, body, url, sent_at }]
 };
 const scrollPos = {};
 
@@ -191,7 +192,7 @@ function saveCache() {
   try {
     localStorage.setItem(CACHE, JSON.stringify({
       categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share, telegram: S.telegram,
-      me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent,
+      me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent, daily: S.daily,
     }));
   } catch { /* storage full or blocked */ }
 }
@@ -552,7 +553,11 @@ async function deleteReminder(id, rowEl) {
   }
 }
 
-/** The snooze choices for a reminder. `first` runs before the snooze (a sheet closes and saves its edits). */
+/**
+ * The snooze choices for a reminder: "later" puts the note off to that time (the server
+ * moves its time, so it leaves the fridge). `first` runs before the snooze (a sheet closes
+ * and saves its edits).
+ */
 function snoozeMenu(anchor, id, first) {
   const at = (d) => ({ snooze_until: d.toISOString() });
   const go = (patch, label) => async () => { await first?.(); snooze(id, patch, label); };
@@ -567,13 +572,26 @@ function snoozeMenu(anchor, id, first) {
   const morning = presetTime("tomorrow", now);
   if (now.getHours() < 5) morning.setDate(morning.getDate() - 1);
   const morningLabel = now.getHours() < 5 ? "הבוקר ב־09:00" : "מחר ב־09:00";
-  openMenu(anchor, [...skip,
-    { label: "עוד 10 דקות", icon: "clock", run: go({ snooze_min: 10 }, "בעוד 10 דקות") },
-    { label: "עוד 30 דקות", icon: "clock", run: go({ snooze_min: 30 }, "בעוד חצי שעה") },
-    { label: "עוד שעה", icon: "clock", run: go({ snooze_min: 60 }, "בעוד שעה") },
-    evening ? { label: "הערב ב־19:00", icon: "moon", run: go(at(evening), "הערב ב־19:00") } : null,
-    { label: morningLabel, icon: "sun", run: go(at(morning), morningLabel) },
-  ].filter(Boolean));
+  const inMin = (m) => new Date(now.getTime() + m * 60_000);
+  // "Later" never brings a note forward: a choice before its own time (the one in the
+  // open sheet, which is saved first) is left out. Further ahead than all of them, it
+  // can go a day after its time.
+  const dueIso = D?.id === id ? D.due_at : r?.due_at;
+  const due = dueIso && new Date(dueIso) > now ? new Date(dueIso) : null;
+  const times = [
+    { label: "עוד 10 דקות", icon: "clock", at: inMin(10), run: go({ snooze_min: 10 }, "בעוד 10 דקות") },
+    { label: "עוד 30 דקות", icon: "clock", at: inMin(30), run: go({ snooze_min: 30 }, "בעוד חצי שעה") },
+    { label: "עוד שעה", icon: "clock", at: inMin(60), run: go({ snooze_min: 60 }, "בעוד שעה") },
+    evening ? { label: "הערב ב־19:00", icon: "moon", at: evening, run: go(at(evening), "הערב ב־19:00") } : null,
+    { label: morningLabel, icon: "sun", at: morning, run: go(at(morning), morningLabel) },
+  ].filter((x) => x && (!due || x.at > due));
+  if (due && !times.length) {
+    const next = new Date(due);
+    next.setDate(next.getDate() + 1);
+    const when = formatDue(next.toISOString(), now);
+    times.push({ label: `יום אחרי, ${when}`, icon: "calendar", run: go(at(next), when) });
+  }
+  openMenu(anchor, [...skip, ...times]);
 }
 
 // ============================================================ home: the fridge and the notebook
@@ -727,6 +745,7 @@ function renderHome() {
         h("div", { class: "rrow-main" }, h("div", { class: "skeleton", style: { inlineSize: "62%" } })))))));
   } else {
     const g = groupReminders(now);
+    body.push(dailyNote(now));
     if (g.fridge.length) {
       body.push(h("h2", { class: "fridge-label" }, icon("bellRing"), "על המקרר"),
         h("div", { class: "fridge" }, g.fridge.map((r, i) => stickyNote(r, now, i))));
@@ -740,6 +759,57 @@ function renderHome() {
   }
   v.replaceChildren(navbar, title, ...body.filter(Boolean));
   observeTitle(v);
+}
+
+// ============================================================ today's morning and evening messages
+const DAILY = {
+  summary: { icon: "sun", mode: "plan", action: "לתכנן עכשיו" },
+  wrap: { icon: "moon", mode: "wrap", action: "לסגור את היום" },
+};
+
+const dailyOpen = new Set(); // earlier messages of today unfolded on the note (by sent_at)
+
+/**
+ * What נודניק sent today, word for word: the morning message and, later, the evening one,
+ * on a little note at the top of home. The latest is open, an earlier one folds to a line
+ * (a tap opens it). The button does what tapping the latest notification did, while there
+ * is still something to plan or close.
+ */
+function dailyNote(now) {
+  const today = (S.daily || []).filter((d) => DAILY[d.kind] && dayDiff(new Date(d.sent_at), now) === 0)
+    .sort((a, b) => new Date(a.sent_at) - new Date(b.sent_at));
+  if (!today.length) return null;
+  const latest = today[today.length - 1];
+  const k = DAILY[latest.kind];
+  const open = latest.url?.includes(`${k.mode}=1`) ? triageItems(k.mode, now).length : 0;
+  return h("section", { class: `daily tone-${latest.kind === "wrap" ? "night" : "day"}`, "aria-label": "מה נודניק שלח היום" },
+    today.map((d) => dailyMessage(d, d === latest)),
+    h("div", { class: "daily-foot" },
+      open ? h("button", { class: "daily-go", onclick: () => openTriage(k.mode) },
+        k.action, h("span", { class: "daily-count" }, String(open)), icon("chevron")) : h("span"),
+      h("span", { class: "daily-sign hand", "aria-hidden": "true" }, "נודניק", icon("bell"))));
+}
+
+function dailyMessage(d, latest) {
+  const head = [
+    h("span", { class: "daily-icon", "aria-hidden": "true" }, icon(DAILY[d.kind].icon)),
+    h(latest ? "h2" : "span", { class: "daily-title hand" }, d.title.replace(/^\p{Extended_Pictographic}\uFE0F?\s*/u, "")),
+    h("time", { class: "daily-time", datetime: d.sent_at }, formatTime(new Date(d.sent_at))),
+  ];
+  const body = h("p", { class: "daily-body" }, d.body);
+  if (latest) return h("article", { class: `daily-msg ${d.kind}` }, h("div", { class: "daily-head" }, head), body);
+  // Folded and unfolded in place: a re-render would move the page under the finger.
+  const msg = h("article", { class: `daily-msg ${d.kind}` });
+  const toggle = h("button", { class: "daily-head", onclick: () => setFolded(!msg.classList.contains("folded")) },
+    head, h("span", { class: "daily-fold", "aria-hidden": "true" }, icon("chevron")));
+  const setFolded = (folded) => {
+    msg.classList.toggle("folded", folded);
+    toggle.setAttribute("aria-expanded", String(!folded));
+    if (folded) dailyOpen.delete(d.sent_at); else dailyOpen.add(d.sent_at);
+  };
+  msg.append(toggle, body);
+  setFolded(!dailyOpen.has(d.sent_at));
+  return msg;
 }
 
 // ============================================================ "בקרוב": what is coming, in short
@@ -3613,6 +3683,7 @@ async function refresh() {
     S.invite = st.invite ?? null;
     S.placeEvent = st.place_event ?? null;
     S.calls = st.calls ?? null;
+    S.daily = Array.isArray(st.daily) ? st.daily : [];
     S.loaded = true;
     saveCache();
     if (!document.querySelector("dialog.sheet[open]") && !isEditing()) render();

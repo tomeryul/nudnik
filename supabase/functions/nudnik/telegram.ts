@@ -12,7 +12,7 @@
 // After that, POST /telegram/webhook gets the button taps and any text sent to
 // the bot, which is saved as a note like the iPhone Shortcut does.
 import { sameSecret, type Sql } from "./db.ts";
-import { addDays, localDateStr, partsInTz, zonedToUtc } from "./time.ts";
+import { addDays, localDateStr, localMinutes, partsInTz, zonedToUtc } from "./time.ts";
 import { MAX_PIXELS, shrinkImage } from "./image.ts";
 
 export class TgError extends Error {
@@ -250,9 +250,12 @@ export interface EscalatedReminder {
   ignored: number; // notifications already sent without a tap
 }
 
-/** Tomorrow at 09:00 in the user's zone (the "מחר בבוקר" button). */
-export function tomorrowMorning(tz: string, now = new Date()): Date {
-  return zonedToUtc(`${addDays(localDateStr(now, tz), 1)}T09:00`, tz);
+/** Before 05:00 the night isn't over yet: the next morning is this one ("הבוקר"), as in the app. */
+const stillNight = (tz: string, now: Date) => localMinutes(now, tz) < 5 * 60;
+
+/** The next morning at 09:00 in the user's zone (the morning button): tomorrow's, or this one's after midnight. */
+export function nextMorning(tz: string, now = new Date()): Date {
+  return zonedToUtc(`${addDays(localDateStr(now, tz), stillNight(tz, now) ? 0 : 1)}T09:00`, tz);
 }
 
 /** The escalation message: what, the nag line, since when, and the buttons. */
@@ -273,7 +276,7 @@ export function escalationMessage(r: EscalatedReminder, nag: string, tz: string,
     [
       { text: "עוד 10 דק׳", callback_data: `s10:${id}` },
       { text: "עוד שעה", callback_data: `s60:${id}` },
-      { text: "מחר ב-09:00", callback_data: `sm:${id}` },
+      { text: stillNight(tz, now) ? "הבוקר ב-09:00" : "מחר ב-09:00", callback_data: `sm:${id}` },
     ],
   ];
   if (appUrl) keyboard.push([{ text: "פתיחה בנודניק", url: `${appUrl}?r=${r.id}` }]);

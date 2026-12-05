@@ -1,6 +1,6 @@
 // "מה התקדם?": a progress update on one reminder, in the user's words. Claude says
 // whether it's done, where it stands and when to remind next; the reminder moves
-// there (a repeating one is snoozed), the next notifications say where it stands,
+// there (a repeating one only this time), the next notifications say where it stands,
 // and a reply to the reminder's Telegram message does the same. Runs the function
 // in-process against the local database, a fake Claude and a fake Telegram:
 //
@@ -199,17 +199,20 @@ check(res.status === 200 && res.data.ai === false && res.data.reminder.progress 
 const gap = new Date(res.data.reminder.due_at).getTime() - t0;
 check(gap >= 2 * 3600_000 - 5000 && gap <= 2 * 3600_000 + 5000, "…and it comes again in two hours", res.data.reminder.due_at);
 
-// 5. A repeating reminder is snoozed, so its series keeps its days.
+// 5. A repeating reminder is snoozed: this time moves, and the series keeps its days and hour.
 const gym = await make({ title: "אימון כושר", due_at: iso(minutes(-30)), repeat: { freq: "daily", every: 1 } });
 const later2 = laterLocal(2);
 answers.push({ done: false, status: "חצי אימון", next_local: later2 });
 res = await api(`/reminders/${gym.id}/progress`, "POST", { text: "עשיתי חצי, אשלים אחר כך" });
 r = res.data.reminder;
-check(iso(r.due_at) === iso(gym.due_at) && iso(r.next_nag_at) === iso(zonedToUtc(later2, tz)), "repeating: its time stays, the next nag moves", r);
-check(r.repeat?.freq === "daily", "…and it still repeats", r.repeat);
+check(iso(r.due_at) === iso(zonedToUtc(later2, tz)) && iso(r.next_nag_at) === iso(zonedToUtc(later2, tz)), "repeating: this time moves to the new one", r);
+check(r.repeat?.freq === "daily" && r.repeat.time === gym.repeat.time && r.repeat.anchor === gym.repeat.anchor, "…and the series keeps its hour", r.repeat);
 answers.push({ done: true, status: null, next_local: null });
 res = await api(`/reminders/${gym.id}/progress`, "POST", { text: "סיימתי" });
-check(res.data.done && res.data.next?.due_at && new Date(res.data.next.due_at) > new Date(), "done: the next time of the series is made", res.data.next);
+// The next one is the series' own hour after the moved time: the same day if it crossed midnight.
+const gymNext = later2.slice(11) < gym.repeat.time ? `${later2.slice(0, 10)}T${gym.repeat.time}`
+  : `${local(new Date(zonedToUtc(`${later2.slice(0, 10)}T12:00`, tz).getTime() + 86_400_000)).slice(0, 10)}T${gym.repeat.time}`;
+check(res.data.done && res.data.next?.due_at && local(new Date(res.data.next.due_at)) === gymNext, "done: the next time of the series is made", { next: res.data.next, gymNext });
 check(/^✓ סומן בוצע\. כל הכבוד! הפעם הבאה /.test(res.data.reply), "…and the answer says when", res.data.reply);
 check(prompts.at(-2)!.user.includes("Repeats: "), "Claude is told it repeats", prompts.at(-2)!.user);
 

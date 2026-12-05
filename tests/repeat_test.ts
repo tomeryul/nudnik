@@ -1,5 +1,5 @@
 // Repeating reminders and the Jewish calendar: next dates, labels, Shabbat windows.
-import { latestDue, makeRepeat, nextDate, nextLocal } from "../supabase/functions/nudnik/repeat.ts";
+import { latestDue, makeRepeat, nextAfter, nextDate, nextLocal } from "../supabase/functions/nudnik/repeat.ts";
 import {
   hebrewDateText, holidayLines, isRestDay, nextHebrewDate, restWindowEnd,
 } from "../supabase/functions/nudnik/calendar.ts";
@@ -70,6 +70,15 @@ eq(lines.some((l) => l.includes("Behemot") || l.includes("למעשר")), false, 
 // A daily 08:00 that was never done: on Saturday it is Saturday's.
 eq(latestDue(daily, "2026-12-03T08:00", "2026-12-05T10:00"), "2026-12-05T08:00", "missed days roll to the latest");
 eq(latestDue(daily, "2026-12-03T08:00", "2026-12-04T07:59"), "2026-12-03T08:00", "before the next one, it stays");
+// A time put off with "later" (off the series' hour): the series' own time comes next, the same day if it's still ahead.
+const evening = makeRepeat({ freq: "daily" }, "2026-12-03T20:45")!;
+eq(nextAfter(evening, "2026-12-03T20:45"), "2026-12-04T20:45", "next after a time of the series: the next day");
+eq(nextAfter(evening, "2026-12-03T22:00"), "2026-12-04T20:45", "put off to later that evening: still the next day");
+eq(nextAfter(evening, "2026-12-04T09:00"), "2026-12-04T20:45", "put off past midnight: that day's own time");
+eq(nextAfter(sundays, "2026-12-07T09:00"), "2026-12-13T09:00", "weekly put off to Monday: the next Sunday");
+eq(nextAfter(sundays, "2026-12-06T08:00"), "2026-12-06T09:00", "before the hour on a day of the series: that day");
+eq(latestDue(evening, "2026-12-04T09:00", "2026-12-04T20:00"), "2026-12-04T09:00", "a snoozed time stays until the series' next time");
+eq(latestDue(evening, "2026-12-04T09:00", "2026-12-04T21:00"), "2026-12-04T20:45", "…then rolls on to it");
 
 // Shabbat in Jerusalem: Friday 4.12.2026 candle lighting ≈ 15:57, havdalah Saturday ≈ 17:15 (local).
 const tz = "Asia/Jerusalem";
