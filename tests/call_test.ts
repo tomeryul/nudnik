@@ -50,6 +50,10 @@ const fake = Deno.serve({ port: 8797, hostname: "127.0.0.1", onListen() {} }, (r
   calls.push(u.searchParams);
   const page = (body: string) => new Response(`<html><script>gtag("x")</script><body>${body}</body></html>`, { headers: { "content-type": "text/html" } });
   if (u.searchParams.get("user") === "@not_allowed") return page("Error: You need to authorize CallMeBot to call you.");
+  if (u.searchParams.get("user") === "@flood_user") {
+    // What CallMeBot answered (HTTP 200) when Telegram limited its free calling account, Dec 4-5 2026.
+    return page("Checking Authorization for @flood_user... Using bot: @CallMeBot_API16 Autorization OK User:@flood_user Starting Telegram Audio Call. Checking if line is busy... Script started! Script ended before Timeout. Error: FLOOD - Too many users making calls at this time");
+  }
   if (u.searchParams.get("user") === "@not_authorized") {
     // What CallMeBot really answers (HTTP 200) when the person never allowed it, Dec 4 2026.
     return page("Checking Authorization for @not_authorized... Using bot: @CallMeBot_API Authorization for user @not_authorized is not received. Warning! User not authorized. Click here to authorize CallMeBot to contact you.");
@@ -219,6 +223,18 @@ await gapOver();
 await nagNow(rid4);
 const tUnauth = await tick();
 check(tUnauth.calls === 0 && (await user()).call_count === 0 && (await reminder(rid4)).called_at === null, "a real call to an unauthorized user isn't counted either", { tUnauth, u: await user() });
+
+// Authorized, but Telegram limits CallMeBot's free calling account (FLOOD, HTTP 200): busy, not counted, tried again later.
+await api("/settings", "PUT", { settings: { escalate: { call: { user: "@flood_user" } } } });
+await gapOver();
+const testsBeforeFlood = (await user()).test_call_count;
+const flood = await api("/call/test", "POST", {}, false);
+check(flood.status === 503 && flood.error === "call_busy" && /עמוס/.test(flood.message), "FLOOD: said as busy, not as a missing authorization", flood);
+check((await user()).test_call_count === testsBeforeFlood, "…and not counted");
+await gapOver();
+await nagNow(rid4);
+const tFlood = await tick();
+check(tFlood.calls === 0 && (await user()).call_count === 0 && (await reminder(rid4)).called_at === null, "a real call that hit FLOOD isn't counted, and tries again at the next notification", { tFlood, u: await user() });
 await sql`update nudnik.users set test_call_day = (now() at time zone tz)::date, test_call_count = 5, last_call_at = null where id = ${UID}`;
 const capped = await api("/call/test", "POST", {}, false);
 check(capped.status === 429 && capped.error === "call_test_limit", "test calls have a daily limit of their own", capped);
