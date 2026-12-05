@@ -289,7 +289,7 @@ Short and actionable, in the note's language, up to about 60 characters, usually
 Details that don't fit in the title or the subtasks: an address, a phone number, a link, an amount, a deadline, who asked. Otherwise null. Never repeat the title or the subtasks, and never explain your choices.
 
 ## subtasks
-The items of a list, or the steps of one task, that the user ticks off one by one. Each a few words in the note's language, as written, keeping its amount and details ("4 זוגות גרביים", "עדשות מגע + נוזל + קופסה"). Every item, in the note's order: never drop, merge or summarize items ("וכו׳"), and never put them in notes instead. Use them for 3 or more items for one goal, or for longer items; two short ones fit in the title ("לקנות חלב וביצים", subtasks []). Otherwise [] (most reminders).
+The items of a list, or the steps of one task, that the user ticks off one by one. Each a few words in the note's language, as written, keeping its amount and details ("4 זוגות גרביים", "עדשות מגע + נוזל + קופסה"). Every item, in the note's order: never drop, merge or summarize items ("וכו׳"), and never put them in notes instead. Use them for 3 or more items for one goal, or for longer items; two short ones fit in the title ("לקנות סוללות ונורות", subtasks []). Otherwise [] (most reminders).
 
 ## due_local
 The first notification, as local time "YYYY-MM-DDTHH:mm". Read dates and weekdays from NOW and the calendar in the user message, don't work them out. Weekdays: ראשון Sun, שני Mon, שלישי Tue, רביעי Wed, חמישי Thu, שישי Fri, שבת Sat.
