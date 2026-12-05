@@ -45,7 +45,7 @@ import {
   makeLinkCode, removeBot, sendTest, setupBot, type SetupProblem, telegramInfo, nextMorning, unlink,
 } from "./telegram.ts";
 import {
-  CallError, callText, callUsage, normalizeCallee, placeCall, refundCallSlot, takeCallSlot, TEST_CALLS_PER_DAY,
+  AUTH_URL, CallError, callText, callUsage, normalizeCallee, placeCall, refundCallSlot, takeCallSlot, TEST_CALLS_PER_DAY,
 } from "./call.ts";
 import { shrinkImage } from "./image.ts";
 import {
@@ -1960,8 +1960,13 @@ async function telegramNote(sql: Sql, userId: string, text: string, image: { med
 
 // ---------------------------------------------------------------- Telegram call (CallMeBot)
 
-/** CallMeBot's "Too many requests… you have called the API too often". */
-const callBusy = (e: unknown) => e instanceof CallError && (e.status === 429 || /too many|too often/i.test(e.detail));
+/**
+ * CallMeBot can't place the call right now: "Too many requests… you have called the API too often", or
+ * (HTTP 200, seen Dec 4-5 2026) "Error: FLOOD - Too many users making calls at this time", which is
+ * Telegram limiting the free shared calling account.
+ */
+const callBusy = (e: unknown) =>
+  e instanceof CallError && (e.status === 429 || /flood|too many|too often|line is busy/i.test(e.detail));
 
 /**
  * A test call. It has its own small budget (it never uses up the day's real calls),
@@ -1981,9 +1986,16 @@ async function routeCallTest(sql: Sql, user: User) {
   } catch (e) {
     console.error("call test", e instanceof CallError ? `${e.status} ${e.detail}` : e);
     await refundCallSlot(sql, user.id, "test");
-    if (callBusy(e)) throw new HttpError(503, "call_busy", "CallMeBot עמוס כרגע ולא הוציא את השיחה. זה לא נספר, ואפשר לנסות שוב בעוד כמה דקות.");
+    if (e instanceof CallError && e.unauthorized) {
+      throw new HttpError(409, "call_not_authorized",
+        `CallMeBot עוד לא אישר את ${callee}. מאשרים פעם אחת ב\u2066${AUTH_URL}\u2069 (התחברות עם טלגרם) ומנסים שוב. אם כבר אישרת, השם ב״למי להתקשר״ צריך להיות בדיוק שם המשתמש בטלגרם, או מספר טלפון במקומו. זה לא נספר.`);
+    }
+    if (callBusy(e)) {
+      throw new HttpError(503, "call_busy",
+        "CallMeBot עמוס כרגע (טלגרם מגביל את מספר השיחות של השירות החינמי שלו) ולא הוציא את השיחה. זה לא נספר, ואפשר לנסות שוב בעוד כמה דקות.");
+    }
     throw new HttpError(502, "call_failed", e instanceof CallError
-      ? `השיחה לא יצאה: ${e.detail}. אם עוד לא אישרת את CallMeBot, שולחים \u2066/start\u2069 ל-\u2066@CallMeBot_txtbot\u2069 בטלגרם.`
+      ? `השיחה לא יצאה: ${e.detail}. אם עוד לא אישרת את CallMeBot, מאשרים ב\u2066${AUTH_URL}\u2069.`
       : "השיחה לא יצאה.");
   }
   // CallMeBot's own words ("queued", or why it won't ring): the app shows them under the toast.

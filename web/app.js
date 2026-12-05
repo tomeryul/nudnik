@@ -3126,7 +3126,7 @@ function escalationSection(s) {
 }
 
 // The last step: CallMeBot (free) rings the person on Telegram and reads the
-// reminder aloud. It needs a one-time /start to @CallMeBot_txtbot, and a
+// reminder aloud. It needs a one-time Telegram login on CallMeBot's page, and a
 // Telegram @username or phone number to call. No keys: done stays on the buttons.
 const CALL_AFTER = [[2, "אחרי 2 התראות"], [3, "אחרי 3 התראות"], [4, "אחרי 4 התראות"], [6, "אחרי 6 התראות"], [10, "אחרי 10 התראות"]];
 const CALL_EVERY = [[15, "כל רבע שעה"], [30, "כל חצי שעה"], [60, "כל שעה"], [0, "רק פעם אחת"]];
@@ -3159,9 +3159,9 @@ function callSection(s) {
       changeSettings({ escalate: { call: { user } } });
     });
     rows.push(
-      h("a", { class: "row", href: "https://t.me/CallMeBot_txtbot", target: "_blank", rel: "noopener" },
+      h("a", { class: "row", href: "https://api2.callmebot.com/txt/login.php", target: "_blank", rel: "noopener" },
         h("span", { class: "row-title" }, "אישור חד פעמי ל־CallMeBot"),
-        h("span", { class: "row-value" }, h("bdi", { dir: "ltr" }, "/start")), h("span", { class: "row-chevron" }, icon("chevron"))),
+        h("span", { class: "row-value" }, "התחברות"), h("span", { class: "row-chevron" }, icon("chevron"))),
       h("label", { class: "row" }, h("span", { class: "row-title" }, "למי להתקשר"), input),
       selectRow("מתי", c.after, CALL_AFTER, (v) => changeSettings({ escalate: { call: { after: Number(v) } } })),
       selectRow("עד שמגיבים", c.every, CALL_EVERY, (v) => changeSettings({ escalate: { call: { every: Number(v) } } })),
@@ -3171,7 +3171,7 @@ function callSection(s) {
   const used = S.calls ? ` היום ${S.calls.today === 0 ? "עוד לא היו שיחות" : S.calls.today === 1 ? "הייתה שיחה אחת" : `היו ${S.calls.today} שיחות`} מתוך ${S.calls.per_day}.` : "";
   const footer = !c.enabled
     ? "אם גם אחרי זה לא מגיבים, בוט מתקשר אליך בטלגרם ומקריא את הפתק. בחינם, דרך CallMeBot."
-    : `${c.every ? `השיחה חוזרת ${CALL_EVERY.find(([v]) => v === c.every)?.[1] ?? `כל ${c.every} דקות`} כל עוד לא מגיבים` : "שיחה אחת לכל סבב של התעלמות"}, עד ${S.calls?.per_day ?? 12} שיחות ביום. כמה פתקים באותו זמן נקראים בשיחה אחת, ושיחת ניסיון לא נספרת.${used} CallMeBot הוא שירות חיצוני ומקבל רק את כותרת הפתק. באייפון השיחה מצלצלת (במצב שקט רק רוטטת), ולפעמים טלגרם לא משמיע את הקול. אם אין צלצול, בודקים בטלגרם ← פרטיות ← שיחות.`;
+    : `${c.every ? `השיחה חוזרת ${CALL_EVERY.find(([v]) => v === c.every)?.[1] ?? `כל ${c.every} דקות`} כל עוד לא מגיבים` : "שיחה אחת לכל סבב של התעלמות"}, עד ${S.calls?.per_day ?? 12} שיחות ביום. כמה פתקים באותו זמן נקראים בשיחה אחת, ושיחת ניסיון לא נספרת.${used} CallMeBot הוא שירות חיצוני ומקבל רק את כותרת הפתק. באייפון השיחה מצלצלת (במצב שקט רק רוטטת), ולפעמים טלגרם לא משמיע את הקול. אם אין צלצול, בודקים שאישרת את CallMeBot (השורה ״אישור חד פעמי״) ובטלגרם ← פרטיות ← שיחות.`;
   return h("section", { class: "section" }, h("div", { class: "list" }, ...rows),
     c.enabled && callAnswer
       ? h("p", { class: "list-footer" }, "CallMeBot ענה לשיחת הניסיון: ", h("bdi", { dir: "ltr" }, callAnswer))

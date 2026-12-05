@@ -143,7 +143,15 @@ tools/make-icons.mjs      יצירת האייקונים
 
 השלב האחרון: אם גם אחרי `settings.escalate.call.after` התראות (ברירת מחדל 4) לא הגיבו, [CallMeBot](https://www.callmebot.com/telegram-call-api/)
 (שירות חינמי לשימוש אישי) מתקשר בטלגרם ל-`call.user` (‎@username‎ או מספר טלפון) ומקריא את הכותרת פעמיים בעברית (`he-IL-Standard-A`).
-- אישור חד פעמי: שולחים `/start` ל-@CallMeBot_txtbot. אין מפתחות בשרת.
+- אישור חד פעמי: לפי CallMeBot, או התחברות עם טלגרם ב-https://api2.callmebot.com/txt/login.php, או `/start` ל-@CallMeBot_txtbot.
+  אין מפתחות בשרת. באימות עצמו נכנס שם המשתמש בטלגרם, אז הוא צריך להיות בדיוק מה שכתוב ב"למי להתקשר". ב-4.12 tomer שלח
+  `/start` והבוט ענה "already active", ובכל זאת `start.php` ענה "Authorization for user @tomeriko56 is not received" (הבוט שמתקשר
+  בפועל הוא חשבון @CallMeBot_API, לא הבוט שמקבל את ה-`/start`). מה שנשאר לנסות: להתחבר שוב בדף ההתחברות, או מספר טלפון במקום שם משתמש.
+- ב-4-5.12 CallMeBot ענה 200 גם על "Error: FLOOD - Too many users making calls at this time": טלגרם מגביל את חשבון השיחות
+  החינמי והמשותף שלו. זה נחשב עמוס (`call_busy`, לא נספר, ההתראה הבאה מנסה שוב), לא חוסר אישור. "Line is busy (call queued)" הוא שיחה בתור.
+  שירות מיוחד (dedicated bot) של CallMeBot עולה 15$ לחודש ואין בו עיכובים.
+- משתמש שלא אושר מקבל מ-CallMeBot תשובה 200 עם "Authorization for user @x is not received. Warning! User not authorized."
+  (לא "Error"). `placeCall` מזהה אותה ככישלון: השיחה לא נספרת, ושיחת הניסיון מחזירה `call_not_authorized` עם הקישור.
 - השיחה חד כיוונית: בוצע ודחייה נשארים בכפתורים של הודעת הטלגרם ובאפליקציה. אם לא עונים, CallMeBot שולח הודעה (`cc=missed`).
 - כל עוד מתעלמים, השיחה חוזרת כל `call.every` דקות (15, 30 או 60, ברירת מחדל 30; 0 = שיחה אחת לכל סבב). `reminders.called_at`
   שומר את השיחה האחרונה ומתאפס כשמסמנים, דוחים או משנים זמן.
