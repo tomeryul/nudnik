@@ -46,6 +46,12 @@ function demoNext(rule, dueIso) {
   } while (d <= now);
   return d.toISOString();
 }
+/** A list as the server keeps it: [{id, text, done}] (plain strings come from the parser). */
+const subId = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
+const demoList = (v) => (Array.isArray(v) ? v : [])
+  .map((x) => (typeof x === "string" ? { id: subId(), text: x, done: false } : { id: x.id || subId(), text: String(x.text || ""), done: x.done === true }))
+  .filter((x) => x.text.trim()).slice(0, 60);
+
 /** The first time of a new series with no time given: tomorrow at 09:00. */
 const tomorrowNine = () => { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); return d.toISOString(); };
 
@@ -63,7 +69,7 @@ function seed() {
   const r = (title, catIdx, due, extra = {}) => ({
     id: uuid(), title, notes: null, category_id: catIdx === null ? null : cats[catIdx].id, due_at: due,
     priority: "normal", nag_every_min: 10, nag_count: 0, last_nagged_at: null,
-    next_nag_at: due, done_at: null, source: "text", created_at: at(-600), nag_lines: [], ...extra,
+    next_nag_at: due, done_at: null, source: "text", created_at: at(-600), nag_lines: [], subtasks: [], ...extra,
   });
   return {
     settings: DEFAULT_SETTINGS,
@@ -76,6 +82,10 @@ function seed() {
       r("להוציא את הזבל", null, tomorrowAt(20), { repeat: demoRule({ freq: "weekly" }, tomorrowAt(20)) }),
       r("להוציא כביסה מהמכונה", null, null, { place: "arrive:home" }),
       r("לקנות מתנה ליום הולדת של נועה", 1, tomorrowAt(19)),
+      r("לארוז לסופ״ש אצל ההורים", null, tomorrowAt(17), {
+        subtasks: demoList(["חליפה ונעליים", "3 חולצות", "4 זוגות גרביים", "עדשות מגע + נוזל + קופסה", "מטען לטלפון", "משקפי שמש"])
+          .map((x, i) => ({ ...x, done: i < 2 })),
+      }),
       r("להחליף פילטר במזגן", null, null),
       r("לאסוף כביסה מהמכבסה", null, at(-300), { done_at: at(-200), next_nag_at: null }),
     ],
@@ -140,6 +150,7 @@ export class MockApi {
         nag_every_min: it.nag_every_min ?? this.db.settings.nag_every_min, nag_count: 0, last_nagged_at: null,
         next_nag_at: it.done_at ? null : due, done_at: it.done_at ?? null,
         source: it.source || "text", created_at: new Date().toISOString(), nag_lines: it.nag_lines || [],
+        subtasks: demoList(it.subtasks),
       };
       this.db.reminders.push(r);
       out.push(r);
@@ -154,6 +165,15 @@ export class MockApi {
     for (const k of ["title", "notes", "priority", "nag_every_min", "category_id"]) if (patch[k] !== undefined) r[k] = patch[k];
     if (patch.new_category) r.category_id = this.ensureCat(patch.new_category);
     let next, removed;
+    // Like the server: the list as a whole, or one item ticked; the last one closes the reminder.
+    if (patch.subtasks !== undefined) r.subtasks = demoList(patch.subtasks);
+    if (patch.check) {
+      const item = (r.subtasks || []).find((x) => x.id === patch.check.id);
+      if (item) {
+        item.done = patch.check.done !== false;
+        if (item.done && r.subtasks.every((x) => x.done) && !r.done_at && patch.done === undefined) patch = { ...patch, done: true };
+      }
+    }
     if (patch.due_at !== undefined) {
       r.due_at = patch.due_at; r.next_nag_at = patch.due_at; r.nag_count = 0;
       if (patch.due_at) r.place = null;
@@ -177,7 +197,10 @@ export class MockApi {
       r.done_at = now.toISOString(); r.next_nag_at = null;
       if (r.repeat && r.due_at) {
         const due = demoNext(r.repeat, r.due_at);
-        next = { ...r, id: uuid(), due_at: due, next_nag_at: due, done_at: null, nag_count: 0, created_at: now.toISOString() };
+        next = {
+          ...r, id: uuid(), due_at: due, next_nag_at: due, done_at: null, nag_count: 0, created_at: now.toISOString(),
+          subtasks: (r.subtasks || []).map((x) => ({ ...x, done: false })),
+        };
         this.db.reminders.push(next);
         r.series_next = next.id;
       }

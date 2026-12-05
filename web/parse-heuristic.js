@@ -99,13 +99,24 @@ function parseWhen(text, nowLocal) {
   return { due: toLocal(new Date(day.getTime() + hour * 36e5 + minute * 6e4)), rest };
 }
 
-function nagLinesFor(title) {
-  return [
-    `רק מזכיר: ${title} 🙂`,
-    "עדיין פתוח… זה לא יסתדר לבד",
-    "אני ממשיך להציק עד שזה ייעשה",
-    "נודניק מקצועי פה. רק לסמן בוצע ונשתוק 😇",
-  ];
+/**
+ * A list for one goal ("לארוז לחתונה: חליפה, גרביים, מטען", or a heading line and one item
+ * per line): one reminder with subtasks. Null when the text isn't such a list.
+ */
+function listOf(text) {
+  const lines = text.split("\n").map((l) => l.replace(/^\s*(?:[-*•·▪◦]|\d+[.)])\s*/, "").trim()).filter(Boolean);
+  let head = null, items = [];
+  if (lines.length >= 4) {
+    head = lines[0].replace(/[:：]\s*$/, "");
+    items = lines.slice(1);
+  } else {
+    const m = /^([^:\n]{2,60}):\s*([\s\S]+)$/.exec(text.trim());
+    if (m) {
+      head = m[1].trim();
+      items = m[2].split(/[,\n]|\s+ו(?=[א-ת]{2,})/).map((x) => x.trim()).filter(Boolean);
+    }
+  }
+  return head && items.length >= 3 ? { head, items: items.map((x) => x.replace(/[.]$/, "")) } : null;
 }
 
 const PLACE_WORDS = [
@@ -126,6 +137,15 @@ function parseRepeat(text) {
 }
 
 export function heuristicParse(text, nowLocal, categories = []) {
+  const list = listOf(text);
+  if (list) {
+    const when = parseWhen(list.head, nowLocal);
+    const title = (when.due ? when.rest : list.head).replace(/\s+/g, " ").trim() || list.head;
+    return [{
+      title, notes: null, due_local: when.due, repeat: null, hebrew_date: null, place: null,
+      ...pickCategory(list.head, categories), priority: "normal", nag_every_min: null, subtasks: list.items,
+    }];
+  }
   const pieces = text
     .split(/[,\n]| וגם | ואז |\s+ו(?=ל[א-ת]{2,})/)
     .map((s) => s.trim())
@@ -154,7 +174,7 @@ export function heuristicParse(text, nowLocal, categories = []) {
       ...pickCategory(piece, categories),
       priority: /דחוף|חייב|לא לשכוח/.test(piece) ? "high" : "normal",
       nag_every_min: null,
-      nag_lines: nagLinesFor(title),
+      subtasks: [],
     };
   });
 }
@@ -204,23 +224,6 @@ export function heuristicCommands(text, reminders, nowLocal) {
     due = `${d.toISOString().slice(0, 10)}T${time}`;
   }
   return { actions: [{ reminder_id: best.id, action, due_local: due }], new_note: rest };
-}
-
-// Offline stand-in for the daily heads-up check: payments, events and appointments
-// get one a few days or the evening before; everything else gets none.
-const HEADS_UP_RULES = [
-  [/לשלם|תשלום|להעביר|העברה|חשבון|ארנונה|צ׳ק|צ'ק|להפקיד/, "3", "לוודא שהכסף מוכן"],
-  [/יום הולדת|חתונה|אירוע|מסיבה|ארוחת/, "3", "להכין מה שצריך לאירוע"],
-  [/רופא|תור|בדיקת|טיסה|טסים|משלוח|טכנאי/, "1e", "להכין מה שצריך מראש"],
-  [/דרכון|רישיון|ביטוח|לחדש/, "7", "להתחיל לטפל בזה"],
-];
-export function heuristicHeadsUp(items) {
-  return items.map((it) => {
-    const rule = HEADS_UP_RULES.find(([re]) => re.test(`${it.title} ${it.notes ?? ""}`));
-    return rule
-      ? { id: it.id, reason: "heuristic", heads_up: true, lead: rule[1], note: rule[2] }
-      : { id: it.id, reason: "heuristic", heads_up: false, lead: null, note: null };
-  });
 }
 
 // Offline stand-in for a progress update ("עשיתי חצי, אמשיך בערב"): done when it

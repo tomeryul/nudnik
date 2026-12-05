@@ -1216,3 +1216,33 @@ a.btn { text-decoration: none; }
 .usage-val { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; text-align: end; flex: none; }
 .usage-val b { font-weight: 600; font-variant-numeric: tabular-nums; }
 .usage-foot { margin: -8px calc(var(--margin) + 6px) 8px; }
+
+/* ------------------------------------------------------------ a note's list (subtasks) */
+.sub-section .list-header:empty { display: none; }
+.sub-row { --inset: 50px; gap: 0; padding-block: 8px; min-block-size: 46px; }
+.sub-row .check { margin-inline: 2px 14px; }
+.sub-text {
+  flex: 1; min-inline-size: 0; border: 0; outline: none; background: transparent; resize: none; overflow: hidden;
+  padding: 0; color: var(--ink); font-size: max(16px, 1rem); line-height: 1.35; overflow-wrap: anywhere;
+}
+.sub-text.done { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--pen); text-decoration-thickness: 2px; }
+.sub-x {
+  flex: none; display: grid; place-items: center; inline-size: 30px; block-size: 30px; margin-inline-start: 6px;
+  border: 0; border-radius: 50%; background: transparent; color: var(--ink-3); font-size: 12px; padding: 0;
+}
+.sub-x:active { background: var(--fill); }
+.sub-add-row { --inset: 50px; gap: 0; min-block-size: 46px; padding-block: 8px; cursor: text; }
+.sub-plus { flex: none; display: grid; place-items: center; inline-size: 23px; block-size: 23px; margin-inline: 2px 14px;
+  border-radius: 50%; background: var(--fill); color: var(--pen); font-size: 12px; }
+.sub-add { flex: 1; min-inline-size: 0; border: 0; outline: none; background: transparent; padding: 0;
+  color: var(--ink); font-size: max(16px, 1rem); }
+.sub-add::placeholder { color: var(--ink-3); }
+.meta.list-count { color: var(--pen); font-weight: 700; }
+.sticky-list { font-size: 1.05rem; }
+
+/* the list Claude proposes, before saving */
+.proposal-subs { list-style: none; margin: 4px 0 8px; padding: 0; display: grid; gap: 1px; }
+.proposal-subs li { display: flex; align-items: center; gap: 8px; min-block-size: 30px; font-size: .95rem; color: var(--ink); }
+.proposal-subs .sub-dot { flex: none; inline-size: 13px; block-size: 13px; border: 1.5px solid var(--ink-2); border-radius: 50% 44% 52% 42%; }
+.proposal-subs .sub-t { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; }
+.proposal-subs .sub-x { inline-size: 26px; block-size: 26px; margin: 0; }
