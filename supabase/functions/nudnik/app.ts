@@ -1904,7 +1904,9 @@ function nagFrom(
 
 /**
  * A repeating reminder that was never done when its next time comes: it becomes
- * the new one (yesterday's "לקחת כדור" turns into today's), and nags afresh.
+ * the new one (yesterday's "לקחת כדור" turns into today's), and nags afresh. Its list
+ * starts over too, all unticked, like the next time of one marked done: yesterday's
+ * ticks are not today's. It is reset in SQL, so an item added at that moment stays.
  */
 async function rollMissedRepeats(sql: Sql, now: Date) {
   const rows = await sql`
@@ -1922,7 +1924,10 @@ async function rollMissedRepeats(sql: Sql, now: Date) {
     const due = zonedToUtc(latest, r.tz);
     await sql`
       update nudnik.reminders
-      set due_at = ${due}, next_nag_at = ${due}, nag_count = 0, last_nagged_at = null, updated_at = now()
+      set due_at = ${due}, next_nag_at = ${due}, nag_count = 0, last_nagged_at = null, updated_at = now(),
+          subtasks = (
+            select coalesce(jsonb_agg(case when jsonb_typeof(x) = 'object' then x || '{"done": false}' else x end order by i), '[]')
+            from jsonb_array_elements(subtasks) with ordinality as t(x, i))
       where id = ${r.id} and done_at is null`;
     rolled++;
   }
