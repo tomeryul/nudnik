@@ -73,7 +73,7 @@ const ICONS = {
   chart: S(`<path d="M5.5 19.5v-5M10 19.5V9.5M14.5 19.5v-7M19 19.5V5" stroke-width="2.8"/>`),
   key: S(`<circle cx="8" cy="15" r="4.2" stroke-width="2"/><path d="M11 12l8.5-8.5M16.5 6.5l2.5 2.5M14.5 8.5l2 2" stroke-width="2"/>`),
   // a hand-drawn tick, used for "done" on paper
-  scribble: S(`<path d="M3.8 13.2c1.6.9 3 2.6 4.3 5.3C10.6 11.6 14.8 6.4 20.6 3.6" stroke-width="2.4"/>`),
+  scribble: S(`<path d="M3.8 13.2c1.6.9 3 2.6 4.3 5.3C10.6 11.6 14.8 6.4 20.6 3.6" stroke-width="2.4" pathLength="1"/>`),
 };
 export function icon(name) {
   const t = document.createElement("template");
@@ -199,8 +199,13 @@ export function openMenu(anchor, items) {
   menu.style.top = `${top - box.top}px`;
   menu.style.left = `${x - box.left}px`;
   menu.style.transformOrigin = `${r.left + r.width / 2 - x}px ${above ? "bottom" : "top"}`;
-  menu.querySelector("button")?.focus({ preventScroll: true });
+  // From the keyboard the first choice takes the focus; from a finger only the menu does,
+  // so no focus ring is drawn around a choice nobody picked.
+  if (performance.now() - lastKeyAt < 1000) menu.querySelector("button")?.focus({ preventScroll: true });
+  else { menu.tabIndex = -1; menu.focus({ preventScroll: true }); }
 }
+let lastKeyAt = -Infinity;
+addEventListener("keydown", () => { lastKeyAt = performance.now(); }, true);
 export function closeMenu() {
   document.querySelectorAll(".menu, .menu-scrim").forEach((e) => e.remove());
 }
@@ -242,6 +247,10 @@ export function makeSheet(dialog, { onRequestClose } = {}) {
   };
   dialog.addEventListener("pointerup", end);
   dialog.addEventListener("pointercancel", end);
+  // Once the content scrolls under the head, a hairline separates them (like the nav bar).
+  // New content (a sheet draws itself again often) starts the check over.
+  dialog.addEventListener("scroll", (e) => { if (e.target.classList?.contains("sheet-body")) markScrolled(dialog); }, true);
+  new MutationObserver(() => markScrolled(dialog)).observe(dialog, { childList: true });
   dialog.addEventListener("cancel", (e) => { e.preventDefault(); requestClose(); });
   dialog.addEventListener("click", (e) => { if (e.target === dialog) requestClose(); });
 }
@@ -261,6 +270,7 @@ export function openSheet(dialog) {
     }
   }
   document.documentElement.style.overflow = "hidden";
+  markScrolled(dialog);
 }
 export function closeSheet(dialog) {
   if (dialog.open) dialog.close();
@@ -285,6 +295,9 @@ export function fillSheet(dialog, key, ...children) {
   dialog.replaceChildren(...children);
   const body = top && dialog.querySelector(".sheet-body");
   if (body) body.scrollTop = top;
+}
+function markScrolled(dialog) {
+  dialog.toggleAttribute("data-scrolled", (dialog.querySelector(".sheet-body")?.scrollTop || 0) > 2);
 }
 
 // ------------------------------------------------------------ native pickers

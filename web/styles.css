@@ -78,7 +78,9 @@
   --separator: var(--rule); --placeholder: var(--ink-3);
 
   --margin: 16px;
+  --column: 640px; /* on an iPad or a computer the app stays a phone-wide column */
   --r-capsule: 999px;
+  --r-page: 4px 4px 16px 16px; /* a sheet of paper: square top, softer bottom corners */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
   --press: 140ms;
@@ -128,6 +130,9 @@ body {
   overscroll-behavior-y: none;
 }
 button, input, select, textarea { font: inherit; color: inherit; }
+/* the blue pen writes the caret and marks what's selected */
+:root { caret-color: var(--pen); accent-color: var(--pen-fill); }
+::selection { background: color-mix(in srgb, var(--pen) 24%, transparent); }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--pen); outline-offset: 2px; }
 dialog.sheet:focus-visible { outline: none; } /* the sheet holds the focus when it opens */
@@ -138,12 +143,18 @@ svg.icon { inline-size: 1em; block-size: 1em; flex: none; }
 .hand { font-family: var(--hand); font-weight: 400; letter-spacing: 0; }
 
 /* type */
+p, .list-footer, .hint, .banner-text span, .share-intro, .empty-text, .meta-foot { text-wrap: pretty; }
+.large-title, .t-title2, .empty h2, .sticky-title, .triage-title .hand, .progress-big, .action-title { text-wrap: balance; }
 .t-title2 { font-family: var(--serif); font-size: 1.47rem; line-height: 1.2; font-weight: 800; }
 .t-footnote { font-size: 0.765rem; line-height: 1.385; }
 
 /* ------------------------------------------------------------ views + nav bar */
-.view { display: none; padding-block-end: calc(var(--dock-h) + 48px + env(safe-area-inset-bottom)); }
-.view.active { display: block; }
+.view {
+  display: none; max-inline-size: var(--column); margin-inline: auto;
+  padding-block-end: calc(var(--dock-h) + 48px + env(safe-area-inset-bottom));
+}
+.view.active { display: block; animation: view-in 260ms var(--ease-out); }
+@keyframes view-in { from { opacity: 0; translate: 0 6px; } }
 #view-settings, #view-join { padding-block-end: calc(32px + env(safe-area-inset-bottom)); }
 
 .navbar {
@@ -311,7 +322,18 @@ svg.icon { inline-size: 1em; block-size: 1em; flex: none; }
 .sticky-done svg { font-size: 18px; color: #2648A8; }
 .sticky-later svg { font-size: 18px; color: rgba(43, 38, 32, .8); }
 .sticky-done:active, .sticky-later:active { transform: scale(.94); }
+.sticky { transition: scale var(--press) var(--ease-out); }
+.sticky:has(.sticky-open:active) { scale: .97; }
 .sticky.peel { animation: peel 420ms ease-in forwards; }
+/* A narrow screen (iPhone SE, or a big one with display zoom): smaller handwriting on the
+   fridge, so a title isn't broken one word to a line. */
+@media (max-width: 360px) {
+  .fridge { gap: 18px 10px; }
+  .sticky { padding: 16px 10px 10px; }
+  .sticky-title { font-size: 1.3rem; }
+  .sticky-when { font-size: 1.02rem; }
+  .large-title { font-size: 2.1rem; }
+}
 @keyframes peel { to { transform: translateY(-34px) rotate(9deg) scale(.9); opacity: 0; } }
 
 .empty-note { display: flex; flex-direction: column; align-items: center; gap: 22px; margin: 18px var(--margin) 30px; }
@@ -386,7 +408,7 @@ button.daily-head { min-block-size: 44px; }
 .notebook {
   --gutter: 46px;
   position: relative; margin: 0 var(--margin) 26px; padding: 4px 0 8px;
-  background: var(--paper); border-radius: 4px 4px 16px 16px; box-shadow: var(--card-shadow);
+  background: var(--paper); border-radius: var(--r-page); box-shadow: var(--card-shadow);
   overflow: hidden;
 }
 .notebook::before {
@@ -433,10 +455,14 @@ button.daily-head { min-block-size: 44px; }
 }
 .check::after { content: ""; position: absolute; inset: -11px; }
 .check svg { position: absolute; inline-size: 30px; block-size: 30px; inset-block-start: -10px; inset-inline-start: -4px;
-  opacity: 0; transform: scale(.6); transition: opacity 160ms, transform 220ms var(--ease-out); }
+  opacity: 0; transition: opacity 60ms; }
+/* the scribble's path has pathLength="1": ticking draws it in one stroke of the pen */
+.check svg path { stroke-dasharray: 1; stroke-dashoffset: 1; transition: stroke-dashoffset 340ms cubic-bezier(.55, 0, .35, 1); }
 .check:active { transform: scale(.88); }
 .check.on { border-color: var(--ink-3); }
-.check.on svg { opacity: 1; transform: none; }
+.check.on svg { opacity: 1; }
+.check.on svg path { stroke-dashoffset: 0; }
+@media (prefers-reduced-motion: reduce) { .check svg path { transition: none; } }
 
 .rrow-main { flex: 1; min-inline-size: 0; padding-inline-start: 12px; }
 .rrow-title { font-size: 1rem; line-height: 1.3; overflow-wrap: anywhere; }
@@ -482,7 +508,7 @@ button.daily-head { min-block-size: 44px; }
 /* ------------------------------------------------------------ "בקרוב": an index card with the week ahead */
 .upnext {
   margin: 0 var(--margin) 26px; padding-block-end: 6px;
-  background: var(--paper); border-radius: 4px 4px 16px 16px; box-shadow: var(--card-shadow); overflow: hidden;
+  background: var(--paper); border-radius: var(--r-page); box-shadow: var(--card-shadow); overflow: hidden;
 }
 .upnext > .nb-head {
   align-items: center; padding-block: 6px 2px; padding-inline: 16px 6px;
@@ -505,6 +531,8 @@ button.daily-head { min-block-size: 44px; }
 .wday-name { font-weight: 700; font-size: .72rem; color: var(--ink-3); }
 .wday.shabbat .wday-name { color: var(--red); }
 .wday-num { font: 800 1.2rem/1.1 var(--serif); font-variant-numeric: tabular-nums; }
+.wday.free .wday-num { font-weight: 500; color: var(--ink-3); }
+.wday.next .wday-name { color: var(--pen); }
 .dots { display: flex; justify-content: center; gap: 3px; block-size: 6px; }
 .dots i { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--c, var(--pen)); }
 .dots i.late { background: var(--red); }
@@ -550,7 +578,7 @@ button.daily-head { min-block-size: 44px; }
 
 .cal {
   margin: 0 var(--margin) 22px; padding: 4px 4px 6px;
-  background: var(--paper); border-radius: 4px 4px 16px 16px; box-shadow: var(--card-shadow);
+  background: var(--paper); border-radius: var(--r-page); box-shadow: var(--card-shadow);
   overflow: hidden; touch-action: pan-y;
 }
 .cal-week, .cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
@@ -665,7 +693,7 @@ button.daily-head { min-block-size: 44px; }
 
 /* ------------------------------------------------------------ dock: write a note, or say it */
 .dock {
-  position: fixed; z-index: 30; inset-inline: var(--margin);
+  position: fixed; z-index: 30; inset-inline: max(var(--margin), calc(50% - var(--column) / 2 + var(--margin)));
   inset-block-end: max(14px, env(safe-area-inset-bottom));
   display: flex; gap: 12px; align-items: center; pointer-events: none;
 }
@@ -696,7 +724,7 @@ button.daily-head { min-block-size: 44px; }
 .section { margin: 0 var(--margin) 26px; }
 .list-header { margin: 0 6px 8px; font: 1.35rem/1 var(--hand); color: var(--red); font-weight: 400; }
 .list-footer { margin: 8px 6px 0; font-size: 0.8rem; line-height: 1.4; color: var(--ink-2); }
-.list { background: var(--paper); border-radius: 6px 6px 14px 14px; overflow: hidden; box-shadow: var(--card-shadow); }
+.list { background: var(--paper); border-radius: var(--r-page); overflow: hidden; box-shadow: var(--card-shadow); }
 
 .row {
   --inset: 16px;
@@ -742,7 +770,8 @@ a.row:active, button.row:active { background: var(--fill); }
   padding: 4px 12px; border-radius: 8px; background: var(--fill); color: var(--pen);
   font: 1.3rem/1 var(--hand); flex: none;
 }
-.range-row { --inset: 58px; padding-inline-start: 58px; gap: 8px; }
+.range-row, .row.nested { --inset: 58px; padding-inline-start: 58px; gap: 8px; }
+.row.nested .row-title { color: var(--ink-2); }
 .range-row .row-title { flex: none; color: var(--ink-2); }
 .range-to { color: var(--ink-2); }
 .row .time-pill + .switch { margin-inline-start: 4px; }
@@ -831,7 +860,11 @@ a.row:active, button.row:active { background: var(--fill); }
 .sheet::backdrop { background: rgba(30, 20, 10, .38); transition: opacity 300ms, overlay 300ms allow-discrete, display 300ms allow-discrete; }
 @starting-style { .sheet[open]::backdrop { opacity: 0; } }
 .sheet.dragging { transition: none; }
-.sheet-head { flex: none; touch-action: none; }
+.sheet-head {
+  flex: none; touch-action: none; position: relative; z-index: 2;
+  transition: box-shadow 200ms var(--ease-out);
+}
+.sheet[data-scrolled] .sheet-head { box-shadow: 0 1px 0 var(--rule), 0 8px 14px -12px var(--shadow-2); }
 .sheet-grabber { inline-size: 36px; block-size: 5px; border-radius: 3px; background: var(--ink-3); opacity: .6; margin: 6px auto 0; }
 .sheet-bar {
   display: grid; grid-template-columns: 44px 1fr 44px; align-items: center; gap: 8px;
@@ -965,9 +998,8 @@ a.row:active, button.row:active { background: var(--fill); }
 
 /* ------------------------------------------------------------ detail: the reminder as a note */
 .hero {
-  --tone: var(--st-yellow);
   position: relative; margin: 20px 20px 26px; padding: 26px 16px 16px;
-  background: var(--tone); color: var(--note-ink); border-radius: 3px; rotate: -.8deg;
+  background: var(--tone, var(--st-yellow)); color: var(--note-ink); border-radius: 3px; rotate: -.8deg;
   box-shadow: var(--note-shadow); filter: var(--paper-dim);
 }
 .hero::before {
@@ -1047,8 +1079,8 @@ a.row:active, button.row:active { background: var(--fill); }
 .meta.progress > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* colour + emoji pickers */
-.swatches { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; padding: 14px 16px; }
-.swatch { aspect-ratio: 1; border-radius: 50%; border: 0; background: var(--c); position: relative; padding: 0; }
+.swatches { --gap: 10px; display: flex; flex-wrap: wrap; justify-content: center; gap: var(--gap); padding: 14px 16px; }
+.swatch { flex: 0 0 calc((100% - 6 * var(--gap)) / 7); aspect-ratio: 1; border-radius: 50%; border: 0; background: var(--c); position: relative; padding: 0; }
 .swatch[aria-checked="true"]::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 2.5px solid var(--c); }
 .emoji-picks { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 4px; padding: 10px 10px 8px; }
 .emoji-pick {
@@ -1058,8 +1090,8 @@ a.row:active, button.row:active { background: var(--fill); }
 .emoji-pick:active { background: var(--fill); }
 .emoji-pick[aria-checked="true"] { background: var(--fill); box-shadow: inset 0 0 0 2px var(--pen); }
 .emoji-input { inline-size: 3.2em; text-align: center; font-size: 26px; border: 0; background: var(--fill); border-radius: 12px; padding: 6px; outline: none; }
-.cat-preview { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px 0 22px; }
-.cat-preview .cat-badge { inline-size: 76px; block-size: 76px; font-size: 38px; }
+.cat-preview { padding: 14px 0 24px; }
+.folder-preview { inline-size: min(200px, 58%); margin-inline: auto; pointer-events: none; }
 
 /* organize */
 .plan-cat { margin: 0 16px 18px; }
@@ -1069,7 +1101,7 @@ a.row:active, button.row:active { background: var(--fill); }
 
 /* ------------------------------------------------------------ menus, toast */
 .menu {
-  position: fixed; z-index: 60; min-inline-size: 230px; padding: 6px 0; border-radius: 14px;
+  position: fixed; z-index: 60; min-inline-size: 230px; padding: 6px 0; border-radius: 14px; overflow: hidden;
   background: var(--paper);
   box-shadow: 0 18px 50px -12px rgba(30, 20, 10, .45), 0 0 0 .5px var(--shadow-1);
   transform-origin: top left; animation: menu-in 180ms var(--ease-out);
@@ -1083,12 +1115,14 @@ a.row:active, button.row:active { background: var(--fill); }
 }
 .menu button + button { border-block-start: 1px solid var(--rule); }
 .menu button:active { background: var(--fill); }
+.menu:focus-visible { outline: none; }
+.menu button:focus-visible { outline: none; background: var(--fill); } /* from the keyboard: a highlighted row, as on iPhone */
 .menu button.destructive { color: var(--red); }
 .menu button svg { font-size: 19px; color: inherit; }
 .menu-scrim { position: fixed; inset: 0; z-index: 59; }
 
 .toast {
-  position: fixed; z-index: 70; inset-inline: var(--margin);
+  position: fixed; z-index: 70; inset-inline: max(var(--margin), calc(50% - var(--column) / 2 + var(--margin)));
   inset-block-end: calc(max(14px, env(safe-area-inset-bottom)) + var(--dock-h) + 14px);
   display: flex; align-items: center; gap: 12px; padding: 10px 10px 10px 18px; min-block-size: 52px;
   border-radius: 14px; background: light-dark(#2B2620, #EFE8DA); color: light-dark(#FBF7EF, #1B1813);
@@ -1107,7 +1141,7 @@ a.row:active, button.row:active { background: var(--fill); }
 .center-card .t-title2 { font-size: 1.65rem; }
 .install-steps {
   list-style: none; margin: 0; padding: 6px 0; text-align: start;
-  background: var(--paper); border-radius: 4px 4px 14px 14px; box-shadow: var(--card-shadow);
+  background: var(--paper); border-radius: var(--r-page); box-shadow: var(--card-shadow);
 }
 .install-step { display: flex; align-items: center; gap: 12px; padding: 12px 16px; position: relative; }
 .install-step + .install-step::before { content: ""; position: absolute; inset-block-start: 0; inset-inline: 56px 0; block-size: 1px; background: var(--rule); }
@@ -1171,7 +1205,7 @@ a.row:active, button.row:active { background: var(--fill); }
 /* The invitation code: big, spaced, easy to read out loud or copy. */
 .invite-card {
   display: grid; gap: 14px; padding: 20px 16px 16px; margin-block-end: 18px;
-  background: var(--paper); border-radius: 6px 6px 14px 14px; box-shadow: var(--card-shadow); text-align: center;
+  background: var(--paper); border-radius: var(--r-page); box-shadow: var(--card-shadow); text-align: center;
 }
 .invite-code {
   font-size: 2.1rem; line-height: 1.1; font-weight: 700; letter-spacing: .12em; color: var(--ink);
@@ -1324,3 +1358,9 @@ a.row:active, button.row:active { background: var(--fill); }
 .proposal-subs .sub-dot { flex: none; inline-size: 13px; block-size: 13px; border: 1.5px solid var(--ink-2); border-radius: 50% 44% 52% 42%; }
 .proposal-subs .sub-t { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; }
 .proposal-subs .sub-x { inline-size: 26px; block-size: 26px; margin: 0; }
+
+/* ------------------------------------------------------------ paper light */
+/* Light falls on a note from above and its bottom edge lifts a little off the fridge. */
+.sticky, .hero, .usage-note, .pair-note {
+  background-image: linear-gradient(174deg, rgba(255, 255, 255, .32), rgba(255, 255, 255, 0) 34%, rgba(0, 0, 0, 0) 74%, rgba(70, 50, 20, .06));
+}

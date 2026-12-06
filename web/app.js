@@ -912,12 +912,12 @@ function upNext(g, now) {
       next.length - MAX === 1 ? "ועוד אחת" : `ועוד ${next.length - MAX}`) : null) : null;
 
   const strip = h("div", { class: "week-strip", role: "group", "aria-label": "השבוע הקרוב" },
-    week.map(({ d, items }) => h("button", {
-      class: `wday ${d.getDay() === 6 ? "shabbat" : ""}`,
-      "aria-label": `${longDay.format(d)} ${d.getDate()}.${d.getMonth() + 1}: ${countText(items.length)}`,
+    week.map(({ d, items }, i) => h("button", {
+      class: ["wday", d.getDay() === 6 && "shabbat", !items.length && "free", i === 0 && "next"].filter(Boolean).join(" "),
+      "aria-label": `${i === 0 ? "מחר, " : ""}${longDay.format(d)} ${d.getDate()}.${d.getMonth() + 1}: ${countText(items.length)}`,
       onclick: () => openCalendar(dayKey(d)),
     },
-      h("span", { class: "wday-name" }, WEEKDAYS[d.getDay()]),
+      h("span", { class: "wday-name" }, i === 0 ? "מחר" : WEEKDAYS[d.getDay()]),
       h("span", { class: "wday-num" }, String(d.getDate())),
       dayDots(items, now))));
 
@@ -1152,15 +1152,16 @@ function backToToday(now) {
 }
 
 // ============================================================ drawers (categories)
-function folder({ id, c, n, overdue, next }) {
+/** A drawer as a folder. `preview`: a picture of it (the drawer editor), not a button. */
+function folder({ id, c, n, overdue, next }, { preview = false } = {}) {
   const name = c ? c.name : "בלי מגירה";
   // n counts what is open in the drawer; next is the note peeking out of it.
   const tone = c?.color || "gray";
   const count = n === 0 ? "ריקה" : n === 1 ? "פתק אחד" : `${n} פתקים`;
-  return h("button", {
-    class: `folder ${n ? "" : "empty"}`, style: { "--f": `var(--f-${tone})`, "--fb": `var(--fb-${tone})` },
-    "aria-label": `${name}: ${count}${overdue ? `, ${overdue} באיחור` : ""}`,
-    onclick: () => navigate(() => { S.catId = id; }),
+  return h(preview ? "div" : "button", {
+    class: `folder ${n ? "" : "empty"} ${preview ? "folder-preview" : ""}`, style: { "--f": `var(--f-${tone})`, "--fb": `var(--fb-${tone})` },
+    "aria-label": preview ? null : `${name}: ${count}${overdue ? `, ${overdue} באיחור` : ""}`,
+    onclick: preview ? null : () => navigate(() => { S.catId = id; }),
   },
     h("span", { class: "folder-tab" }),
     h("span", { class: "folder-back" }),
@@ -2304,7 +2305,7 @@ function renderDetail() {
           if (on) D.place = null; else D.repeat = null;
           renderDetail();
         }, settingIcon("clock", "var(--c-red)")),
-        hasDue ? h("label", { class: "row" }, h("span", { class: "row-title" }, "מתי"),
+        hasDue ? h("label", { class: "row nested" }, h("span", { class: "row-title" }, "מתי"),
           h("span", { class: "time-pill" }, dueText, dueInput)) : null,
         hasDue ? selectRow("חוזר", repeatKey(D.repeat), repeatOptions(D.repeat), (v) => {
           if (v !== "custom") D.repeat = repeatFromKey(v);
@@ -2746,11 +2747,20 @@ function openCategoryEditor(c) {
 function renderCategoryEditor() {
   const d = $("#sheet-category");
   const save = h("button", { class: "circle-btn primary", "aria-label": "שמירה", disabled: !E.name.trim(), onclick: saveCategory }, icon("check"));
+  // The drawer as it will stand in "מגירות", drawn again as its name, symbol and colour are picked.
+  const preview = h("div", { class: "cat-preview", "aria-hidden": "true" });
+  const open = E.id ? openReminders().filter((r) => isMine(r) && r.category_id === E.id).sort(byDue) : [];
+  const now = new Date();
+  const drawPreview = () => preview.replaceChildren(folder({
+    c: { name: E.name.trim() || "מגירה חדשה", emoji: E.emoji || "📌", color: E.color },
+    n: open.length, overdue: open.filter((r) => isOverdue(r, now)).length, next: open[0],
+  }, { preview: true }));
+  drawPreview();
   const name = h("input", { class: "title-input", value: E.name, placeholder: "שם המגירה", "aria-label": "שם", maxLength: 40 });
-  name.addEventListener("input", () => { E.name = name.value; save.disabled = !E.name.trim(); });
+  name.addEventListener("input", () => { E.name = name.value; save.disabled = !E.name.trim(); drawPreview(); });
   const emoji = h("input", { class: "emoji-input", value: E.emoji, "aria-label": "סמל אחר", maxLength: 16 }); // a family or flag emoji is up to 11 code units
   const syncEmoji = () => {
-    d.querySelector(".cat-preview .cat-badge").textContent = E.emoji || "📌";
+    drawPreview();
     for (const b of d.querySelectorAll(".emoji-pick")) b.setAttribute("aria-checked", String(b.textContent === E.emoji));
   };
   emoji.addEventListener("input", () => { E.emoji = emoji.value.trim(); syncEmoji(); });
@@ -2768,7 +2778,7 @@ function renderCategoryEditor() {
         h("h2", { id: "category-title" }, E.id ? "עריכת מגירה" : "מגירה חדשה"),
         save)),
     h("div", { class: "sheet-body" },
-      h("div", { class: "cat-preview" }, h("span", { class: "cat-badge", style: { "--c": `var(--c-${E.color})` } }, E.emoji || "📌")),
+      preview,
       h("section", { class: "section" }, h("div", { class: "list" }, listRow(name))),
       h("section", { class: "section" },
         h("h3", { class: "list-header" }, "סמל"),
@@ -2780,7 +2790,12 @@ function renderCategoryEditor() {
           COLORS.map((col) => h("button", {
             class: "swatch", role: "radio", "aria-checked": String(col === E.color), "aria-label": col,
             style: { "--c": `var(--c-${col})` },
-            onclick: () => { E.color = col; renderCategoryEditor(); },
+            // in place: the sheet stays where it was scrolled to
+            onclick: (e) => {
+              E.color = col;
+              for (const b of d.querySelectorAll(".swatch")) b.setAttribute("aria-checked", String(b === e.currentTarget));
+              drawPreview();
+            },
           })))))));
 }
 async function saveCategory() {

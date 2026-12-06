@@ -166,7 +166,8 @@ await page.evaluate(() => window.nudnikDemo.openCategoryEditor(null));
 await page.waitForTimeout(400);
 await page.locator("#sheet-category .title-input").fill("טיולים");
 await page.locator(".emoji-pick", { hasText: "✈️" }).tap();
-ok(await page.locator(".cat-preview .cat-badge").textContent() === "✈️", "emoji pick shows in the preview");
+ok((await page.locator(".cat-preview .folder-name").textContent()).startsWith("✈️"), "emoji pick shows in the preview");
+ok((await page.locator(".cat-preview .folder-name").textContent()).includes("טיולים"), "and so does the name, as it's typed");
 await page.locator("#sheet-category .circle-btn.primary").tap();
 await page.waitForTimeout(500);
 ok(await page.evaluate(() => window.nudnikDemo.S.categories.some((c) => c.name === "טיולים" && c.emoji === "✈️")), "drawer saved with the emoji");
@@ -179,6 +180,24 @@ const n0 = await page.locator(".triage-row").count();
 await page.locator(".triage-row").first().locator(".tri-btn", { hasText: "מחר" }).tap();
 await page.waitForTimeout(800);
 ok(await page.locator(".triage-row").count() === n0 - 1, "triage 'מחר' moves a note out of the list");
+
+// 9. the note is on its drawer's colour of paper
+await fresh();
+await page.locator("#view-home .rrow-content", { hasText: "לקנות חלב" }).first().tap();
+await page.waitForTimeout(500);
+const paper = await page.evaluate(() => getComputedStyle(document.querySelector("#sheet-detail .hero")).backgroundColor);
+ok(paper === "rgb(214, 239, 194)", `a note from the green drawer is green paper: ${paper}`);
+
+// 10. a menu opened by a finger rings none of its choices; from the keyboard the first one has the focus
+await fresh();
+await page.locator(".sticky-later").first().tap();
+await page.waitForTimeout(300);
+ok(await page.evaluate(() => document.activeElement?.classList.contains("menu")), "a tapped menu keeps the focus on itself");
+await page.keyboard.press("Escape");
+await page.locator(".sticky-later").first().focus();
+await page.keyboard.press("Enter");
+await page.waitForTimeout(300);
+ok(await page.evaluate(() => Boolean(document.activeElement?.matches(".menu button"))), "from the keyboard, its first choice");
 
 console.log(errors.length ? `page errors: ${errors.join(" | ")}` : "no page errors");
 console.log(fails ? `${fails} FAILED` : "all passed");
