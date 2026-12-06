@@ -1,0 +1,187 @@
+// Taps through the app the way a thumb would, on an emulated iPhone 13 (touch), in the demo.
+//   node dev/ui-check.mjs
+// Serves web/ itself; needs Playwright with Chromium (preinstalled in the cloud container).
+// Fails (exit 1) when a check fails. Screenshots of the menus go to $TMPDIR/nudnik-ui-check.
+import { createRequire } from "node:module";
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+let pw;
+try { pw = require("playwright"); } catch { pw = require("/opt/node-tools/node_modules/playwright"); }
+const { chromium, devices } = pw;
+
+const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".json": "application/json",
+  ".webmanifest": "application/manifest+json", ".png": "image/png", ".svg": "image/svg+xml", ".woff2": "font/woff2" };
+const server = http.createServer((req, res) => {
+  const file = path.join(WEB, decodeURIComponent(new URL(req.url, "http://x").pathname));
+  if (!file.startsWith(WEB) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+  res.writeHead(200, { "content-type": TYPES[path.extname(file)] || "application/octet-stream" });
+  fs.createReadStream(file).pipe(res);
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const base = `http://127.0.0.1:${server.address().port}`;
+const out = path.join(process.env.TMPDIR || os.tmpdir(), "nudnik-ui-check");
+fs.mkdirSync(out, { recursive: true });
+const NOW = new Date("2026-12-06T10:30:00+02:00");
+const browser = await chromium.launch();
+const ctx = await browser.newContext({ ...devices["iPhone 13"], deviceScaleFactor: 1, serviceWorkers: "block", timezoneId: "Asia/Jerusalem", locale: "he-IL" });
+const page = await ctx.newPage();
+const errors = [];
+page.on("pageerror", (e) => errors.push(String(e)));
+await page.clock.setFixedTime(NOW);
+let fails = 0;
+const ok = (cond, msg) => { console.log(`${cond ? "✔" : "✘"} ${msg}`); if (!cond) fails++; };
+const fresh = async () => {
+  await page.goto(`${base}/index.html?demo`); await page.evaluate(() => { localStorage.clear(); localStorage.setItem("nudnik.key-saved", "1"); });
+  await page.reload(); await page.waitForTimeout(700);
+};
+const cdp = await ctx.newCDPSession(page);
+async function longPress(x, y, ms = 700) {
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+  await page.waitForTimeout(ms);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await page.waitForTimeout(300);
+}
+const menuLabels = () => page.$$eval(".menu button", (bs) => bs.map((b) => b.textContent.trim()));
+const title = (t) => page.evaluate((t) => window.nudnikDemo.S.reminders.find((r) => r.title === t), t);
+
+// 1. long press on a row in today's page
+await fresh();
+let row = page.locator("#view-home .rrow-content", { hasText: "לקנות חלב" }).first();
+await row.scrollIntoViewIfNeeded();
+let box = await row.boundingBox();
+await longPress(box.x + box.width * 0.6, box.y + box.height / 2);
+let labels = await menuLabels();
+ok(labels.join("|") === "בוצע|אחר כך…|מה התקדם?|מחיקה", `long press opens the row menu: ${labels.join("|")}`);
+ok(!(await page.locator("#sheet-detail[open]").count()), "long press doesn't open the note");
+await page.screenshot({ path: `${out}/longpress-menu.png` });
+await page.locator(".menu button", { hasText: "אחר כך" }).tap();
+await page.waitForTimeout(300);
+labels = await menuLabels();
+ok(labels.includes("מחר ב־09:00"), `"אחר כך…" opens the snooze choices (after its 18:30): ${labels.join("|")}`);
+await page.screenshot({ path: `${out}/longpress-snooze.png` });
+await page.locator(".menu button", { hasText: "מחר ב־09:00" }).tap();
+await page.waitForTimeout(500);
+ok((await page.locator("#toast").textContent()).includes("מחר ב־09:00"), "snoozed from the row menu");
+// a short tap still opens the note
+row = page.locator("#view-home .rrow-content", { hasText: "לאסוף כביסה" }).first();
+await row.tap();
+await page.waitForTimeout(500);
+ok(await page.locator("#sheet-detail[open]").count() === 1, "a tap still opens the note");
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(400);
+// a scroll that starts on a row doesn't open the menu
+box = await page.locator("#view-home .rrow-content").first().boundingBox();
+await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: box.x + 100, y: box.y + 20 }] });
+for (let i = 1; i <= 6; i++) { await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: box.x + 100, y: box.y + 20 - i * 12 }] }); await page.waitForTimeout(40); }
+await page.waitForTimeout(500);
+await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+await page.waitForTimeout(200);
+ok(!(await page.locator(".menu").count()), "a scroll from a row doesn't open the menu");
+
+// 2. sticky "later" and "done"
+await fresh();
+await page.locator(".sticky-later").first().tap();
+await page.waitForTimeout(300);
+labels = await menuLabels();
+ok(labels.includes("עוד 10 דקות"), `sticky clock opens the snooze choices: ${labels.join("|")}`);
+await page.screenshot({ path: `${out}/sticky-snooze.png` });
+await page.locator(".menu button", { hasText: "עוד 30 דקות" }).tap();
+await page.waitForTimeout(700);
+const mom = await title("להתקשר לאמא");
+ok(new Date(mom.due_at) > NOW, "the snoozed sticky moved off the fridge's time");
+ok(!(await page.locator(".sticky", { hasText: "להתקשר לאמא" }).count()), "and left the fridge");
+
+// 3. hero time in the detail sheet
+await fresh();
+await page.locator("#view-home .rrow-content", { hasText: "לקנות חלב" }).first().tap();
+await page.waitForTimeout(500);
+const heroInput = page.locator("#sheet-detail .hero-when input");
+ok(await heroInput.count() === 1, "the note's time is a picker");
+await heroInput.fill("2026-12-07T08:15");
+await heroInput.dispatchEvent("change");
+await heroInput.evaluate((el) => el.blur());
+await page.waitForTimeout(500);
+ok((await page.locator("#sheet-detail .hero-when").textContent()).includes("מחר 08:15"), "the note shows the new time");
+ok((await page.locator("#sheet-detail .time-pill").first().textContent()).includes("08:15"), "and so does מתי");
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(600);
+ok(await page.evaluate(() => { const d = new Date(window.nudnikDemo.S.reminders.find((r) => r.title === "לקנות חלב וביצים").due_at); return d.getHours() === 8 && d.getMinutes() === 15; }), "saved on close");
+
+// 4. compose: type, sort, save from the bottom button
+await fresh();
+await page.locator("#write-btn").tap();
+await page.waitForTimeout(300);
+ok(!(await page.locator(".compose-go").isVisible()), "no 'לסדר' while the pad is empty");
+await page.keyboard.type("לקנות סוללות מחר ב-10");
+ok(await page.locator(".compose-go").isVisible(), "'לסדר' shows once there's text");
+ok(!(await page.locator("#sheet-compose .rec").isVisible()), "and the big mic steps aside");
+await page.locator(".compose-go-btn").tap();
+await page.waitForTimeout(1600);
+ok(await page.locator("#compose-save").isVisible(), "review has a save button at the bottom");
+await page.locator("#compose-save").tap();
+await page.waitForTimeout(700);
+ok(!(await page.locator("#sheet-compose[open]").count()), "saved and closed");
+ok(Boolean(await title("לקנות סוללות")), "the note exists");
+
+// 5. calendar: a note for the day picked
+await fresh();
+await page.locator('[aria-label="לוח חודשי"]').first().tap();
+await page.waitForTimeout(400);
+await page.locator(".cal-day", { hasText: "13" }).first().tap();
+await page.waitForTimeout(300);
+await page.locator(".nb-add").first().tap();
+await page.waitForTimeout(400);
+const pad = await page.locator("#compose-text").inputValue();
+ok(pad.startsWith("יום ראשון 13.12 "), `the pad starts with the day: "${pad}"`);
+ok(await page.evaluate(() => document.activeElement?.id === "compose-text" && document.activeElement.selectionStart === document.activeElement.value.length), "caret after the day");
+await page.screenshot({ path: `${out}/calendar-compose.png` });
+
+// 6. settings
+await fresh();
+await page.locator('[aria-label="הגדרות"]').first().tap();
+await page.waitForTimeout(400);
+const morning = page.locator("#view-settings .row", { hasText: "תוכנית בוקר" });
+const pill = morning.locator(".time-pill input");
+await pill.fill("07:15"); await pill.dispatchEvent("change"); await pill.evaluate((el) => el.blur());
+await page.waitForTimeout(900);
+ok(await page.evaluate(() => window.nudnikDemo.S.settings.summary.at) === "07:15", "morning hour changes from its row");
+await morning.locator(".switch").tap();
+await page.waitForTimeout(900);
+ok(await page.evaluate(() => window.nudnikDemo.S.settings.summary.enabled) === false, "morning switch turns it off");
+ok(!(await page.locator("#view-settings .row", { hasText: "תוכנית בוקר" }).locator(".time-pill").count()), "its hour hides when off");
+const to = page.locator("#view-settings .range-row .time-pill input").nth(1);
+await to.fill("06:45"); await to.dispatchEvent("change"); await to.evaluate((el) => el.blur());
+await page.waitForTimeout(900);
+ok(await page.evaluate(() => window.nudnikDemo.S.settings.quiet.to) === "06:45", "quiet hours 'to' from the range row");
+
+// 7. drawer editor emoji
+await fresh();
+await page.evaluate(() => window.nudnikDemo.openCategoryEditor(null));
+await page.waitForTimeout(400);
+await page.locator("#sheet-category .title-input").fill("טיולים");
+await page.locator(".emoji-pick", { hasText: "✈️" }).tap();
+ok(await page.locator(".cat-preview .cat-badge").textContent() === "✈️", "emoji pick shows in the preview");
+await page.locator("#sheet-category .circle-btn.primary").tap();
+await page.waitForTimeout(500);
+ok(await page.evaluate(() => window.nudnikDemo.S.categories.some((c) => c.name === "טיולים" && c.emoji === "✈️")), "drawer saved with the emoji");
+
+// 8. triage
+await fresh();
+await page.evaluate(() => window.nudnikDemo.openTriage("wrap"));
+await page.waitForTimeout(400);
+const n0 = await page.locator(".triage-row").count();
+await page.locator(".triage-row").first().locator(".tri-btn", { hasText: "מחר" }).tap();
+await page.waitForTimeout(800);
+ok(await page.locator(".triage-row").count() === n0 - 1, "triage 'מחר' moves a note out of the list");
+
+console.log(errors.length ? `page errors: ${errors.join(" | ")}` : "no page errors");
+console.log(fails ? `${fails} FAILED` : "all passed");
+await browser.close();
+server.close();
+process.exit(fails ? 1 : 0);

@@ -408,7 +408,57 @@ function reminderRow(r, now, { showCategory = true, when = null, showWho = true 
     onLead: () => setDone(r.id, !r.done_at, row),
     onTrail: () => (theirs ? handOver(r.id, "partner", row) : deleteReminder(r.id, row)),
   });
+  attachLongPress(row, content, () => rowMenu(r, row, content));
   return row;
+}
+
+/** What a long press on a row offers: the note's everyday actions, without opening it. */
+function rowMenu(r, row, anchor) {
+  const theirs = !isMine(r);
+  const items = r.done_at
+    ? [{ label: "להחזיר לרשימה", icon: "handBack", run: () => setDone(r.id, false) }]
+    : [
+      { label: "בוצע", icon: "check", run: () => setDone(r.id, true, row) },
+      { label: "אחר כך…", icon: "clock", run: () => snoozeMenu(anchor, r.id) },
+      { label: "מה התקדם?", icon: "send", run: () => openProgress(r.id) },
+    ];
+  items.push(theirs
+    ? { label: `להחזיר ${toP()}`, icon: "handBack", destructive: true, run: () => handOver(r.id, "partner", row) }
+    : { label: "מחיקה", icon: "trash", destructive: true, run: () => deleteReminder(r.id, row) });
+  openMenu(anchor, items);
+}
+
+/**
+ * Holding a finger on a row opens its menu (like a context menu on iPhone). Moving first,
+ * a scroll or a swipe, cancels it; lifting the finger after it opened isn't a tap on the note.
+ */
+function attachLongPress(row, content, open) {
+  let timer = 0, x0 = 0, y0 = 0;
+  const cancel = () => { clearTimeout(timer); timer = 0; };
+  content.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".check") || (e.pointerType === "mouse" && e.button !== 0)) return;
+    x0 = e.clientX; y0 = e.clientY;
+    cancel();
+    timer = setTimeout(() => {
+      timer = 0;
+      row.dataset.held = "1";
+      row.dataset.swiped = "1"; // no tap on the note when the finger lifts
+      open();
+    }, 460);
+  });
+  content.addEventListener("pointermove", (e) => {
+    if (timer && Math.hypot(e.clientX - x0, e.clientY - y0) > 8) cancel();
+  });
+  const lift = () => {
+    cancel();
+    if (!row.dataset.held) return;
+    setTimeout(() => { delete row.dataset.held; delete row.dataset.swiped; }, 50);
+  };
+  content.addEventListener("pointerup", lift);
+  content.addEventListener("pointercancel", lift);
+  // iPhone sends a click where the finger lifts, which is now the menu's backdrop: it would close the menu.
+  content.addEventListener("touchend", (e) => { if (row.dataset.held) e.preventDefault(); }, { passive: false });
+  content.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 
 function catTag(cat) {
@@ -426,6 +476,7 @@ function attachSwipe(row, content, { onLead, onTrail }) {
   });
   content.addEventListener("pointermove", (e) => {
     if (!active || e.pointerId !== pid) return;
+    if (row.dataset.held) { active = false; return; } // the long-press menu is open
     const mx = e.clientX - x0, my = e.clientY - y0;
     if (!decided) {
       if (Math.abs(mx) < 10 && Math.abs(my) < 10) return;
@@ -625,19 +676,29 @@ function groupReminders(now) {
   return g;
 }
 
+/**
+ * A note on the fridge: what it is and how late, then the two things done with a late
+ * note, right on it: "בוצע", or put it off (the same choices as "אחר כך" in the note).
+ */
 function stickyNote(r, now, i) {
   const overdue = isOverdue(r, now);
   const cat = catById(r.category_id);
   const due = r.due_at ? new Date(r.due_at) : null;
-  const when = due ? (dayDiff(due, now) === 0 ? formatTime(due) : formatDue(r.due_at, now)) : "";
+  const when = overdue ? `לפני ${formatAgo(r.due_at, now)}`
+    : due ? (dayDiff(due, now) === 0 ? formatTime(due) : formatDue(r.due_at, now)) : "";
+  const label = cat ? (cat.emoji ? `${cat.emoji} ${cat.name}` : cat.name)
+    : r.who === "both" ? "👥 ביחד" : !isMine(r) ? `💌 ${fromP()}` : null;
+  const nag = r.nag_count ? h("span", { class: "sticky-nag", "aria-label": r.nag_count === 1 ? "הזכרתי פעם אחת" : `הזכרתי ${r.nag_count} פעמים` },
+    icon("bell"), String(r.nag_count)) : null;
   const open = h("button", { class: "sticky-open", onclick: () => openDetail(r.id) },
+    h("span", { class: "sticky-top" },
+      h("span", { class: "stamp" }, overdue ? "באיחור" : "חשוב"),
+      label ? h("span", { class: "sticky-cat" }, label) : null),
     h("span", { class: "sticky-title hand" }, r.title),
-    h("span", { class: "sticky-when" },
-      when ? h("span", { class: "hand" }, when) : null,
-      listCount(r) ? h("span", { class: "hand sticky-list" }, `☐ ${listCount(r).short}`) : null,
-      h("span", { class: "stamp" }, overdue ? "באיחור" : "חשוב")),
-    r.nag_count ? h("span", { class: "sticky-nag hand" },
-      r.nag_count === 1 ? "הזכרתי פעם אחת" : `הזכרתי ${r.nag_count} פעמים`) : null);
+    h("span", { class: "sticky-when hand" },
+      when ? h("span", {}, when) : null,
+      listCount(r) ? h("span", { class: "sticky-list" }, `☐ ${listCount(r).short}`) : null,
+      nag));
   const note = h("article", {
     class: `sticky tone-${overdue ? "yellow" : "pink"}`, style: { "--tilt": TILTS[i % TILTS.length] }, dataset: { id: r.id },
   }, open);
@@ -646,9 +707,9 @@ function stickyNote(r, now, i) {
     note.classList.add("peel");
     setTimeout(() => setDone(r.id, true), 380);
   });
-  const label = cat ? (cat.emoji ? `${cat.emoji} ${cat.name}` : cat.name)
-    : r.who === "both" ? "👥 ביחד" : !isMine(r) ? `💌 ${fromP()}` : null;
-  note.append(h("div", { class: "sticky-foot" }, label ? h("span", { class: "sticky-cat" }, label) : h("span"), done));
+  const later = h("button", { class: "sticky-later", "aria-label": `אחר כך: ${r.title}` }, icon("clock"));
+  later.addEventListener("click", () => snoozeMenu(later, r.id));
+  note.append(h("div", { class: "sticky-foot" }, done, later));
   return note;
 }
 
@@ -736,14 +797,15 @@ function renderHome() {
   const navbar = navBar({
     title: "היום",
     lead: iconBtn("gear", "הגדרות", () => switchTab("settings")),
-    trail: [
-      iconBtn("calendar", "לוח חודשי", () => openCalendar()),
-      h("button", { class: "pill-btn", onclick: () => switchTab("cats") }, icon("folder"), "מגירות"),
-    ],
+    // The two other ways to see the notes, as one group: by day, and by drawer.
+    trail: [h("div", { class: "nav-group" },
+      h("button", { "aria-label": "לוח חודשי", title: "לוח חודשי", onclick: () => openCalendar() }, icon("calendar")),
+      h("button", { onclick: () => switchTab("cats") }, icon("folder"), "מגירות"))],
   });
   const title = h("div", { class: "title-block" },
     h("h1", { class: "large-title", id: "home-title" }, "היום"),
-    h("span", { class: "title-hand hand" }, handDate(now)));
+    h("button", { class: "title-hand hand title-link", "aria-label": `${handDate(now)}, לוח חודשי`, onclick: () => openCalendar() },
+      handDate(now)));
   const body = [...banners()];
   if (!S.loaded) {
     body.push(h("section", { class: "notebook" },
@@ -1047,11 +1109,15 @@ function renderCalendar() {
   const diff = dayDiff(sel, now);
   const items = byDay.get(S.cal.day) || [];
   const head = dayTitle(sel, now);
+  // From today on, a note can be written straight onto the day picked.
+  const addHere = diff >= 0 ? h("button", { class: "nb-link nb-add", onclick: () => composeOnDay(sel, now) },
+    icon("plus"), diff === 0 ? "פתק להיום" : diff === 1 ? "פתק למחר" : "פתק ליום הזה") : null;
   const dayPage = items.length
-    ? notebook([{ title: head, items, when: "time" }], now)
+    ? notebook([{ title: head, items, when: "time" }], now, [addHere])
     : h("section", { class: "notebook" },
       h("h2", { class: "nb-head" }, h("span", { class: "hand" }, head)),
-      h("p", { class: "nb-empty hand" }, diff < 0 ? "לא היה כלום ביום הזה" : "אין משימות ביום הזה"));
+      h("p", { class: "nb-empty hand" }, diff < 0 ? "לא היה כלום ביום הזה" : "אין משימות ביום הזה"),
+      addHere);
 
   // Notes with no day: by place, and whenever.
   const g = groupReminders(now);
@@ -1070,6 +1136,13 @@ function renderCalendar() {
   ].filter(Boolean));
   S.cal.slide = null;
   observeTitle(v);
+}
+
+/** The pad, with the day already written at the start ("מחר ", "יום ראשון 13.12 "): Claude reads it as the date. */
+function composeOnDay(d, now) {
+  const diff = dayDiff(d, now);
+  const day = diff === 0 ? "היום" : diff === 1 ? "מחר" : `${longDay.format(d)} ${d.getDate()}.${d.getMonth() + 1}`;
+  openCompose({ focus: true, text: `${day} ` });
 }
 
 /** Back to this month and today, without leaving the calendar. */
@@ -1166,7 +1239,7 @@ function renderCategory() {
       h("p", {}, "אין כאן פתקים פתוחים.")));
   }
   body.push(notebook(
-    [{ title: "בתוך המגירה", items: open, when: "day", showCategory: false }],
+    [{ title: "פתוחים", items: open, when: "day", showCategory: false }],
     now, doneToggle(done, now, { showCategory: false })));
   v.replaceChildren(
     navBar({ title: `${c?.emoji ? c.emoji + " " : ""}${name}`, lead: back, trail }),
@@ -1237,7 +1310,7 @@ function switchRow(label, checked, onChange, iconEl) {
   return h("label", { class: "row" }, iconEl, h("span", { class: "row-title" }, label), input);
 }
 /** An hour setting. `toPatch` turns "HH:MM" into the settings change; the page re-renders once the picker closes. */
-function timeRow(label, value, toPatch) {
+function timePill(label, value, toPatch) {
   const shown = h("span", {}, value);
   const input = pickerInput({ type: "time", value, "aria-label": label }, {
     onPick: (v) => {
@@ -1247,8 +1320,17 @@ function timeRow(label, value, toPatch) {
     },
     onDone: render,
   });
-  return h("label", { class: "row" }, h("span", { class: "row-title" }, label),
-    h("span", { class: "time-pill" }, shown, input));
+  return h("label", { class: "time-pill" }, shown, input);
+}
+function timeRow(label, value, toPatch) {
+  return h("div", { class: "row" }, h("span", { class: "row-title" }, label), timePill(label, value, toPatch));
+}
+/** A switch with its hour on the same line ("תוכנית בוקר · 08:00"); the hour shows while it's on. */
+function switchTimeRow(label, on, at, iconEl, onToggle, toPatch) {
+  const input = h("input", { type: "checkbox", role: "switch", class: "switch", checked: on, "aria-label": label });
+  input.addEventListener("change", () => onToggle(input.checked));
+  return h("div", { class: "row" }, iconEl, h("span", { class: "row-title" }, label),
+    on ? timePill(`${label}, שעה`, at, toPatch) : null, input);
 }
 const settingIcon = (name, color) => h("span", { class: "row-icon", style: { background: color } }, icon(name));
 
@@ -1383,46 +1465,52 @@ function renderSettings() {
           canEnable
             ? h("button", { class: "btn btn-prominent btn-small", onclick: onEnablePush }, "הפעלה")
             : h("span", { class: "row-value" }, pushLabel)),
-        h("button", { class: "row action", disabled: S.push !== "on", onclick: onTestPush,
-          style: S.push !== "on" ? { opacity: ".4" } : {} }, "שליחת התראת ניסיון")),
+        S.push === "on" ? h("button", { class: "row action", onclick: onTestPush }, "שליחת התראת ניסיון") : null),
       h("p", { class: "list-footer" }, pushFooter)),
 
+    // How נודניק nags: how often, and when it keeps quiet.
     h("section", { class: "section" },
-      h("h3", { class: "list-header" }, "נודניק"),
+      h("h3", { class: "list-header" }, "הנודניק"),
       h("div", { class: "list" },
         selectRow("להציק שוב", s.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "לא, פעם אחת מספיק" : nagLabel(n)]),
           (val) => changeSettings({ nag_every_min: Number(val) }), settingIcon("repeat", "var(--c-orange)")),
         switchRow("שעות שקט", s.quiet.enabled, (on) => changeSettings({ quiet: { enabled: on } }), settingIcon("moon", "var(--c-indigo)")),
-        s.quiet.enabled ? timeRow("מ־", s.quiet.from, (val) => ({ quiet: { from: val } })) : null,
-        s.quiet.enabled ? timeRow("עד", s.quiet.to, (val) => ({ quiet: { to: val } })) : null),
-      h("p", { class: "list-footer" }, "בשעות השקט ההצקות החוזרות מחכות לבוקר. תזכורת שנקבעה לשעה מסוימת עדיין תגיע בזמן.")),
+        s.quiet.enabled ? h("div", { class: "row range-row" }, h("span", { class: "row-title" }, "בין"),
+          timePill("שעות שקט מ־", s.quiet.from, (val) => ({ quiet: { from: val } })),
+          h("span", { class: "range-to" }, "ל־"),
+          timePill("שעות שקט עד", s.quiet.to, (val) => ({ quiet: { to: val } }))) : null,
+        switchRow("מצב שבת", s.shabbat.enabled, (on) => changeSettings({ shabbat: { enabled: on } }), settingIcon("flame", "var(--c-orange)")),
+        s.shabbat.enabled
+          ? selectRow("זמני הדלקת נרות לפי", s.shabbat.city, SHABBAT_CITIES, (val) => changeSettings({ shabbat: { city: val } }))
+          : null,
+        switchRow("תזכורת מוקדמת", s.heads_up?.enabled !== false, (on) => changeSettings({ heads_up: { enabled: on } }),
+          settingIcon("sparkles", "linear-gradient(135deg,#8B7CFF,#5A45E6)"))),
+      h("p", { class: "list-footer" },
+        "בשעות השקט, ובשבת ובחגים במצב שבת, ההצקות מחכות (תזכורת לשעה מסוימת עדיין מגיעה בזמן). ",
+        "תזכורת מוקדמת: מה שצריך להתכונן אליו (טיסה, תור, תשלום) מקבל עוד התראה יום או כמה ימים לפני.")),
 
     h("section", { class: "section" },
       h("h3", { class: "list-header" }, "בוקר וערב"),
       h("div", { class: "list" },
-        switchRow("תוכנית בוקר", s.summary.enabled, (on) => changeSettings({ summary: { enabled: on } }), settingIcon("sun", "var(--c-yellow)")),
-        s.summary.enabled ? timeRow("בשעה", s.summary.at, (val) => ({ summary: { at: val } })) : null,
-        switchRow("סיכום ערב", s.wrap.enabled, (on) => changeSettings({ wrap: { enabled: on } }), settingIcon("moon", "var(--c-purple)")),
-        s.wrap.enabled ? timeRow("בשעה", s.wrap.at, (val) => ({ wrap: { at: val } })) : null),
+        switchTimeRow("תוכנית בוקר", s.summary.enabled, s.summary.at, settingIcon("sun", "var(--c-yellow)"),
+          (on) => changeSettings({ summary: { enabled: on } }), (val) => ({ summary: { at: val } })),
+        switchTimeRow("סיכום ערב", s.wrap.enabled, s.wrap.at, settingIcon("moon", "var(--c-purple)"),
+          (on) => changeSettings({ wrap: { enabled: on } }), (val) => ({ wrap: { at: val } }))),
       h("p", { class: "list-footer" },
-        "בבוקר: מה שמחכה היום, ומה שעוד בלי מועד כדי לתת לו זמן. בערב: מה שנשאר פתוח, לסמן מה נעשה ולהעביר את השאר הלאה בהקשה.")),
+        "בבוקר: מה שמחכה היום, וזמן למה שעוד בלי מועד. בערב: לסמן מה נעשה ולהעביר את השאר הלאה.")),
+
+    h("section", { class: "section" },
+      h("h3", { class: "list-header" }, "נודניק לשניים"),
+      h("div", { class: "list" },
+        h("button", { class: "row", onclick: openPartnerSheet }, settingIcon("heart", "var(--c-pink)"),
+          h("span", { class: "row-title" }, S.partner ? `עם ${partnerName()}` : "בן או בת זוג"),
+          h("span", { class: "row-value" }, S.partner ? "מחובר" : S.invite ? "הזמנה נשלחה" : "לא מחובר"),
+          h("span", { class: "row-chevron" }, icon("chevron")))),
+      h("p", { class: "list-footer" }, S.partner
+        ? `בפתק בוחרים ״של מי״, והנודניק מציק ${toP()} עד שזה נעשה.`
+        : "מעבירים משימה לבן או לבת הזוג, והנודניק מציק שם עד שזה נעשה.")),
 
     appearanceSection(s),
-
-    h("section", { class: "section" },
-      h("div", { class: "list" },
-        switchRow("מצב שבת", s.shabbat.enabled, (on) => changeSettings({ shabbat: { enabled: on } }), settingIcon("flame", "var(--c-orange)")),
-        s.shabbat.enabled
-          ? selectRow("זמני הדלקת נרות לפי", s.shabbat.city, SHABBAT_CITIES, (val) => changeSettings({ shabbat: { city: val } }))
-          : null),
-      h("p", { class: "list-footer" },
-        "מהדלקת נרות ועד הבדלה, בשבת ובחגים, נודניק לא שולח התראות. מה שהיה אמור להגיע אז מגיע במוצאי שבת או החג.")),
-
-    h("section", { class: "section" },
-      h("div", { class: "list" },
-        switchRow("תזכורת מוקדמת", s.heads_up?.enabled !== false, (on) => changeSettings({ heads_up: { enabled: on } }),
-          settingIcon("sparkles", "linear-gradient(135deg,#8B7CFF,#5A45E6)"))),
-      h("p", { class: "list-footer" }, "מה שצריך להתכונן אליו מראש (טיסה, תור, אירוע, תשלום, הגשה) מקבל עוד התראה אחת, יום או כמה ימים לפני, עם מה להכין. נקבע לפי כללים קבועים, בלי Claude.")),
 
     h("section", { class: "section" },
       h("h3", { class: "list-header" }, "Claude"),
@@ -1433,18 +1521,8 @@ function renderSettings() {
         h("button", { class: "row action", onclick: startOrganize }, "לסדר את כל המגירות מחדש")),
       h("p", { class: "list-footer" }, S.config?.ai === false
         ? "Claude עוד לא מחובר: צריך להוסיף את מפתח ה־API בהגדרות השרת."
-        : "Claude מפצל כל פתק לתזכורות, מבין מתי, וממיין למגירות לפי מה שקשור.")),
+        : "Claude מפצל כל פתק לתזכורות, מבין מתי, וממיין למגירות.")),
   ];
-  sections.splice(1, 0, h("section", { class: "section" },
-    h("h3", { class: "list-header" }, "נודניק לשניים"),
-    h("div", { class: "list" },
-      h("button", { class: "row", onclick: openPartnerSheet }, settingIcon("heart", "var(--c-pink)"),
-        h("span", { class: "row-title" }, S.partner ? `עם ${partnerName()}` : "בן או בת זוג"),
-        h("span", { class: "row-value" }, S.partner ? "מחובר" : S.invite ? "הזמנה נשלחה" : "לא מחובר"),
-        h("span", { class: "row-chevron" }, icon("chevron")))),
-    h("p", { class: "list-footer" }, S.partner
-      ? `בפתק בוחרים ״של מי״, והנודניק מציק ${toP()} עד שזה נעשה. כשזה בוצע, מגיעה התראה.`
-      : "מעבירים משימה לבן או לבת הזוג, והנודניק מציק שם עד שזה נעשה. כשזה בוצע, מגיעה התראה.")));
   if (!isDemo) {
     sections.push(h("section", { class: "section" },
       h("h3", { class: "list-header" }, "קיצור דרך באייפון"),
@@ -1542,14 +1620,19 @@ function looksLikeChat(text) {
   if (names.length * 2 >= lines.length && new Set(names).size >= 2) return true;
   return lines.length >= 15 && text.length >= 500;
 }
-function openCompose({ focus = false } = {}) {
+function openCompose({ focus = false, text = "" } = {}) {
   // A note is still on the pad only when the app was closed while writing it (iPhone does that in the background).
   if (!C) C = { ...freshCompose(), text: savedDraft() };
   else if (C.phase === "saving") C = freshCompose();
   if (C.phase === "listening" || C.phase === "starting") C.phase = "input";
+  if (text && C.phase === "input" && !C.text.trim()) C.text = text; // a start, e.g. the day picked in the calendar
   renderCompose();
   openSheet($("#sheet-compose"));
-  if (focus && C.phase === "input") $("#compose-text")?.focus({ preventScroll: true });
+  if (focus && C.phase === "input") {
+    const ta = $("#compose-text");
+    ta?.focus({ preventScroll: true });
+    ta?.setSelectionRange(ta.value.length, ta.value.length); // write on after the day
+  }
 }
 /**
  * The dock's mic: the pad opens already listening, in the same tap (iOS needs the gesture),
@@ -1635,15 +1718,26 @@ function renderCompose() {
         ? ["Claude קורא את השיחה…", "מוציא ממנה את כל המשימות. בשיחה ארוכה זה לוקח עד דקה"]
         : ["Claude קורא…", "מפצל לפתקים, מבין מתי ובוחר מגירה"],
     }[C.phase];
+    // Once something is written, the next step sits right under it, above the keyboard:
+    // "לסדר" (and a small mic to add more by voice). Until then, the big mic and examples.
+    const small = h("button", {
+      class: "mic mic-small", "aria-label": "להוסיף בהקלטה", disabled: busy, onclick: toggleMic,
+    }, icon("mic"));
+    const go = h("button", {
+      class: "btn btn-prominent btn-large compose-go-btn", disabled: busy,
+      onmousedown: (e) => e.preventDefault(), // the keyboard stays up until the tap lands
+      onclick: submitCompose,
+    }, icon("sparkles"), S.config?.ai === false ? "המשך" : "לסדר עם Claude");
     body.append(
       h("div", { class: "pad" }, h("div", { class: "pad-bind", "aria-hidden": "true" }), ta),
+      h("div", { class: "compose-go" }, go, small),
       h("div", { class: "rec" }, mic,
         h("div", { class: "mic-status", id: "mic-status" }, h("strong", { class: "hand" }, status[0]), h("span", {}, status[1]))));
-    if (C.phase === "input" && !C.text.trim() && !C.voiceNote) {
+    if (C.phase === "input" && !C.voiceNote) {
       body.append(
-        h("p", { class: "hint" }, "אפשר כמה דברים ביחד, עם זמן או בלי, וגם להדביק שיחה שלמה מוואטסאפ. Claude יפצל לפתקים, יבין מתי וימיין למגירות.",
+        h("p", { class: "hint compose-idle" }, "אפשר כמה דברים ביחד, עם זמן או בלי, וגם להדביק שיחה שלמה מוואטסאפ. Claude יפצל לפתקים, יבין מתי וימיין למגירות.",
           S.partner ? ` ״תזכיר ${toP()}…״ עובר ישר ${toP()}, ובשיחה Claude מחלק לפי מי שהתחייב.` : ""),
-        h("div", { class: "examples" }, EXAMPLES.map((ex) =>
+        h("div", { class: "examples compose-idle" }, EXAMPLES.map((ex) =>
           h("button", { class: "chip", onclick: () => { C.text = ex; renderCompose(); $("#compose-text")?.focus(); } }, ex))));
     }
   } else {
@@ -1660,6 +1754,10 @@ function renderCompose() {
         : (n > 1 ? `Claude פיצל ל־${n} פתקים` : "Claude סידר את הפתק")) : null,
       n ? h("div", { class: "proposals" }, C.items.map((it, i) => proposalRow(it, i))) : null,
       h("p", { class: "ai-note" }, C.aiNote || "אפשר לשנות הכל לפני השמירה"),
+      // The same as ✓ up top, where the thumb is after going over the notes.
+      h("button", { class: "btn btn-prominent btn-large compose-save", id: "compose-save", onclick: submitCompose },
+        C.phase === "saving" ? h("span", { class: "spinner" }) : icon("check"),
+        !n ? (C.actions.length === 1 ? "לעדכן" : "לעדכן הכל") : n === 1 ? "לשמור את הפתק" : `לשמור ${n} פתקים`),
     ].filter(Boolean));
   }
   fillSheet(d, reviewing ? "review" : C.phase, head, body);
@@ -1674,6 +1772,10 @@ function syncComposeDone() {
     ? C.items.some((it) => it.title.trim()) || C.actions.length > 0
     : C.text.trim().length > 0;
   btn.disabled = busy || !ok;
+  const save = $("#compose-save");
+  if (save) save.disabled = busy || !ok;
+  // With text on the pad, "לסדר" takes the big mic's place (see renderCompose).
+  $("#sheet-compose .sheet-body")?.classList.toggle("has-text", C.phase === "input" && C.text.trim().length > 0);
 }
 
 function proposalRow(it, i) {
@@ -1710,7 +1812,7 @@ function proposalRow(it, i) {
   });
   const repChip = it.repeat
     ? h("label", { class: "chip" }, icon("repeat"), h("span", {}, repeatText(it.repeat)), repSel)
-    : h("label", { class: "chip ghost", title: "חזרה" }, icon("repeat"), repSel);
+    : h("label", { class: "chip ghost" }, icon("repeat"), h("span", {}, "חזרה"), repSel);
 
   // A place instead of a time: fires when the iPhone automation reports it.
   const placeSel = h("select", { class: "overlay-input", "aria-label": "לפי מקום" },
@@ -1722,7 +1824,7 @@ function proposalRow(it, i) {
   });
   const placeChip = it.place
     ? h("label", { class: "chip accent" }, icon("pin"), h("span", {}, placeText(it.place)), placeSel)
-    : h("label", { class: "chip ghost", title: "לפי מקום" }, icon("pin"), placeSel);
+    : h("label", { class: "chip ghost" }, icon("pin"), h("span", {}, "מקום"), placeSel);
 
   const catOptions = [
     ...(it.new_category ? [["new", `✨ ${it.new_category.emoji || ""} ${it.new_category.name} (מגירה חדשה)`]] : []),
@@ -2145,16 +2247,16 @@ function renderDetail() {
     const nagged = r.who === "partner" && isMine(r) ? `הזכרתי ${toP()}` : "נדנדתי";
     const nagInfo = [
       r.nag_count ? `${nagged} ${r.nag_count === 1 ? "פעם אחת" : `${r.nag_count} פעמים`}` : null,
-      next && next > now ? `ההצקה הבאה ${formatDue(r.next_nag_at, now)}` : null,
+      // the next nag, unless it's just the note's own time (shown right above)
+      next && next > now && !(r.due_at && Math.abs(next - new Date(r.due_at)) < 60_000)
+        ? `ההצקה הבאה ${formatDue(r.next_nag_at, now)}` : null,
     ].filter(Boolean).join(" · ");
     const snoozeBtn = h("button", { class: "btn btn-tinted" }, icon("clock"), "אחר כך");
     snoozeBtn.addEventListener("click", () => snoozeMenu(snoozeBtn, r.id, () => saveDetail({ quiet: true })));
     const rc = catById(r.category_id);
     hero = h("div", { class: `hero tone-${overdue ? "yellow" : theirs ? "pink" : toneOf(rc)}` },
       rc || whose ? h("div", { class: "hero-cat" }, rc ? catTag(rc) : null, rc && whose ? " · " : null, whose) : null,
-      h("div", { class: `hero-status hand ${overdue ? "" : "ok"}` },
-        overdue ? `באיחור של ${formatAgo(r.due_at, now)}` : r.due_at ? formatDue(r.due_at, now)
-          : waitsForPlace(r) ? placeText(r.place) : "בלי מועד"),
+      heroWhen(r, now),
       r.repeat ? h("div", { class: "hero-nag hand" }, icon("repeat"), " ", repeatText(r.repeat)) : null,
       nagInfo ? h("div", { class: "hero-nag hand" }, nagInfo) : null,
       r.progress ? h("div", { class: "progress-last" }, icon("pencil"), h("span", {}, r.progress),
@@ -2168,8 +2270,9 @@ function renderDetail() {
 
   const title = growing(h("textarea", { class: "title-input hand", value: D.title, "aria-label": "כותרת", maxLength: 300 }), { oneLine: true });
   title.addEventListener("input", () => { D.title = title.value; });
-  const notes = growing(h("textarea", { class: "notes-input", value: D.notes, placeholder: "הערות", "aria-label": "הערות", rows: 2 }));
+  const notes = growing(h("textarea", { class: "notes-input", value: D.notes, placeholder: "הערות", "aria-label": "הערות", rows: 1 }));
   notes.addEventListener("input", () => { D.notes = notes.value; });
+  const notesRow = h("div", { class: "row notes-row" }, notes);
   hero.insertBefore(h("div", { class: "hero-title" }, title), hero.querySelector(".hero-status"));
 
   const hasDue = Boolean(D.due_at);
@@ -2191,8 +2294,9 @@ function renderDetail() {
   const created = r.created_at ? `נוצר ${formatDue(r.created_at, now)}` : "";
   const body = h("div", { class: "sheet-body" },
     hero,
-    subtasksSection(r),
-    h("section", { class: "section" }, h("div", { class: "list" }, listRow(notes))),
+    // A list is what the note is about, so it comes first; otherwise the notes, with a row to start a list.
+    D.subtasks.length ? subtasksSection(r) : subtasksSection(r, [notesRow]),
+    D.subtasks.length ? h("section", { class: "section" }, h("div", { class: "list" }, notesRow)) : null,
     h("section", { class: "section" },
       h("div", { class: "list" },
         switchRow("תזכורת בזמן", hasDue, (on) => {
@@ -2238,6 +2342,35 @@ function renderDetail() {
   fillSheet(d, D.id, head, body);
 }
 
+/**
+ * When the note is due, on the note itself: a tap opens the date and time wheels right
+ * there, so the most common change doesn't need a scroll down to "מתי".
+ */
+function heroWhen(r, now) {
+  const changed = (D.due_at || null) !== (r.due_at || null);
+  const due = changed ? D.due_at : r.due_at;
+  const late = !changed && isOverdue(r, now);
+  const place = D.place || (!changed && waitsForPlace(r) ? r.place : null);
+  const text = h("span", {}, late ? `באיחור של ${formatAgo(r.due_at, now)}` : due ? formatDue(due, now)
+    : place ? placeText(place) : "בלי מועד");
+  const label = h("label", { class: `hero-status hand hero-when ${late ? "" : "ok"}` }, text,
+    h("span", { class: "hero-when-edit", "aria-hidden": "true" }, icon(due ? "pencil" : "plus")));
+  label.append(pickerInput({ type: "datetime-local", "aria-label": due ? "לשנות את המועד" : "להוסיף מועד",
+    value: due ? toLocalInput(new Date(due)) : "" }, {
+    onPick: (v) => {
+      if (!v || !D) return false;
+      D.due_at = new Date(v).toISOString();
+      D.place = null; // a time replaces a place
+      const key = repeatKey(D.repeat);
+      if (key && key !== "custom") D.repeat = repeatFromKey(key);
+      text.textContent = formatDue(D.due_at);
+      label.classList.add("ok");
+    },
+    onDone: () => D && renderDetail(),
+  }));
+  return label;
+}
+
 // ============================================================ a note's list (subtasks)
 // "רשימת אריזה", "קניות לשבת": items ticked off one by one. A tick is saved at once
 // (and the last one closes the note, like "בוצע"); text, new and removed items are
@@ -2276,8 +2409,8 @@ function subtaskRow(r, item) {
   return row;
 }
 
-function subtasksSection(r) {
-  const list = h("div", { class: "list sub-list" });
+function subtasksSection(r, lead = []) {
+  const list = h("div", { class: "list sub-list" }, lead);
   for (const item of D.subtasks) list.append(subtaskRow(r, item));
   const add = h("input", {
     class: "sub-add", type: "text", maxLength: 200, enterkeyhint: "enter", "aria-label": "פריט חדש ברשימה",
@@ -2604,6 +2737,7 @@ function renderOrganize() {
 
 // ============================================================ category editor
 let E = null;
+const CAT_EMOJIS = ["🛒", "🏠", "💼", "💛", "👶", "🚗", "💳", "🩺", "🎁", "✈️", "📚", "🧹", "🐶", "🔧", "🎉", "📌"];
 function openCategoryEditor(c) {
   E = { id: c?.id || null, name: c?.name || "", emoji: c?.emoji || "📌", color: c?.color || "blue" };
   renderCategoryEditor();
@@ -2614,8 +2748,18 @@ function renderCategoryEditor() {
   const save = h("button", { class: "circle-btn primary", "aria-label": "שמירה", disabled: !E.name.trim(), onclick: saveCategory }, icon("check"));
   const name = h("input", { class: "title-input", value: E.name, placeholder: "שם המגירה", "aria-label": "שם", maxLength: 40 });
   name.addEventListener("input", () => { E.name = name.value; save.disabled = !E.name.trim(); });
-  const emoji = h("input", { class: "emoji-input", value: E.emoji, "aria-label": "סמל", maxLength: 16 }); // a family or flag emoji is up to 11 code units
-  emoji.addEventListener("input", () => { E.emoji = emoji.value.trim(); d.querySelector(".cat-preview .cat-badge").textContent = E.emoji || "📌"; });
+  const emoji = h("input", { class: "emoji-input", value: E.emoji, "aria-label": "סמל אחר", maxLength: 16 }); // a family or flag emoji is up to 11 code units
+  const syncEmoji = () => {
+    d.querySelector(".cat-preview .cat-badge").textContent = E.emoji || "📌";
+    for (const b of d.querySelectorAll(".emoji-pick")) b.setAttribute("aria-checked", String(b.textContent === E.emoji));
+  };
+  emoji.addEventListener("input", () => { E.emoji = emoji.value.trim(); syncEmoji(); });
+  // The usual ones a tap away: on iPhone an emoji means switching keyboards.
+  const picks = h("div", { class: "emoji-picks", role: "radiogroup", "aria-label": "סמל" },
+    CAT_EMOJIS.map((em) => h("button", {
+      class: "emoji-pick", role: "radio", "aria-checked": String(em === E.emoji),
+      onclick: () => { E.emoji = em; emoji.value = em; syncEmoji(); },
+    }, em)));
   d.replaceChildren(
     h("div", { class: "sheet-head" },
       h("div", { class: "sheet-grabber" }),
@@ -2625,9 +2769,11 @@ function renderCategoryEditor() {
         save)),
     h("div", { class: "sheet-body" },
       h("div", { class: "cat-preview" }, h("span", { class: "cat-badge", style: { "--c": `var(--c-${E.color})` } }, E.emoji || "📌")),
-      h("section", { class: "section" }, h("div", { class: "list" },
-        listRow(name),
-        h("label", { class: "row" }, h("span", { class: "row-title" }, "סמל (אימוג׳י)"), emoji))),
+      h("section", { class: "section" }, h("div", { class: "list" }, listRow(name))),
+      h("section", { class: "section" },
+        h("h3", { class: "list-header" }, "סמל"),
+        h("div", { class: "list" }, picks,
+          h("label", { class: "row" }, h("span", { class: "row-title" }, "או אימוג׳י אחר"), emoji))),
       h("section", { class: "section" },
         h("h3", { class: "list-header" }, "צבע"),
         h("div", { class: "list" }, h("div", { class: "swatches", role: "radiogroup", "aria-label": "צבע" },
@@ -3032,23 +3178,25 @@ function renderTriage() {
   const plan = T.mode === "plan";
   const items = T.ids.map((id) => S.reminders.find((x) => x.id === id)).filter((r) => r && !r.done_at);
   const slot = todaySlot(now);
-  const chip = (label, iconName, run, cls = "", aria = null) =>
-    h("button", { class: `chip ${cls}`, onclick: run, "aria-label": aria }, iconName ? icon(iconName) : null, label ? h("span", {}, label) : null);
+  // One row of equal buttons under each note (icon over a word), like a little toolbar.
+  const choice = (label, iconName, run, cls = "", aria = null) =>
+    h("button", { class: `tri-btn ${cls}`, onclick: run, "aria-label": aria }, icon(iconName), h("span", {}, label));
   const rows = items.map((r) => {
     const row = h("div", { class: "triage-row" });
     const act = (a) => () => triageAct(r, a, row);
     const late = isOverdue(r, now);
     const when = r.due_at ? (late ? `באיחור של ${formatAgo(r.due_at, now)}` : formatDue(r.due_at, now)) : "בלי מועד";
     row.append(
-      h("button", { class: "triage-title", onclick: () => { closeTriage(); openDetail(r.id); } },
-        h("span", { class: "hand" }, r.title),
-        h("span", { class: `triage-when ${late ? "late" : ""}` }, when, r.repeat ? ` · ${repeatText(r.repeat)}` : "")),
-      h("div", { class: "proposal-chips" },
-        chip("בוצע", "check", act("done"), "done"),
-        plan && slot ? chip(`היום ${formatTime(slot)}`, "clock", act("today")) : null,
-        r.repeat ? chip("לדלג לפעם הבאה", "repeat", act("skip")) : chip("מחר", "sun", act("tomorrow")),
-        r.repeat ? null : chip("עוד שבוע", "calendar", act("week")),
-        isMine(r) ? chip("", "trash", act("delete"), "icon-only danger", `למחוק: ${r.title}`) : null));
+      h("div", { class: "triage-top" },
+        h("button", { class: "triage-title", onclick: () => { closeTriage(); openDetail(r.id); } },
+          h("span", { class: "hand" }, r.title),
+          h("span", { class: `triage-when ${late ? "late" : ""}` }, when, r.repeat ? ` · ${repeatText(r.repeat)}` : "")),
+        isMine(r) ? h("button", { class: "triage-del", onclick: act("delete"), "aria-label": `למחוק: ${r.title}` }, icon("trash")) : null),
+      h("div", { class: "triage-actions" },
+        choice("בוצע", "check", act("done"), "done"),
+        plan && slot ? choice(`היום ${formatTime(slot)}`, "clock", act("today")) : null,
+        r.repeat ? choice("לדלג לפעם הבאה", "repeat", act("skip")) : choice("מחר", "sun", act("tomorrow")),
+        r.repeat ? null : choice("עוד שבוע", "calendar", act("week"))));
     return row;
   });
   const body = h("div", { class: "sheet-body" });
@@ -3765,3 +3913,11 @@ async function boot() {
 }
 
 boot();
+
+// The demo (?demo) lets a test reach every screen and sheet (Playwright screenshots, see README).
+if (isDemo) {
+  window.nudnikDemo = {
+    S, render, showView, navigate, openDetail, openProgress, openTriage, startOrganize, openCategoryEditor,
+    openPartnerSheet, openShareSheet, openKeySheet, openJoinSheet, openUsageSheet, openCompose,
+  };
+}
