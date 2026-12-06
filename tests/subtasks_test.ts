@@ -132,6 +132,26 @@ await sql`update nudnik.reminders set next_nag_at = now() - interval '1 minute',
 const [row]: any[] = await sql`select id, nag_count, nag_lines, notes, progress, subtasks from nudnik.reminders where id = ${r.id}`;
 check(nagBody(row).includes("📋 נשארו 1 מתוך 4: משקפי שמש"), "the nag lists what's left", nagBody(row));
 
+// A repeating list left half done: when its next time comes and it rolls on, the list starts
+// over too. Yesterday's ticks are not today's ("כדורים של הבוקר": one taken yesterday, not today).
+const pills = (await api("/reminders", "POST", {
+  items: [{ title: "כדורים של הבוקר", due_at: days(-3), repeat: { freq: "daily", every: 1 }, subtasks: ["ויטמין D", "אומגה 3", "ברזל"] }],
+})).data.reminders[0];
+await api(`/reminders/${pills.id}`, "PATCH", { check: { id: pills.subtasks[0].id, done: true } });
+const [missed]: any[] = await sql`select due_at, subtasks from nudnik.reminders where id = ${pills.id}`;
+check(missed.subtasks[0].done, "before: one item ticked on a time that was missed", missed.subtasks);
+await runTick(sql as any);
+const [rolled]: any[] = await sql`select due_at, nag_count, subtasks, done_at from nudnik.reminders where id = ${pills.id}`;
+check(rolled.due_at > missed.due_at && !rolled.done_at, "the missed time rolls on", [missed.due_at, rolled.due_at]);
+check(rolled.subtasks.length === 3 && rolled.subtasks.every((x: any) => !x.done),
+  "…and its list starts over, all unticked", rolled.subtasks);
+check(JSON.stringify(rolled.subtasks.map((x: any) => [x.id, x.text])) === JSON.stringify(pills.subtasks.map((x: any) => [x.id, x.text])),
+  "…with the same items, in order", rolled.subtasks);
+check(nagBody({ ...rolled, id: pills.id, nag_count: 0, notes: null }).includes("📋 3 פריטים: ויטמין D, אומגה 3, ברזל"),
+  "its notification lists all of them again", nagBody({ ...rolled, id: pills.id, nag_count: 0, notes: null }));
+const [packing]: any[] = await sql`select subtasks from nudnik.reminders where id = ${r.id}`;
+check(packing.subtasks.filter((x: any) => x.done).length === 3, "a list that doesn't repeat keeps its ticks through a tick", packing.subtasks);
+
 await sql`delete from nudnik.users`;
 if (signupBefore) await sql`update nudnik.config set value = ${signupBefore.value} where key = 'signup_mode'`;
 else await sql`delete from nudnik.config where key = 'signup_mode'`;
