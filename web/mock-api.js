@@ -1,6 +1,6 @@
 // Demo backend: same interface as the real API, stored in localStorage.
 // Used when no server is configured (e.g. a design preview).
-import { heuristicCommands, heuristicOrganize, heuristicParse, heuristicProgress } from "./parse-heuristic.js";
+import { heuristicAsk, heuristicCommands, heuristicOrganize, heuristicParse, heuristicProgress, heuristicSteps } from "./parse-heuristic.js";
 import { leadTime, nowLocal, toLocalInput } from "./ui.js";
 
 const STORE = "nudnik.demo";
@@ -18,8 +18,10 @@ const DEFAULT_SETTINGS = {
   wrap: { enabled: true, at: "21:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
+  voice: "classic",
 };
 const NESTED = ["quiet", "summary", "wrap", "shabbat", "heads_up"];
+const NEXT_STEP = "הצעד הבא: ";
 
 // Repeating reminders, roughly: the server keeps the real rule (repeat.ts).
 const DAY_NAMES = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
@@ -69,7 +71,7 @@ function seed() {
   const r = (title, catIdx, due, extra = {}) => ({
     id: uuid(), title, notes: null, category_id: catIdx === null ? null : cats[catIdx].id, due_at: due,
     priority: "normal", nag_every_min: 10, nag_count: 0, last_nagged_at: null,
-    next_nag_at: due, done_at: null, source: "text", created_at: at(-600), nag_lines: [], subtasks: [], ...extra,
+    next_nag_at: due, done_at: null, source: "text", created_at: at(-600), nag_lines: [], subtasks: [], postponed: 0, ...extra,
   });
   return {
     settings: DEFAULT_SETTINGS,
@@ -87,7 +89,10 @@ function seed() {
           .map((x, i) => ({ ...x, done: i < 2 })),
       }),
       r("להחליף פילטר במזגן", null, null),
+      // Put off three times: the note offers "תקוע?".
+      r("לסדר את המחסן", null, at(-15), { nag_count: 1, last_nagged_at: at(-5), next_nag_at: at(5), postponed: 3 }),
       r("לאסוף כביסה מהמכבסה", null, at(-300), { done_at: at(-200), next_nag_at: null }),
+      r("לשלם ארנונה", null, at(-60 * 24 * 33), { done_at: at(-60 * 24 * 32), next_nag_at: null, notes: "דרך האתר של העירייה" }),
     ],
   };
 }
@@ -150,7 +155,7 @@ export class MockApi {
         nag_every_min: it.nag_every_min ?? this.db.settings.nag_every_min, nag_count: 0, last_nagged_at: null,
         next_nag_at: it.done_at ? null : due, done_at: it.done_at ?? null,
         source: it.source || "text", created_at: new Date().toISOString(), nag_lines: it.nag_lines || [],
-        subtasks: demoList(it.subtasks),
+        subtasks: demoList(it.subtasks), postponed: 0,
       };
       this.db.reminders.push(r);
       out.push(r);
@@ -158,10 +163,11 @@ export class MockApi {
     this.save();
     return copy({ reminders: out, categories: this.cats() });
   }
-  async updateReminder(id, patch) {
+  async updateReminder(id, patch, { putOff = true } = {}) {
     const r = this.db.reminders.find((x) => x.id === id);
     if (!r) throw new Error("not found");
     const now = new Date();
+    const wasDue = r.due_at, wasDone = r.done_at;
     for (const k of ["title", "notes", "priority", "nag_every_min", "category_id"]) if (patch[k] !== undefined) r[k] = patch[k];
     if (patch.new_category) r.category_id = this.ensureCat(patch.new_category);
     let next, removed;
@@ -173,6 +179,11 @@ export class MockApi {
         item.done = patch.check.done !== false;
         if (item.done && r.subtasks.every((x) => x.done) && !r.done_at && patch.done === undefined) patch = { ...patch, done: true };
       }
+    }
+    // After "תקוע?", the next step follows the ticks.
+    if ((patch.subtasks !== undefined || patch.check) && r.progress?.startsWith(NEXT_STEP)) {
+      const next = (r.subtasks || []).find((x) => !x.done);
+      r.progress = next ? NEXT_STEP + next.text : null;
     }
     if (patch.due_at !== undefined) {
       r.due_at = patch.due_at; r.next_nag_at = patch.due_at; r.nag_count = 0;
@@ -222,8 +233,59 @@ export class MockApi {
       r.next_nag_at = until;
       if (!r.due_at || new Date(until) > new Date(r.due_at)) Object.assign(r, { due_at: until, nag_count: 0 });
     }
+    // Like the server: put off once more when its time moved later.
+    if (putOff && !wasDone && !r.done_at && r.due_at && (!wasDue || new Date(r.due_at) > new Date(wasDue))
+      && (patch.due_at !== undefined || patch.snooze_min || patch.snooze_until)) r.postponed = (r.postponed || 0) + 1;
     this.save();
     return copy({ reminder: r, next, removed, categories: this.cats() });
+  }
+  /** "תקוע?": steps by rough rules instead of Claude, into the list; the first one in half an hour. */
+  async steps(id) {
+    await wait(1100);
+    const r = this.db.reminders.find((x) => x.id === id);
+    if (!r) throw new Error("not found");
+    const items = r.subtasks || [];
+    const steps = heuristicSteps({ title: r.title, open_items: items.filter((x) => !x.done).map((x) => x.text) });
+    const at = items.findIndex((x) => !x.done);
+    const list = at < 0 ? [...items, ...steps] : [...items.slice(0, at), ...steps, ...items.slice(at + 1)];
+    const first = new Date(Date.now() + 30 * 60000).toISOString();
+    r.progress = NEXT_STEP;
+    r.progress_at = new Date().toISOString();
+    r.postponed = 0;
+    const patch = { subtasks: list };
+    if (!r.place && (!r.due_at || new Date(r.due_at) > new Date(first))) Object.assign(patch, r.repeat ? { snooze_until: first } : { due_at: first });
+    const res = await this.updateReminder(id, patch, { putOff: false });
+    return { ...res, steps, next_at: res.reminder.next_nag_at || res.reminder.due_at };
+  }
+  /** Like the server's search: every word in the title, notes or list. */
+  async search(q) {
+    await wait(150);
+    const words = (q.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((w) => w.length >= 2);
+    if (!words.length) return { reminders: [] };
+    const text = (r) => `${r.title} ${r.notes || ""} ${(r.subtasks || []).map((x) => x.text).join(" ")}`.toLowerCase();
+    return copy({ reminders: this.db.reminders.filter((r) => words.every((w) => text(r).includes(w))) });
+  }
+  /** A question, read by rough rules (the server asks Claude). */
+  async ask(text) {
+    await wait(1000);
+    const local = (iso) => (iso ? toLocalInput(new Date(iso)) : null);
+    const open = this.db.reminders.filter((r) => !r.done_at);
+    const done = this.db.reminders.filter((r) => r.done_at).sort((a, b) => b.done_at.localeCompare(a.done_at));
+    const handles = [
+      ...open.map((r, i) => ({ handle: `r${i + 1}`, id: r.id, title: r.title, due_local: local(r.due_at), done_local: null })),
+      ...done.map((r, i) => ({ handle: `d${i + 1}`, id: r.id, title: r.title, due_local: local(r.due_at), done_local: local(r.done_at) })),
+    ];
+    const out = heuristicAsk(text, handles, nowLocal());
+    const byHandle = new Map(handles.map((x) => [x.handle, x.id]));
+    const find = (id) => this.db.reminders.find((r) => r.id === id);
+    return copy({
+      answer: out.answer,
+      reminders: out.refs.map((h) => find(byHandle.get(h))).filter(Boolean),
+      actions: out.actions.map((a) => ({
+        reminder_id: byHandle.get(a.reminder), action: a.action, title: find(byHandle.get(a.reminder))?.title || "",
+        due_at: a.due_local ? new Date(a.due_local).toISOString() : null,
+      })).filter((a) => a.reminder_id),
+    });
   }
   /** "מה התקדם?": like the server, but read by rough rules instead of Claude. */
   async progress(id, text) {
@@ -239,7 +301,7 @@ export class MockApi {
     r.progress_at = now.toISOString();
     const patch = out.done ? { done: true } : !next ? {}
       : r.repeat ? { snooze_until: next.toISOString() } : { due_at: next.toISOString() };
-    const res = await this.updateReminder(id, patch);
+    const res = await this.updateReminder(id, patch, { putOff: false });
     const at = out.done ? null : res.reminder.next_nag_at || res.reminder.due_at;
     return { ...res, done: out.done, status: out.status, next_at: at, kept: !out.done && !next };
   }

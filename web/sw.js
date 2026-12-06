@@ -1,8 +1,8 @@
 // נודניק service worker: offline shell, push notifications, app badge.
-const VERSION = "nudnik-v30";
+const VERSION = "nudnik-v31";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./theme.js", "./config.js", "./app.js", "./ui.js", "./api.js",
-  "./mock-api.js", "./parse-heuristic.js", "./voice.js", "./push.js",
+  "./mock-api.js", "./parse-heuristic.js", "./voice.js", "./push.js", "./outbox.js",
   "./manifest.webmanifest", "./icons/icon-192.png", "./icons/apple-touch-icon.png",
   "./fonts/assistant-hebrew.woff2", "./fonts/assistant-latin.woff2", "./fonts/frankruhl-hebrew.woff2",
   "./fonts/frankruhl-latin.woff2", "./fonts/gveretlevin-hebrew.woff2", "./fonts/gveretlevin-latin.woff2",

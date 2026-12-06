@@ -52,6 +52,8 @@ const ICONS = {
   pencil: S(`<path d="M15.5 4.5l4 4L9 19H5v-4z" stroke-width="2"/><path d="M13.5 6.5l4 4" stroke-width="2"/>`),
   eye: S(`<path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" stroke-width="2"/><circle cx="12" cy="12" r="2.8" fill="currentColor" stroke="none"/>`),
   chevron: S(`<path d="M14.5 5.5L8 12l6.5 6.5" stroke-width="2.4"/>`),
+  cloudOff: S(`<path d="M7.4 18.6h9.4a3.8 3.8 0 0 0 .9-7.5 5.5 5.5 0 0 0-10.5-1.3 4.4 4.4 0 0 0 .2 8.8z" stroke-width="2"/><path d="M4.5 4.5l15 15" stroke-width="2.2"/>`),
+  search: S(`<circle cx="10.5" cy="10.5" r="6.3" stroke-width="2.3"/><path d="M15.3 15.3l4.7 4.7" stroke-width="2.5"/>`),
   copy: S(`<rect x="8.5" y="8.5" width="11" height="11" rx="2.5" stroke-width="2"/><path d="M15.5 8.5V6.6c0-1.2-.9-2.1-2.1-2.1H6.6c-1.2 0-2.1.9-2.1 2.1v6.8c0 1.2.9 2.1 2.1 2.1h1.9" stroke-width="2"/>`),
   link: S(`<path d="M10.2 13.8a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.2 1.2M13.8 10.2a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2" stroke-width="2"/>`),
   moon: S(`<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="currentColor" stroke="none"/>`),

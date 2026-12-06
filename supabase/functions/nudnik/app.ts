@@ -22,6 +22,9 @@
 //   DELETE /partner              unlink: every shared reminder goes back to whoever made it
 //   POST /place                  iPhone Shortcuts automation: arrived at / left a place (fires waiting reminders)
 //   POST /keychain               no-op target of the "save the personal code" form (iCloud Keychain)
+//   POST /reminders/:id/steps    "תקוע?": Claude breaks a reminder put off again and again into small steps
+//   GET  /search?q=              every reminder whose title, notes or list has the words, done ones too (no Claude)
+//   POST /ask                    a question about the reminders ("מה יש לי מחר?"): an answer, and changes to confirm
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, sameSecret, type Sql } from "./db.ts";
 import {
@@ -29,7 +32,8 @@ import {
   type ImageType, isAssignee, isEffort, isLead, type Lead, leadLocal, leadsThatFit,
   looksLikeCommand, type Meter, MODEL, NAG_CHOICES, noteForModel, type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT,
   type ParsedReminder, parseNote, PARSE_THINKING, type PartnerNames, type OrganizePlan, type Place, PLACES, priceCard,
-  PROGRESS_EFFORT, readCommands, readProgress, remindersMentioned, type SharedImage,
+  PROGRESS_EFFORT, readCommands, readProgress, remindersMentioned, type SharedImage, breakSteps, askNudnik, type AskReminder,
+  STEPS_EFFORT, ASK_EFFORT,
 } from "./ai.ts";
 import { type HeadsUpItem, planHeadsUps } from "./headsup.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
@@ -120,6 +124,7 @@ interface Settings {
   wrap: { enabled: boolean; at: string }; // evening wrap-up: what's left of today
   shabbat: { enabled: boolean; city: string }; // hold notifications from candle lighting to havdalah
   heads_up: { enabled: boolean }; // early heads-ups (rules in headsup.ts)
+  voice: string; // how the nags sound (VOICES): classic, gentle, friend, savta, coach
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -129,6 +134,7 @@ const DEFAULT_SETTINGS: Settings = {
   wrap: { enabled: true, at: "21:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
+  voice: "classic",
 };
 
 function mergeSettings(raw: unknown): Settings {
@@ -155,6 +161,7 @@ function mergeSettings(raw: unknown): Settings {
     heads_up: {
       enabled: typeof s.heads_up?.enabled === "boolean" ? s.heads_up.enabled : DEFAULT_SETTINGS.heads_up.enabled,
     },
+    voice: typeof s.voice === "string" && Object.hasOwn(VOICES, s.voice) ? s.voice : DEFAULT_SETTINGS.voice,
   };
 }
 
@@ -219,7 +226,8 @@ const REMINDER_COLS = (sql: Sql, viewer: string) =>
       user_id = ${viewer} as mine,
       case when together then 'both' when coalesce(assignee_id, user_id) = ${viewer} then 'me' else 'partner' end as who,
       case when done_by is null then null when done_by = ${viewer} then 'me' else 'partner' end as done_by,
-      repeat, place, place_fired_at, heads_up_at, heads_up_lead, heads_up_note, heads_up_state, progress, progress_at, subtasks`;
+      repeat, place, place_fired_at, heads_up_at, heads_up_lead, heads_up_note, heads_up_state, progress, progress_at, subtasks,
+      postponed`;
 
 /** Reminders `viewer` sees: the ones they made, and the ones their partner handed them or made for both. */
 const VISIBLE_TO = (sql: Sql, viewer: string) => sql`(user_id = ${viewer} or assignee_id = ${viewer})`;
@@ -267,7 +275,7 @@ async function countAiCall(sql: Sql, user: User) {
 // ---------------------------------------------------------------- tokens used
 
 /** What Claude was asked to do, as Settings groups the tokens. */
-const AI_KINDS = ["note", "chat", "command", "organize", "heads_up", "progress", "check"] as const;
+const AI_KINDS = ["note", "chat", "command", "organize", "heads_up", "progress", "steps", "ask", "check"] as const;
 type AiKind = typeof AI_KINDS[number];
 
 /** Writes the tokens of each call to Claude to nudnik.ai_usage. userId null: a prompt test (/ai-check). */
@@ -749,8 +757,13 @@ async function routeUpdateReminder(sql: Sql, req: Request, user: User, id: strin
 }
 
 /** Edit, complete, undo, snooze, skip, hand over or move one reminder. */
-async function updateReminder(sql: Sql, user: User, id: string, b: Record<string, any>) {
+/**
+ * `putOff`: a later time counts as putting it off ("תקוע?" from the third time). Not
+ * when the time came from a progress update or from breaking it into steps.
+ */
+async function updateReminder(sql: Sql, user: User, id: string, b: Record<string, any>, { putOff = true } = {}) {
   b = { ...b };
+  let movedLater = false; // moved later: put off once more
   let nextOne: any = null; // a repeating reminder marked done: its next time
   let removedId: string | null = null; // undone: the next time that was taken back
   // The partner it was handed to may edit, close, snooze or hand it back; only its owner deletes it or files it.
@@ -783,12 +796,20 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       if (item.done && items.every((x) => x.done) && !cur.done_at && b.done === undefined) b.done = true;
     }
   }
-  if (list) set.subtasks = sql.json(list as any);
+  if (list) {
+    set.subtasks = sql.json(list as any);
+    // After "תקוע?", the notifications say which step is next: that moves on with the ticks.
+    if (typeof cur.progress === "string" && cur.progress.startsWith(NEXT_STEP)) {
+      const next = list.find((x) => !x.done);
+      set.progress = next ? `${NEXT_STEP}${next.text}`.slice(0, 200) : null;
+    }
+  }
 
   const now = new Date();
   const curRepeat = asRepeat(cur.repeat);
   if (b.due_at !== undefined) {
     const due = isoOrNull(b.due_at, "due_at");
+    if (due && cur.due_at && due > new Date(cur.due_at)) movedLater = true;
     set.due_at = due;
     set.next_nag_at = due;
     set.nag_count = 0;
@@ -901,9 +922,11 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
       if (!due || until > new Date(due)) {
         Object.assign(set, { due_at: until, nag_count: 0, last_nagged_at: null });
+        movedLater = true;
       }
     }
   }
+  if (movedLater && putOff && !cur.done_at && set.done_at === undefined) set.postponed = (cur.postponed ?? 0) + 1;
   // Handing it over (or back): the new doer starts from the first notification.
   let handedTo: string | null = null;
   if (isAssignee(b.who)) {
@@ -1045,10 +1068,127 @@ async function progressUpdate(sql: Sql, user: User, id: string, text: string) {
     : !next ? {}
     : repeat ? { snooze_until: next.toISOString() }
     : { due_at: next.toISOString() };
-  const res = await updateReminder(sql, user, id, patch);
+  const res = await updateReminder(sql, user, id, patch, { putOff: false });
   const r = res.reminder;
   const at = out.done ? null : (r.next_nag_at ?? r.due_at) as Date | null;
   return { ...res, done: out.done, status: out.status, next_at: at, kept: Boolean(!out.done && !next), ai };
+}
+
+// ---------------------------------------------------------------- "תקוע?"
+//
+// A reminder put off STUCK_AFTER times or more (״אחר כך״, or its time moved later)
+// shows "תקוע?" in the app. One tap, and only then, Claude breaks it into small steps
+// for its list: the notifications say which step is next, and the first one comes up
+// in half an hour. Breaking it down starts the count over.
+
+export const STUCK_AFTER = 3;
+const NEXT_STEP = "הצעד הבא: ";
+
+async function routeSteps(sql: Sql, user: User, id: string) {
+  const [cur]: any[] = await sql`
+    select id, title, notes, progress, subtasks, repeat, due_at, done_at, place, postponed from nudnik.reminders
+    where id = ${id} and ${VISIBLE_TO(sql, user.id)}`;
+  if (!cur) throw new HttpError(404, "not_found");
+  if (cur.done_at) throw new HttpError(409, "already_done", "הפתק הזה כבר סומן בוצע.");
+  if (!aiConfigured()) throw new AiError("ai_unavailable");
+  const items = cleanSubtasks(cur.subtasks) ?? [];
+  await countAiCall(sql, user);
+  const { steps } = await breakSteps({
+    title: cur.title,
+    notes: cur.notes,
+    progress: cur.progress && !cur.progress.startsWith(NEXT_STEP) ? cur.progress : null,
+    open_items: items.filter((x) => !x.done).map((x) => x.text),
+    postponed: cur.postponed ?? 0,
+  }, { meter: meter(sql, user.id, "steps") });
+  // The steps take the place of the first open item (the one it is stuck on), or make the list.
+  const at = items.findIndex((x) => !x.done);
+  const list = at < 0 ? [...items, ...steps] : [...items.slice(0, at), ...steps, ...items.slice(at + 1)];
+  // The first step comes up soon: in half an hour, or when the quiet hours end.
+  const now = new Date();
+  const q = user.settings.quiet;
+  const soon = new Date(now.getTime() + 30 * 60_000);
+  const first = (q.enabled && quietWindowEnd(soon, user.tz, q.from, q.to)) || soon;
+  const due = cur.due_at ? new Date(cur.due_at) : null;
+  const patch: Record<string, unknown> = { subtasks: list };
+  if (!cur.place && (!due || due > first)) {
+    if (asRepeat(cur.repeat)) patch.snooze_until = first.toISOString(); // the series keeps its days
+    else patch.due_at = first.toISOString();
+  }
+  // Marked first, so the list's "הצעד הבא" line follows the ticks from here on (updateReminder).
+  await sql`
+    update nudnik.reminders set progress = ${NEXT_STEP}, progress_at = ${now}, postponed = 0
+    where id = ${id}`;
+  const res = await updateReminder(sql, user, id, patch, { putOff: false });
+  return json({ ...res, steps, next_at: res.reminder.next_nag_at ?? res.reminder.due_at });
+}
+
+// ---------------------------------------------------------------- search and questions
+
+/** Words of a search, as the search matches them: each must appear (in the title, notes or list). */
+function searchWords(q: string): string[] {
+  return [...new Set(q.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])].filter((w) => w.length >= 2).slice(0, 6);
+}
+
+/** Every reminder with all the words, done ones too (the app has only the last two weeks of those). */
+async function routeSearch(sql: Sql, req: Request, user: User) {
+  const words = searchWords(new URL(req.url).searchParams.get("q") ?? "");
+  if (!words.length) return json({ reminders: [] });
+  const like = (w: string) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  const all = words.map((w) => sql`(title ilike ${like(w)} or coalesce(notes, '') ilike ${like(w)} or subtasks::text ilike ${like(w)})`);
+  const where = all.reduce((a, b) => sql`${a} and ${b}`);
+  const reminders = await sql`
+    select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
+    where ${VISIBLE_TO(sql, user.id)} and ${where}
+    order by done_at is not null, coalesce(done_at, due_at, created_at) desc
+    limit 60`;
+  return json({ reminders });
+}
+
+const ASK_OPEN = 100;
+const ASK_DONE = 120;
+
+/**
+ * "מה יש לי מחר?", "מתי שילמתי ארנונה?", "תזיז את כל מה שבשישי לראשון": one call to Claude with
+ * the reminders, open and done. Changes come back as suggestions; the app asks before it makes them.
+ */
+async function routeAsk(sql: Sql, req: Request, user: User) {
+  const b = await body(req);
+  const question = str(b.text, 500);
+  if (!question) throw new HttpError(400, "bad_request", "text is required");
+  if (!aiConfigured()) throw new AiError("ai_unavailable");
+  const cols = sql`id, title, due_at, done_at, repeat, progress, place`;
+  const [open, done] = await Promise.all([
+    sql`select ${cols} from nudnik.reminders where ${VISIBLE_TO(sql, user.id)} and done_at is null
+        order by due_at asc nulls last, created_at desc limit ${ASK_OPEN}`,
+    sql`select ${cols} from nudnik.reminders where ${VISIBLE_TO(sql, user.id)} and done_at is not null
+        order by done_at desc limit ${ASK_DONE}`,
+  ]);
+  const shape = (r: any): AskReminder => ({
+    id: r.id,
+    title: r.title,
+    due_local: r.due_at ? localOf(r.due_at, user.tz) : null,
+    done_local: r.done_at ? localOf(r.done_at, user.tz) : null,
+    repeat: asRepeat(r.repeat)?.label ?? null,
+    progress: r.progress ?? null,
+    place: r.place ?? null,
+  });
+  await countAiCall(sql, user);
+  const out = await askNudnik(question, nowInfo(user.tz), open.map(shape), done.map(shape), { meter: meter(sql, user.id, "ask") });
+  const ids = [...new Set([...out.refs, ...out.actions.map((a) => a.reminder_id)])];
+  const reminders = ids.length
+    ? await sql`select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders where id in ${sql(ids)} and ${VISIBLE_TO(sql, user.id)}`
+    : [];
+  const byId = new Map(reminders.map((r: any) => [r.id, r]));
+  return json({
+    answer: out.answer,
+    reminders: out.refs.map((id) => byId.get(id)).filter(Boolean),
+    actions: out.actions.filter((a) => byId.has(a.reminder_id)).map((a) => ({
+      reminder_id: a.reminder_id,
+      action: a.action,
+      title: byId.get(a.reminder_id).title,
+      due_at: a.due_local ? zonedToUtc(a.due_local, user.tz).toISOString() : null,
+    })),
+  });
 }
 
 /**
@@ -1796,6 +1936,87 @@ export const NAG_LOOP = [
   "עוד הצקה קטנה, בשביל הסדר",
   "מבטיח לשתוק ברגע שמסמנים בוצע 🤐",
 ];
+
+/**
+ * How the nudnik nags: the user picks a voice in the settings. Fixed lines in code, like the
+ * classic ones, so no voice costs a token. "classic" is the lines above and stays the default.
+ * `now` opens the first notification ("⏰ הגיע הזמן · …"), `alone` when nothing follows it.
+ * The same rule holds in every voice: never a gendered "you" in a line.
+ */
+export interface Voice { now: string; alone: string; steps: string[][]; loop: string[] }
+export const VOICES: Record<string, Voice> = {
+  classic: { now: "הגיע הזמן", alone: "הגיע הזמן!", steps: NAG_STEPS, loop: NAG_LOOP },
+  gentle: {
+    now: "הגיע הזמן 🌿",
+    alone: "הגיע הזמן, בנחת 🌿",
+    steps: [
+      ["רק תזכורת רכה, בלי לחץ 🌿", "כשיהיה רגע פנוי, זה מחכה כאן", "מזכיר בשקט, למקרה שזה התפספס"],
+      ["זה עדיין מחכה, ואין בעיה", "צעד קטן אחד וזה מאחורינו", "אפשר גם ׳אחר כך׳, זה בסדר גמור"],
+      ["עוד תזכורת עדינה, בקצב שמתאים", "אני פה, בלי למהר", "רק לא לשכוח, זה הכל 🙂"],
+    ],
+    loop: [
+      "מחכה בסבלנות 🌿",
+      "עוד תזכורת קטנה ושקטה",
+      "כשמתפנים, זה כאן",
+      "אין לחץ, רק לא לשכוח",
+      "נשימה, ואז לסמן בוצע 🙂",
+      "ממשיך להזכיר, בעדינות",
+    ],
+  },
+  friend: {
+    now: "יאללה, הגיע הזמן",
+    alone: "יאללה, הגיע הזמן 😎",
+    steps: [
+      ["היי, רק מזכיר שזה על הפרק 😎", "תזכורת חברית, בלי לחץ", "רגע, זה עוד לא נעשה, נכון?"],
+      ["נו, מה קורה עם זה? 😄", "מחזיק אצבעות שזה נסגר עכשיו 🤞", "זה לוקח פחות זמן ממה שזה נראה, מבטיח"],
+      ["אני לא שופט, רק שואל: עוד לא? 😅", "סוגרים את זה והולכים לים 🏖️", "חבר אמיתי לא מוותר. בוצע?"],
+    ],
+    loop: [
+      "עדיין פה, כי אכפת לי 💛",
+      "עוד פעם אני, אל תכעסו 😇",
+      "זה עוד מחכה, ואני איתו",
+      "סגירה אחת, ואני נעלם",
+      "אני יודע שיש הרבה. רק את זה, בבקשה 🙏",
+      "לחיצה על בוצע ואני משחרר 🤝",
+    ],
+  },
+  savta: {
+    now: "הגיע הזמן, מאמל׳ה",
+    alone: "הגיע הזמן, מאמל׳ה. כבר מזמן",
+    steps: [
+      ["לא, לא, אני לא אומרת כלום… רק שזה עוד לא נעשה", "אני לא רוצה להפריע. רק מזכירה. בשקט", "בשבילך אני עושה הכל, ובשביל זה… כלום?"],
+      ["זה בסדר, אני אשב פה בחושך ואחכה", "כל השכנים כבר סיימו את שלהם, אבל מי אני שאגיד", "לא צריך לטרוח בשבילי. רק בשביל הבריאות 🙄"],
+      ["אני כבר לא צעירה, כמה עוד אפשר לחכות?", "גידלתי דור שלם, ובשביל מה? בשביל משימה פתוחה", "הלב שלי, הלב… זה עוד לא סומן בוצע"],
+    ],
+    loop: [
+      "אכלת משהו? וגם, זה עוד פתוח",
+      "אני לא כועסת. אני מאוכזבת. זה שונה",
+      "בסדר, אל תסמנו. אני רק אדאג פה לבד",
+      "פעם היו מסיימים דברים בזמן. פעם…",
+      "שמתי פתק על המקרר. ועוד אחד. ועוד אחד 🙄",
+      "קר בחוץ, תלבשו סוודר. וגם לסמן בוצע",
+    ],
+  },
+  coach: {
+    now: "הגיע הזמן! מתחילים 💪",
+    alone: "הגיע הזמן! יאללה, מתחילים 💪",
+    steps: [
+      ["חימום נגמר. עכשיו עושים 💪", "סט ראשון: לסמן בוצע. קדימה!", "אין תירוצים, יש משימה"],
+      ["עוד חזרה אחת! לא עוצרים עכשיו", "כאב זמני, בוצע לתמיד 🏆", "הגוף רוצה לנוח, המשימה רוצה להיגמר"],
+      ["אני שומע ׳אחר כך׳? אני לא שומע ׳אחר כך׳! 📣", "אלופים לא דוחים. אלופים מסמנים בוצע", "עשר שניות מנוחה נגמרו. בחזרה לעבודה!"],
+    ],
+    loop: [
+      "עוד סט! 💪",
+      "לא מוותרים באמצע האימון",
+      "כל חזרה סופרת. גם זאת",
+      "השעון רץ, ואנחנו רצים איתו ⏱️",
+      "בסוף האימון מרגישים טוב. גם בסוף המשימה",
+      "הכי קשה זה להתחיל. אז מתחילים!",
+    ],
+  },
+};
+const voiceOf = (key: string | undefined): Voice => VOICES[key ?? ""] ?? VOICES.classic;
+
 const MAX_NAGS = 200;
 
 /** A small number from the reminder's id, so each reminder keeps its own variant of the lines. */
@@ -1806,13 +2027,14 @@ function seedOf(id: string | undefined): number {
 }
 
 /** The fixed line for the n-th nag after the first notification (n from 1). */
-export function nagLine(n: number, id?: string): string {
+export function nagLine(n: number, id?: string, voice?: string): string {
+  const { steps, loop } = voiceOf(voice);
   const seed = seedOf(id);
-  if (n <= NAG_STEPS.length) {
-    const step = NAG_STEPS[Math.max(n, 1) - 1];
+  if (n <= steps.length) {
+    const step = steps[Math.max(n, 1) - 1];
     return step[seed % step.length];
   }
-  return NAG_LOOP[(n - NAG_STEPS.length - 1 + seed) % NAG_LOOP.length];
+  return loop[(n - steps.length - 1 + seed) % loop.length];
 }
 
 /** "📋 נשארו 3: מטען, משקפי שמש, ספר" for a reminder with a list. */
@@ -1838,19 +2060,22 @@ export function listLine(subtasks: unknown): string {
  * The notification text. `from` says whose task it is when it came from the partner ("מתומר", "ביחד עם דקל").
  * After a progress update, every notification also says where it stands ("📝 נשאר הסיכום"), and a
  * reminder with a list says what's left on it. Lines Claude wrote for older reminders are still used.
+ * `voice` is the recipient's choice in the settings (VOICES); none is the classic nudnik.
  */
 export function nagBody(
   r: { id?: string; nag_count: number; nag_lines?: string[] | null; notes: string | null; progress?: string | null; subtasks?: unknown },
   from: string | null = null,
+  voice?: string,
 ): string {
   const where = r.progress ? `\n📝 ${r.progress}` : "";
   const list = listLine(r.subtasks);
   if (r.nag_count === 0) {
+    const v = voiceOf(voice);
     const parts = [from, where || list ? null : r.notes?.slice(0, 80)].filter(Boolean);
-    return (parts.length ? `⏰ הגיע הזמן · ${parts.join(" · ")}` : "⏰ הגיע הזמן!") + where + list;
+    return (parts.length ? `⏰ ${v.now} · ${parts.join(" · ")}` : `⏰ ${v.alone}`) + where + list;
   }
   const old = r.nag_lines?.length ? r.nag_lines : null;
-  const line = old && r.nag_count <= old.length ? old[r.nag_count - 1] : nagLine(r.nag_count, r.id);
+  const line = old && r.nag_count <= old.length ? old[r.nag_count - 1] : nagLine(r.nag_count, r.id, voice);
   return line + where + list;
 }
 
@@ -1987,6 +2212,17 @@ export async function runTick(sql: Sql) {
     return badges.get(userId)!;
   }
 
+  // Each one hears the nags in the voice they picked, also on a task the partner handed over.
+  const voices = new Map<string, string>();
+  async function voiceFor(userId: string, r: any) {
+    if (userId === (r.assignee_id ?? r.user_id)) return mergeSettings(r.settings).voice;
+    if (!voices.has(userId)) {
+      const [u] = await sql`select settings from nudnik.users where id = ${userId}`;
+      voices.set(userId, mergeSettings(u?.settings).voice);
+    }
+    return voices.get(userId)!;
+  }
+
   let sent = 0;
   for (const r of due) {
     // Nags go to whoever does it: the owner, the partner it was handed to, or both of them.
@@ -1995,7 +2231,7 @@ export async function runTick(sql: Sql) {
       const res = await pushToUser(sql, uid, {
         kind: "nag",
         title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
-        body: nagBody(r, from),
+        body: nagBody(r, from, await voiceFor(uid, r)),
         tag: `r-${r.id}`,
         url: `./?r=${r.id}&update=1`, // a tap opens "מה התקדם?" (iPhone shows no buttons or reply field)
         id: r.id,
@@ -2259,7 +2495,7 @@ async function routeAiCheck(sql: Sql, req: Request) {
     model: MODEL,
     defaults: {
       parse: PARSE_EFFORT, parse_thinking: PARSE_THINKING !== false, chat: CHAT_EFFORT, chat_thinking: CHAT_THINKING,
-      organize: ORGANIZE_EFFORT, progress: PROGRESS_EFFORT,
+      organize: ORGANIZE_EFFORT, progress: PROGRESS_EFFORT, steps: STEPS_EFFORT, ask: ASK_EFFORT,
     },
   };
   if (b.mode === "command") {
@@ -2313,6 +2549,38 @@ async function routeAiCheck(sql: Sql, req: Request) {
       }));
     const context = (Array.isArray(b.context) ? b.context : []).slice(0, 200).map((r: any) => ({ title: str(r?.title, 300) ?? "" }));
     return json({ now: now.local, decisions: planHeadsUps(items, now.local, context) });
+  }
+  if (b.mode === "steps") {
+    // { task: { title, notes?, progress?, open_items?: [..], postponed? } } — "תקוע?": the small steps.
+    const t = b.task ?? {};
+    const out = await breakSteps({
+      title: str(t.title, 300) ?? "",
+      notes: str(t.notes, 2000),
+      progress: str(t.progress, 200),
+      open_items: (Array.isArray(t.open_items) ? t.open_items : []).map((x: unknown) => str(x, 200)).filter(Boolean) as string[],
+      postponed: Number.isInteger(t.postponed) ? Math.max(0, t.postponed) : STUCK_AFTER,
+    }, { effort, system, meter: meter(sql, null, "check") });
+    return json({ ...meta, ms: Date.now() - started, ...out });
+  }
+  if (b.mode === "ask") {
+    // { text, open: [{ title, due_local?, repeat?, progress?, place? }], done: [{ title, due_local?, done_local }], now_local? }
+    const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
+    const asked = (list: unknown, max: number, prefix: string): AskReminder[] =>
+      (Array.isArray(list) ? list : []).slice(0, max).map((r: any, i: number) => ({
+        id: `${prefix}-${i + 1}`,
+        title: str(r?.title, 300) ?? "",
+        due_local: isLocalDateTime(r?.due_local) ? r.due_local : null,
+        done_local: isLocalDateTime(r?.done_local) ? r.done_local : prefix === "done" ? now.local : null,
+        repeat: str(r?.repeat, 60),
+        progress: str(r?.progress, 200),
+        place: str(r?.place, 20),
+      }));
+    const text = str(b.text, 600) ?? "";
+    if (!text) throw new HttpError(400, "bad_request", "text is required");
+    const out = await askNudnik(text, now, asked(b.open, ASK_OPEN, "open"), asked(b.done, ASK_DONE, "done"), {
+      effort, system, meter: meter(sql, null, "check"),
+    });
+    return json({ ...meta, now: now.local, ms: Date.now() - started, ...out });
   }
   if (b.mode === "organize") {
     const reminders = (Array.isArray(b.reminders) ? b.reminders : []).slice(0, 150).map((r: any, i: number) => ({
@@ -2631,6 +2899,11 @@ export async function handle(req: Request): Promise<Response> {
     if (parts[0] === "reminders" && parts.length === 3 && isUuid(parts[1]) && parts[2] === "progress" && m === "POST") {
       return await routeProgress(sql, req, user, parts[1]);
     }
+    if (parts[0] === "reminders" && parts.length === 3 && isUuid(parts[1]) && parts[2] === "steps" && m === "POST") {
+      return await routeSteps(sql, user, parts[1]);
+    }
+    if (path === "/search" && m === "GET") return await routeSearch(sql, req, user);
+    if (path === "/ask" && m === "POST") return await routeAsk(sql, req, user);
     if (parts[0] === "reminders" && parts.length === 2 && isUuid(parts[1])) {
       if (m === "PATCH") return await routeUpdateReminder(sql, req, user, parts[1]);
       if (m === "DELETE") return await routeDeleteReminder(sql, user, parts[1]);

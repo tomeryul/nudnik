@@ -101,5 +101,42 @@ eq(named("תמחק את הטסט של האוטו"), "לקחת את האוטו ל
 eq(named("להתקשר לאחותי מחר בבוקר"), "", "a new note that only shares the opening verb: no command call");
 eq(named("קניתי חלב היום"), "", "nothing open about milk");
 
+// ---- "תקוע?": a small call about one task, and steps that come back clean
+reply = { steps: ["1. לפנות מדף אחד.", "למיין לשלוש ערמות", "למיין לשלוש ערמות", "", "להוריד לפח"] };
+const st = await ai.breakSteps({ title: "לסדר את המחסן", notes: null, progress: null, open_items: [], postponed: 4 });
+eq(st.steps.join(" | "), "לפנות מדף אחד | למיין לשלוש ערמות | להוריד לפח", "steps lose numbering, periods and repeats");
+eq(last.output_config.effort, "low", "steps: low effort");
+eq(user().includes("Put off 4 times") && !user().includes("Calendar"), true, "steps: the task alone, no calendar");
+eq(last.system.length < 2000, true, `steps: a short prompt (${last.system.length} chars)`);
+reply = { steps: ["10 דקות רק להתחיל: מדף אחד", "2) למיין", "- 3 ערמות", "• 15 דקות לזרוק"] };
+eq((await ai.breakSteps({ title: "לסדר את המחסן", notes: null, progress: null, open_items: [], postponed: 3 })).steps.join(" | "),
+  "10 דקות רק להתחיל: מדף אחד | למיין | 3 ערמות | 15 דקות לזרוק", "a number that is part of the step stays");
+reply = { steps: ["רק אחד"] };
+let thrown = "";
+try { await ai.breakSteps({ title: "x", notes: null, progress: null, open_items: [], postponed: 3 }); } catch (e) { thrown = (e as any).code; }
+eq(thrown, "ai_bad_output", "one step is no breakdown");
+
+// ---- a question in the search: handles in, ids out, changes only as suggestions
+const asked = [
+  { id: "id-open-1", title: "לשלם ארנונה", due_local: "2026-12-04T10:00", done_local: null, repeat: null, progress: null, place: null },
+  { id: "id-open-2", title: "לקנות חלה", due_local: "2026-12-04T12:00", done_local: null, repeat: null, progress: null, place: null },
+];
+const doneOnes = [{ id: "id-done-1", title: "לשלם ארנונה", due_local: "2026-11-04T10:00", done_local: "2026-11-05T09:12", repeat: null, progress: null, place: null }];
+reply = {
+  answer: "להעביר 2 תזכורות משישי לראשון",
+  refs: ["r1", "r2", "r9"],
+  actions: [
+    { reminder: "r1", action: "move", due_local: "2026-12-06T10:00" },
+    { reminder: "r2", action: "move", due_local: "2026-12-01T12:00" }, // in the past: dropped
+    { reminder: "d1", action: "delete", due_local: null }, // done ones are not changed
+  ],
+};
+const ans = await ai.askNudnik("תזיז את כל מה שבשישי לראשון", now, asked, doneOnes);
+eq(ans.refs.join(","), "id-open-1,id-open-2", "refs: handles become ids, unknown ones are dropped");
+eq(JSON.stringify(ans.actions), JSON.stringify([{ reminder_id: "id-open-1", action: "move", due_local: "2026-12-06T10:00" }]), "only sound changes on open reminders");
+eq(user().includes("- r1: לשלם ארנונה · 2026-12-04 10:00") && user().includes("- d1: לשלם ארנונה · 2026-11-04 10:00 · done 2026-11-05 09:12"), true, "open and done listed with handles");
+eq(user().includes("Holidays"), false, "ask: no holiday list");
+eq(last.output_config.effort, "low", "ask: low effort");
+
 await claude.shutdown();
 console.log("all good");

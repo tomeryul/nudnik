@@ -252,3 +252,67 @@ export function heuristicProgress(text, reminder, nowLocal) {
   const status = left ? `נשאר ${left[1].trim()}`.slice(0, 60) : t.split(/[,.]/)[0].slice(0, 60);
   return { done: false, status, said_when: Boolean(next) && !/מחכה/.test(t), next_local: next ? toLocal(next) : null };
 }
+
+// Offline stand-in for "תקוע?": a few plain steps, the first one tiny.
+export function heuristicSteps(task) {
+  const first = (task.open_items || [])[0] || task.title || "";
+  return [`10 דקות רק להתחיל: ${first}`.slice(0, 60), "לרשום מה עוד חסר כדי לסיים", "לסגור את מה שנשאר", "לוודא שזה גמור ולסמן בוצע"];
+}
+
+// Offline stand-in for a question in the search: "מה יש לי מחר?", "מתי שילמתי ארנונה?",
+// "תזיז את כל מה שבשישי לראשון". Matches days and words; no understanding beyond that.
+export function heuristicAsk(question, reminders, nowLocal) {
+  const t = question.trim();
+  const today = nowLocal.slice(0, 10);
+  const dayAt = (n) => toLocal(new Date(fromLocal(`${today}T00:00`).getTime() + n * 864e5)).slice(0, 10);
+  const dmy = (local) => `${Number(local.slice(8, 10))}.${Number(local.slice(5, 7))}`;
+  const open = reminders.filter((r) => !r.done_local);
+  const weekdayOf = (date) => fromLocal(`${date}T00:00`).getUTCDay();
+  const nextWeekday = (wd) => {
+    for (let n = 0; n < 8; n++) if (weekdayOf(dayAt(n)) === wd) return dayAt(n);
+    return dayAt(0);
+  };
+  // A move: "תזיז/תעביר/תדחה … (מ)שישי ל(יום) ראשון".
+  if (/(?:תזיז|להזיז|תעביר|להעביר|תדחה|לדחות)/.test(t)) {
+    const DAYS = [...WEEKDAYS, "היום", "מחר"];
+    const dateOf = (d) => (d === "היום" ? dayAt(0) : d === "מחר" ? dayAt(1) : nextWeekday(WEEKDAYS.indexOf(d)));
+    const from = new RegExp(`(?:ב|מ|של\\s)(?:יום\\s)?(${DAYS.join("|")})`).exec(t);
+    const to = new RegExp(`ל(?:יום\\s)?(${WEEKDAYS.join("|")}|מחר)(?!\\S)`).exec(t);
+    if (from && to) {
+      const src = dateOf(from[1]);
+      let dst = dateOf(to[1]);
+      if (dst <= src) dst = toLocal(new Date(fromLocal(`${dst}T00:00`).getTime() + 7 * 864e5)).slice(0, 10);
+      const moving = open.filter((r) => r.due_local?.startsWith(src));
+      return {
+        answer: moving.length ? `להעביר ${moving.length === 1 ? "תזכורת אחת" : `${moving.length} תזכורות`} מ${from[1]} ל${to[1]}, באותן השעות`
+          : `אין תזכורות ביום ${from[1]}`,
+        refs: moving.map((r) => r.handle),
+        actions: moving.map((r) => ({ reminder: r.handle, action: "move", due_local: `${dst}T${r.due_local.slice(11)}` })),
+      };
+    }
+  }
+  // A day: "מה יש לי היום / מחר / ביום שלישי?"
+  const wd = new RegExp(`(?:ב|ל)?יום\\s(${WEEKDAYS.join("|")})`).exec(t);
+  const day = /מחרתיים/.test(t) ? [dayAt(2), "מחרתיים"] : /מחר/.test(t) ? [dayAt(1), "מחר"] : /היום/.test(t) ? [today, "היום"]
+    : wd ? [nextWeekday(WEEKDAYS.indexOf(wd[1])), `ביום ${wd[1]}`] : null;
+  if (day) {
+    const on = open.filter((r) => r.due_local?.startsWith(day[0])).sort((a, b) => a.due_local.localeCompare(b.due_local));
+    return {
+      answer: on.length
+        ? `${day[1]} יש ${on.length === 1 ? "דבר אחד" : `${on.length} דברים`}: ${on.slice(0, 3).map((r) => `${r.title} ב־${r.due_local.slice(11)}`).join(", ")}${on.length > 3 ? " ועוד" : ""}`
+        : `${day[1]} פנוי, אין תזכורות`,
+      refs: on.map((r) => r.handle),
+      actions: [],
+    };
+  }
+  // Anything else: the reminders that share a word with the question.
+  const words = t.split(/[\s,.?!]+/).filter((w) => w.length >= 3).map(STEM).filter((w) => w.length >= 2 && !/^(מתי|איפה|כמה|יש|לי|מה)$/.test(w));
+  const hits = reminders.filter((r) => words.some((w) => r.title.includes(w)));
+  if (!hits.length) return { answer: "לא מצאתי תזכורת שמתאימה לזה", refs: [], actions: [] };
+  const done = hits.filter((r) => r.done_local).sort((a, b) => b.done_local.localeCompare(a.done_local));
+  const still = hits.filter((r) => !r.done_local);
+  const parts = [];
+  if (done.length) parts.push(`״${done[0].title}״ סומן בוצע ב־${dmy(done[0].done_local)}`);
+  if (still.length) parts.push(`״${still[0].title}״ עוד פתוח${still[0].due_local ? `, ל־${dmy(still[0].due_local)} ב־${still[0].due_local.slice(11)}` : ""}`);
+  return { answer: parts.join(". "), refs: [...done, ...still].map((r) => r.handle), actions: [] };
+}

@@ -480,6 +480,8 @@ button.daily-head { min-block-size: 44px; }
 .meta svg { font-size: 13px; }
 .meta.overdue { color: var(--red); font-weight: 700; }
 .meta.heads-up { color: var(--c-indigo); }
+/* saved on the phone, waiting for the connection */
+.meta.waiting { color: var(--ink-2); font-weight: 600; }
 .cat-tag { color: var(--c, var(--ink-2)); font-weight: 700; white-space: nowrap; }
 .pill { display: inline-flex; align-items: center; gap: 3px; font-weight: 800; white-space: nowrap; }
 .pill.nag { color: var(--red); }
@@ -739,6 +741,10 @@ button.daily-head { min-block-size: 44px; }
   block-size: 1px; background: var(--rule);
 }
 .row-title { flex: 1; min-inline-size: 0; }
+/* How the picked voice sounds: a line under its picker, part of the same row. */
+.row.voice-sample { min-block-size: 0; padding-block: 0 12px; padding-inline-start: 58px; margin-block-start: -6px; }
+.list > .row.voice-sample::before { display: none; }
+.voice-quote { font-size: 0.86rem; line-height: 1.35; color: var(--ink-2); font-style: italic; }
 .row-title.nowrap { white-space: nowrap; }
 .row-value { color: var(--ink-2); }
 .row-icon {
@@ -1029,6 +1035,15 @@ a.row:active, button.row:active { background: var(--fill); }
 .hero .btn-tinted { color: var(--note-ink); background: rgba(255, 255, 255, .5); box-shadow: inset 0 0 0 1.6px rgba(43, 38, 32, .5); }
 .hero .btn-gray { color: var(--note-ink); background: rgba(255, 255, 255, .55); box-shadow: none; }
 .hero .btn-success { background: #2648A8; }
+/* "תקוע?": put off again and again; a torn-off slip inside the note offers to break it down */
+.stuck-card {
+  display: flex; align-items: center; gap: 12px; margin-block-start: 14px; padding: 10px 12px;
+  border-radius: 10px; background: rgba(255, 255, 255, .5); box-shadow: inset 0 0 0 1.4px rgba(43, 38, 32, .22);
+}
+.stuck-text { flex: 1; min-inline-size: 0; font-size: .86rem; line-height: 1.35; color: rgba(43, 38, 32, .78); text-wrap: pretty; }
+.stuck-text strong { font-size: 1.3rem; line-height: 1; color: #C0392B; }
+.stuck-card .btn { flex: none; gap: 6px; background: #2648A8; }
+.stuck-card .btn .spinner { inline-size: 14px; block-size: 14px; }
 .title-input, .notes-input {
   inline-size: 100%; border: 0; outline: none; background: transparent; color: var(--ink); padding: 0;
   font-size: max(16px, 1rem);
@@ -1364,3 +1379,54 @@ a.row:active, button.row:active { background: var(--fill); }
 .sticky, .hero, .usage-note, .pair-note {
   background-image: linear-gradient(174deg, rgba(255, 255, 255, .32), rgba(255, 255, 255, 0) 34%, rgba(0, 0, 0, 0) 74%, rgba(70, 50, 20, .06));
 }
+
+/* ------------------------------------------------------------ search, and asking נודניק */
+.search-field {
+  display: flex; align-items: center; gap: 8px; margin: 2px 16px 12px; padding: 0 12px;
+  min-block-size: 44px; border-radius: 12px; background: var(--fill); color: var(--ink-2); font-size: 17px;
+}
+.search-input {
+  flex: 1; min-inline-size: 0; border: 0; outline: none; background: transparent; color: var(--ink);
+  font: inherit; font-size: max(16px, 1rem); padding: 10px 0;
+}
+.search-input::placeholder { color: var(--ink-3); }
+.search-input::-webkit-search-cancel-button { filter: grayscale(1); opacity: .6; }
+.search-body { padding-block-start: 4px; }
+.search-hint { margin-block: 18px 16px; }
+.search-empty { text-align: center; color: var(--ink-2); margin: 28px 24px 10px; }
+.sheet-body .notebook { margin-inline: 12px; }
+
+/* the row that sends the search to Claude as a question */
+.ask-row {
+  display: flex; align-items: center; gap: 12px; inline-size: calc(100% - 32px); margin: 4px 16px 16px; padding: 12px 14px;
+  border: 0; border-radius: 14px; background: var(--paper); box-shadow: var(--card-shadow); color: var(--ink); text-align: start;
+  transition: transform var(--press) var(--ease-out);
+}
+.ask-row:active { transform: scale(.985); }
+.ask-row:not(.prominent) { box-shadow: inset 0 0 0 1.4px var(--rule); background: transparent; }
+.ask-label { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 1px; }
+.ask-label strong { font-size: .98rem; }
+.ask-label span { color: var(--ink-2); font-size: .86rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Claude's answer: a note of its own, and the changes it suggests waiting for an OK */
+.ask-card {
+  position: relative; margin: 6px 16px 18px; padding: 18px 16px 14px;
+  background: var(--st-blue, var(--paper)); color: var(--note-ink); border-radius: 3px; rotate: .5deg;
+  box-shadow: var(--note-shadow); filter: var(--paper-dim);
+}
+.ask-card .thinking { color: rgba(43, 38, 32, .7); padding: 6px 0; }
+.ask-answer { margin: 0; font-size: 1.3rem; line-height: 1.25; text-wrap: pretty; white-space: pre-line; }
+.ask-answer:not(.hand) { font-size: 1rem; margin-block-end: 10px; }
+.ask-actions { margin-block-start: 14px; }
+.ask-actions .list { background: rgba(255, 255, 255, .62); box-shadow: none; border-radius: 12px; }
+.ask-actions .row { min-block-size: 44px; padding-block: 8px; color: var(--note-ink); }
+.ask-actions .row::before { background: rgba(43, 38, 32, .12) !important; }
+.ask-actions .row-value { color: rgba(43, 38, 32, .66); font-size: .88rem; white-space: nowrap; }
+.ask-verb { display: grid; place-items: center; inline-size: 26px; block-size: 26px; border-radius: 50%; flex: none; color: #fff; font-size: 13px; background: #2648A8; }
+.ask-verb.done { background: #2E8B57; }
+.ask-verb.delete { background: #C0392B; }
+.ask-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-block-start: 12px; }
+.ask-card .btn-prominent { background: #2648A8; }
+.ask-card .btn-gray, .ask-card .btn-tinted { color: var(--note-ink); background: rgba(255, 255, 255, .55); box-shadow: none; }
+.ask-done { display: flex; align-items: center; gap: 6px; margin: 12px 0 0; font-weight: 700; color: #2E7D4F; }
+.ask-refs { margin-block-start: -2px; }

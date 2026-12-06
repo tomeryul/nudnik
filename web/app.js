@@ -7,6 +7,7 @@ import {
 } from "./ui.js";
 import { VoiceInput, voiceAvailable } from "./voice.js";
 import { enablePush, pushStatus, registerServiceWorker, setBadge, syncPush } from "./push.js";
+import { applyOp, isOffline, Outbox } from "./outbox.js";
 
 const $ = (sel) => document.querySelector(sel);
 const CACHE = "nudnik.cache";
@@ -17,8 +18,17 @@ const DEFAULT_SETTINGS = {
   wrap: { enabled: true, at: "21:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
+  voice: "classic",
 };
 const NESTED = ["quiet", "summary", "wrap", "shabbat", "heads_up"];
+/** How the nudnik nags (the server's VOICES): a name, and one line of each to hear it. */
+const VOICES = [
+  ["classic", "נודניק קלאסי", "אני לא מוותר. רק לסמן בוצע ונשתוק"],
+  ["gentle", "עדין", "רק תזכורת רכה, בלי לחץ 🌿"],
+  ["friend", "חבר טוב", "נו, מה קורה עם זה? 😄"],
+  ["savta", "סבתא פולנייה", "זה בסדר, אני אשב פה בחושך ואחכה"],
+  ["coach", "מאמן כושר", "עוד חזרה אחת! לא עוצרים עכשיו 💪"],
+];
 /** Settings from the server or the cache, with defaults for anything an older version didn't have. */
 const withDefaults = (st) => {
   const out = { ...DEFAULT_SETTINGS, ...(st || {}) };
@@ -209,6 +219,127 @@ function updateBadge() {
   setBadge(S.reminders.filter((r) => isOverdue(r) && toDo(r)).length);
 }
 
+// ============================================================ without a connection
+// A change that can't reach the server waits in the outbox (outbox.js) and shows at once,
+// as if it went through; the outbox sends it, in order, when the connection is back.
+// What needs Claude (a new note, "מה התקדם?") waits too, and Claude reads it then.
+const outbox = new Outbox(isDemo ? null : localStorage);
+const uuid = () => crypto.randomUUID?.() ??
+  "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
+    (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16));
+
+async function runOp(op) {
+  if (op.kind === "update") return api.updateReminder(op.id, op.patch);
+  if (op.kind === "delete") return api.deleteReminder(op.id);
+  if (op.kind === "create") return api.createReminders(op.items);
+  if (op.kind === "progress") return api.progress(op.id, op.text);
+  if (op.kind === "settings") return api.saveSettings(op.settings, op.tz);
+  if (op.kind === "note") return sendNote(op);
+  throw new Error(`unknown change: ${op.kind}`);
+}
+
+/**
+ * A change to the server: now, or, with no connection, later. Then the answer is the app's
+ * own version of it, marked `queued`. Anything already waiting goes first, so the order holds.
+ */
+async function send(op) {
+  if (isDemo || (!outbox.size && navigator.onLine !== false)) {
+    try {
+      return await runOp(op);
+    } catch (e) {
+      if (!isOffline(e)) throw e;
+    }
+  }
+  return queueOp(op);
+}
+function queueOp(op) {
+  // A new reminder gets its id here, so what is done to it before it reaches the server finds it there.
+  if (op.kind === "create") op = { ...op, items: op.items.map((it) => ({ ...it, id: it.id || uuid() })) };
+  const before = op.id ? S.reminders.find((x) => x.id === op.id) : null;
+  outbox.add(op);
+  S.reminders = applyOp(S.reminders, op);
+  saveCache();
+  showOffline();
+  if (navigator.onLine !== false) setTimeout(flush, 3000); // waiting behind earlier ones, or the server was down a moment
+  const r = op.id ? S.reminders.find((x) => x.id === op.id) : null;
+  if (op.kind === "delete") return { queued: true, deleted: before };
+  if (op.kind === "create") return { queued: true, reminders: op.items.map((it) => S.reminders.find((x) => x.id === it.id)).filter(Boolean), categories: S.categories };
+  return { queued: true, reminder: r ? { ...r } : undefined };
+}
+const net = {
+  updateReminder: (id, patch) => send({ kind: "update", id, patch }),
+  deleteReminder: (id) => send({ kind: "delete", id }),
+  createReminders: (items) => send({ kind: "create", items }),
+};
+
+/**
+ * A note written offline, now that Claude can read it: its reminders are made (the first
+ * keeps the id it had on the phone, so changes made to it meanwhile follow), and what it
+ * says was done or moved is done. Nothing is deleted without the review.
+ */
+async function sendNote(op) {
+  let items = [], actions = [];
+  try {
+    const res = await api.parse(op.text, S.tz);
+    items = res.items || [];
+    actions = (res.actions || []).filter((a) => a.action === "done" || a.action === "move");
+  } catch (e) {
+    if (isOffline(e)) throw e;
+    // Claude can't read it now: kept as written, like a note saved without Claude.
+  }
+  if (!items.length && !actions.length) {
+    const lines = op.text.trim().split("\n");
+    items = [{ title: lines[0].slice(0, 300), notes: lines.slice(1).join("\n").trim() || null }];
+  }
+  if (items.length) {
+    await api.createReminders(items.map((it, i) => ({
+      ...it, id: i === 0 ? op.id : undefined, source: op.source || "text", raw_text: op.text,
+      nag_every_min: it.nag_every_min ?? S.settings.nag_every_min, who: "me",
+    })));
+  }
+  for (const a of actions) {
+    await api.updateReminder(a.reminder_id, a.action === "done" ? { done: true } : { due_at: a.due_at }).catch((e) => {
+      if (isOffline(e)) throw e;
+    });
+  }
+}
+
+let flushing = null;
+/** Sends what waits, in order; then the server's version of everything. */
+function flush() {
+  if (flushing || !outbox.size || navigator.onLine === false || isDemo) return flushing;
+  flushing = (async () => {
+    let sent = 0, dropped = 0;
+    while (outbox.size) {
+      const op = outbox.peek();
+      try {
+        await runOp(op);
+        sent++;
+      } catch (e) {
+        if (isOffline(e)) break; // still no connection: the rest waits
+        // The server said no (deleted on another phone, already done): nothing to send any more.
+        console.warn("outbox: not sent", op.kind, e);
+        dropped++;
+      }
+      outbox.shift();
+    }
+    flushing = null;
+    if (sent || dropped) {
+      await refresh();
+      toast(outbox.size ? `נשלחו ${sent}, עוד ${outbox.size} מחכים לחיבור`
+        : dropped && !sent ? "החיבור חזר. חלק מהשינויים כבר לא היו רלוונטיים"
+        : `החיבור חזר. ${sent === 1 ? "השינוי נשלח" : `${sent} השינויים נשלחו`}`);
+    }
+    render();
+  })();
+  return flushing;
+}
+/** The home screen's banner and the rows' marks follow the outbox. */
+function showOffline() {
+  document.documentElement.toggleAttribute("data-offline", navigator.onLine === false || outbox.size > 0);
+}
+const waitingMark = (r) => (r.unread ? "Claude יקרא כשיחזור החיבור" : outbox.waiting(r.id) ? "ממתין לחיבור" : null);
+
 function iconBtn(name, label, onclick) {
   return h("button", { class: "icon-btn", "aria-label": label, title: label, onclick }, icon(name));
 }
@@ -269,6 +400,7 @@ function render() {
   const place = placeIn(view);
   paint(key);
   if (currentViewKey() === key) keepPlace(view, place); // a view can send us elsewhere (a deleted drawer)
+  if (SR) renderSearchResults(); // a note ticked or moved from the search shows it there too
 }
 function paint(key) {
   if (key === "home") renderHome();
@@ -370,6 +502,8 @@ function reminderRow(r, now, { showCategory = true, when = null, showWho = true 
   if (r.done_at && dayDiff(new Date(r.done_at), now) !== 0) meta.push(h("span", { class: "meta" }, `הושלם ${formatDue(r.done_at, now)}`));
   else if (overdue) meta.push(h("span", { class: "meta overdue" }, `באיחור של ${formatAgo(r.due_at, now)}`));
   else if (r.due_at && !r.done_at && !when) meta.push(h("span", { class: "meta" }, icon("clock"), formatDue(r.due_at, now)));
+  const waiting = waitingMark(r);
+  if (waiting) meta.push(h("span", { class: "meta waiting" }, icon("cloudOff"), waiting));
   if (r.progress && !r.done_at) meta.push(h("span", { class: "meta progress" }, icon("pencil"), h("span", {}, r.progress)));
   if (waitsForPlace(r)) meta.push(h("span", { class: "meta place" }, icon("pin"), placeText(r.place)));
   if (r.repeat && !r.done_at) meta.push(h("span", { class: "meta" }, icon("repeat"), repeatText(r.repeat)));
@@ -529,7 +663,7 @@ async function setDone(id, done, rowEl) {
   updateBadge();
   saveCache();
   try {
-    const res = await api.updateReminder(id, { done });
+    const res = await net.updateReminder(id, { done });
     upsertReminder(res.reminder);
     if (res.next) upsertReminder(res.next); // a repeating reminder: its next time
     if (res.removed) S.reminders = S.reminders.filter((x) => x.id !== res.removed); // undone: taken back
@@ -548,14 +682,56 @@ async function setDone(id, done, rowEl) {
 
 async function snooze(id, patch, label) {
   try {
-    const res = await api.updateReminder(id, patch);
+    const res = await net.updateReminder(id, patch);
     upsertReminder(res.reminder);
     saveCache();
     render();
-    toast(`נודניק ${label}`);
+    // The third time (and the sixth…) it was put off: maybe it's too big to start.
+    const n = res.reminder.postponed || 0;
+    if (n >= STUCK_AFTER && n % STUCK_AFTER === 0 && toDo(res.reminder)) {
+      toast(`נודניק ${label}. כבר ${n} פעמים… תקוע?`, { label: "לפרק לצעדים", run: () => breakIntoSteps(id) });
+    } else toast(`נודניק ${label}`);
   } catch (e) {
     toast(errorText(e));
   }
+}
+
+// ------------------------------------------------------------ "תקוע?"
+/** From the third time a reminder is put off, the app offers to break it into small steps. */
+const STUCK_AFTER = 3;
+const isStuck = (r) => !r.done_at && (r.postponed || 0) >= STUCK_AFTER && toDo(r);
+
+/** One small call to Claude: the steps go into the reminder's list, and the first one comes up soon. */
+async function breakIntoSteps(id, btn) {
+  if (S.config?.ai === false) { toast("Claude עוד לא מחובר"); return; }
+  if (btn) { btn.disabled = true; btn.replaceChildren(h("span", { class: "spinner" }), "מפרק…"); }
+  try {
+    const res = await api.steps(id);
+    upsertReminder(res.reminder);
+    saveCache();
+    if (D?.id === id) {
+      D.subtasks = (res.reminder.subtasks || []).map((x) => ({ ...x }));
+      D.due_at = res.reminder.due_at;
+      renderDetail();
+    }
+    render();
+    updateBadge();
+    const when = res.next_at && new Date(res.next_at) > new Date() ? `, ואזכיר על הראשון ${formatDue(res.next_at)}` : "";
+    toast(`${res.steps.length} צעדים קטנים${when}`);
+  } catch (e) {
+    toast(errorText(e));
+    if (btn && D?.id === id) renderDetail();
+  }
+}
+
+function stuckCard(r) {
+  const btn = h("button", { class: "btn btn-small btn-prominent" }, icon("sparkles"), "לפרק לצעדים");
+  btn.addEventListener("click", () => breakIntoSteps(r.id, btn));
+  return h("div", { class: "stuck-card" },
+    h("div", { class: "stuck-text" },
+      h("strong", { class: "hand" }, "תקוע?"),
+      h("span", {}, ` נדחה כבר ${r.postponed} פעמים. Claude יפרק את זה לצעדים קטנים, ואזכיר על הראשון.`)),
+    btn);
 }
 
 /** Hands a reminder over: to the partner, back to me, or to both of us. */
@@ -565,7 +741,7 @@ async function handOver(id, who, rowEl) {
   const prev = { ...r };
   if (rowEl && who === "partner") rowEl.classList.add("leaving");
   try {
-    const res = await api.updateReminder(id, { who });
+    const res = await net.updateReminder(id, { who });
     upsertReminder(res.reminder);
     saveCache();
     setTimeout(render, rowEl ? 400 : 0);
@@ -589,13 +765,13 @@ async function deleteReminder(id, rowEl) {
   updateBadge();
   saveCache();
   try {
-    const res = await api.deleteReminder(id);
+    const res = await net.deleteReminder(id);
     const del = res.deleted || r;
     toast(`נמחק: ${r.title}`, {
       label: "ביטול",
       run: async () => {
         try {
-          const out = await api.createReminders([{ ...del, id: del.id }]);
+          const out = await net.createReminders([{ ...del, id: del.id }]);
           out.reminders.forEach(upsertReminder);
           S.categories = out.categories;
           saveCache();
@@ -773,6 +949,13 @@ function banners() {
     out.push(banner("sparkles", "var(--c-indigo)", "Claude עוד לא מחובר",
       "הפתקים יישמרו כמו שהם עד שיוגדר מפתח ה־API בשרת."));
   }
+  if (outbox.size || navigator.onLine === false) {
+    const n = outbox.size;
+    out.unshift(banner("cloudOff", "var(--c-gray)", navigator.onLine === false ? "אין חיבור" : "ממתין לחיבור",
+      n ? `${n === 1 ? "שינוי אחד שמור" : `${n} שינויים שמורים`} בטלפון, ויישלחו לבד כשהחיבור יחזור.`
+        : "אפשר להמשיך כרגיל: מה שמשנים נשמר בטלפון ונשלח כשהחיבור חוזר.",
+      n && navigator.onLine !== false ? { label: "לשלוח", run: () => flush() } : null));
+  }
   return out;
 }
 
@@ -796,7 +979,7 @@ function renderHome() {
   const now = new Date();
   const navbar = navBar({
     title: "היום",
-    lead: iconBtn("gear", "הגדרות", () => switchTab("settings")),
+    lead: [iconBtn("gear", "הגדרות", () => switchTab("settings")), iconBtn("search", "חיפוש, או לשאול את נודניק", () => openSearch())],
     // The two other ways to see the notes, as one group: by day, and by drawer.
     trail: [h("div", { class: "nav-group" },
       h("button", { "aria-label": "לוח חודשי", title: "לוח חודשי", onclick: () => openCalendar() }, icon("calendar")),
@@ -828,6 +1011,224 @@ function renderHome() {
   }
   v.replaceChildren(navbar, title, ...body.filter(Boolean));
   observeTitle(v);
+}
+
+// ============================================================ search, and asking נודניק
+// Every note, done ones too: what is on the phone right away, and older done ones from the
+// server (no Claude). A question ("מה יש לי מחר?") goes to Claude once, on a tap or Enter,
+// and a change it suggests ("תזיז את כל מה שבשישי לראשון") waits for the user's OK.
+let SR = null; // { q, server: { q, items }, ask: { q, busy?, answer?, reminders?, actions?, applied?, error? } }
+let searchTimer = 0;
+const ASK_CHIPS = ["מה יש לי מחר?", "מתי שילמתי ארנונה?", "תזיז את כל מה שבשישי לראשון"];
+const QUESTION = /[?？]\s*$|^(?:מה|מתי|איפה|כמה|מי|האם|למה|איזה|אילו|יש לי|תזיז|תעביר|תדחה|תסמן|תמחק|תבטל)(?:\s|$)/;
+const searchWords = (q) => [...new Set(q.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])].filter((w) => w.length >= 2);
+const PREFIXES = "והבלמשכ";
+
+/** The notes on the phone with every word of the search, in the title, notes or list ("בארנונה" finds "ארנונה"). */
+function searchLocal(q) {
+  const words = searchWords(q);
+  if (!words.length) return [];
+  return S.reminders.filter((r) => {
+    const t = `${r.title} ${r.notes || ""} ${(r.subtasks || []).map((x) => x.text).join(" ")}`.toLowerCase();
+    return words.every((w) => t.includes(w) || (w.length > 3 && PREFIXES.includes(w[0]) && t.includes(w.slice(1))));
+  });
+}
+
+function openSearch(q = "") {
+  SR = { q, server: null, ask: null };
+  const d = $("#sheet-search");
+  const input = h("input", {
+    type: "search", class: "search-input", value: q, autofocus: true, autocomplete: "off", enterkeyhint: "search",
+    placeholder: "לחפש, או לשאול את נודניק", "aria-label": "חיפוש, או שאלה לנודניק",
+  });
+  input.addEventListener("input", () => { SR.q = input.value; renderSearchResults(); fetchOlder(); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    if (QUESTION.test(SR.q.trim())) askNudnik(SR.q);
+    else input.blur();
+  });
+  d.replaceChildren(
+    h("div", { class: "sheet-head" },
+      h("div", { class: "sheet-grabber" }),
+      h("div", { class: "sheet-bar" },
+        h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeSearch }, icon("xmark")),
+        h("h2", { id: "search-title" }, "חיפוש"),
+        h("span", {})),
+      h("label", { class: "search-field" }, icon("search"), input)),
+    h("div", { class: "sheet-body search-body" }));
+  renderSearchResults();
+  openSheet(d);
+}
+function closeSearch() {
+  SR = null;
+  clearTimeout(searchTimer);
+  closeSheet($("#sheet-search"));
+  render();
+}
+function setSearchText(text) {
+  const input = $("#sheet-search .search-input");
+  if (input) input.value = text;
+  SR.q = text;
+}
+
+/** Older done notes, from the server, a moment after the typing stops. */
+function fetchOlder() {
+  clearTimeout(searchTimer);
+  const q = SR?.q.trim();
+  if (!q || !searchWords(q).length || QUESTION.test(q)) return;
+  searchTimer = setTimeout(async () => {
+    try {
+      const res = await api.search(q);
+      if (SR && SR.q.trim() === q) { SR.server = { q, items: res.reminders || [] }; renderSearchResults(); }
+    } catch { /* offline: what is on the phone is enough */ }
+  }, 350);
+}
+
+async function askNudnik(text) {
+  const q = text.trim();
+  if (!q || !SR) return;
+  if (S.config?.ai === false) { toast("Claude עוד לא מחובר"); return; }
+  SR.ask = { q, busy: true };
+  document.activeElement?.blur?.();
+  renderSearchResults();
+  try {
+    const res = await api.ask(q);
+    if (SR?.ask?.q !== q) return;
+    SR.ask = { q, answer: res.answer || "לא מצאתי תשובה", reminders: res.reminders || [], actions: res.actions || [] };
+  } catch (e) {
+    if (SR?.ask?.q !== q) return;
+    SR.ask = { q, error: errorText(e) };
+  }
+  renderSearchResults();
+}
+
+/** The changes Claude suggested, after the user's OK: one by one, like doing them by hand. */
+async function applyAsk(ask) {
+  const acts = ask.actions;
+  ask.actions = [];
+  ask.applying = true;
+  renderSearchResults();
+  let ok = 0;
+  for (const a of acts) {
+    try {
+      if (a.action === "delete") {
+        await net.deleteReminder(a.reminder_id);
+        S.reminders = S.reminders.filter((x) => x.id !== a.reminder_id);
+      } else {
+        const res = await net.updateReminder(a.reminder_id, a.action === "done" ? { done: true } : { due_at: a.due_at });
+        upsertReminder(res.reminder);
+        if (res.next) upsertReminder(res.next);
+      }
+      ok++;
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }
+  ask.applying = false;
+  ask.applied = ok === acts.length ? (ok === 1 ? "בוצע" : `בוצעו ${ok} השינויים`) : `בוצעו ${ok} מתוך ${acts.length}`;
+  saveCache();
+  render();
+  updateBadge();
+}
+
+/** A done note from before the last two weeks: not on the phone, so a tap offers to bring it back. */
+function olderRow(r, now) {
+  const content = h("div", { class: "rrow-content" },
+    h("span", { class: "check on", "aria-hidden": "true" }, icon("scribble")),
+    h("div", { class: "rrow-main" },
+      h("div", { class: "rrow-title" }, h("span", { class: "rrow-text" }, r.title)),
+      h("div", { class: "rrow-meta" },
+        h("span", { class: "meta" }, `הושלם ${formatDue(r.done_at, now)}`),
+        r.notes ? h("span", { class: "meta" }, r.notes.length > 50 ? `${r.notes.slice(0, 49)}…` : r.notes) : null)));
+  content.addEventListener("click", () => openMenu(content, [{
+    label: "להחזיר לרשימה", icon: "handBack",
+    run: async () => {
+      try {
+        const res = await net.updateReminder(r.id, { done: false });
+        upsertReminder(res.reminder);
+        saveCache();
+        render();
+        toast("חזר לרשימה");
+      } catch (e) { toast(errorText(e)); }
+    },
+  }]));
+  return h("div", { class: "rrow done", dataset: { id: r.id } }, content);
+}
+const liveRow = (r, now) => {
+  const live = S.reminders.find((x) => x.id === r.id);
+  return live ? reminderRow(live, now) : olderRow(r, now);
+};
+
+function askRow(q, prominent) {
+  return h("button", { class: `ask-row${prominent ? " prominent" : ""}`, onclick: () => askNudnik(q) },
+    h("span", { class: "row-icon", style: { background: "linear-gradient(135deg,#8B7CFF,#5A45E6)" } }, icon("sparkles")),
+    h("span", { class: "ask-label" }, h("strong", {}, "לשאול את נודניק"), h("span", {}, `״${q}״`)),
+    h("span", { class: "row-chevron" }, icon("chevron")));
+}
+
+function askCard(ask, now) {
+  if (ask.busy) {
+    return h("section", { class: "ask-card" }, h("div", { class: "thinking" }, h("span", { class: "spinner" }), h("span", { class: "hand" }, "נודניק חושב…")));
+  }
+  if (ask.error) {
+    return h("section", { class: "ask-card" },
+      h("p", { class: "ask-answer" }, ask.error),
+      h("button", { class: "btn btn-tinted btn-small", onclick: () => askNudnik(ask.q) }, "לנסות שוב"));
+  }
+  const verb = { move: "clock", done: "check", delete: "trash" };
+  // The answer on a note of its own; the reminders it is about under it, as in any list.
+  const refs = ask.reminders.length ? h("section", { class: "notebook ask-refs" }, ask.reminders.map((r) => liveRow(r, now))) : null;
+  return [h("section", { class: "ask-card" },
+    h("p", { class: "ask-answer hand" }, ask.answer),
+    ask.actions.length ? h("div", { class: "ask-actions" },
+      h("div", { class: "list" }, ask.actions.map((a) => h("div", { class: "row" },
+        h("span", { class: `ask-verb ${a.action}` }, icon(verb[a.action])),
+        h("span", { class: "row-title" }, a.title),
+        h("span", { class: "row-value" }, a.action === "move" ? formatDue(a.due_at, now) : a.action === "done" ? "בוצע" : "מחיקה")))),
+      h("div", { class: "ask-buttons" },
+        h("button", { class: "btn btn-prominent", onclick: () => applyAsk(ask) }, ask.actions.length > 1 ? `לבצע (${ask.actions.length})` : "לבצע"),
+        h("button", { class: "btn btn-gray", onclick: () => { ask.actions = []; renderSearchResults(); } }, "לא עכשיו"))) : null,
+    ask.applying ? h("div", { class: "thinking" }, h("span", { class: "spinner" })) : null,
+    ask.applied ? h("p", { class: "ask-done" }, icon("check"), ask.applied) : null), refs];
+}
+
+function renderSearchResults() {
+  const body = SR && $("#sheet-search .search-body");
+  if (!body) return;
+  const now = new Date();
+  const q = SR.q.trim();
+  if (!q) {
+    body.replaceChildren(
+      h("p", { class: "hint search-hint" }, "חיפוש בכל הפתקים, גם במה שכבר בוצע. ואפשר גם לשאול:"),
+      h("div", { class: "examples" }, ASK_CHIPS.map((c) => h("button", { class: "chip", onclick: () => { setSearchText(c); askNudnik(c); } }, c))),
+      h("p", { class: "hint" }, "שאלה עוברת ל־Claude. שינוי שהוא מציע מחכה לאישור."));
+    return;
+  }
+  const found = searchLocal(q);
+  const older = (SR.server?.q === q ? SR.server.items : []).filter((r) => r.done_at && !S.reminders.some((x) => x.id === r.id));
+  const open = found.filter((r) => !r.done_at)
+    .sort((a, b) => (a.due_at ? new Date(a.due_at) : Infinity) - (b.due_at ? new Date(b.due_at) : Infinity));
+  const done = [...found.filter((r) => r.done_at), ...older].sort((a, b) => new Date(b.done_at) - new Date(a.done_at));
+  const ask = SR.ask?.q === q ? askCard(SR.ask, now) : null;
+  const isQ = QUESTION.test(q);
+  const results = [];
+  if (open.length) {
+    results.push(h("h2", { class: "nb-head" }, h("span", { class: "hand" }, "פתוחים"), h("span", { class: "nb-count" }, String(open.length))),
+      ...open.map((r) => reminderRow(r, now)));
+  }
+  if (done.length) {
+    results.push(h("h2", { class: "nb-head" }, h("span", { class: "hand" }, "הושלמו")), ...done.slice(0, 40).map((r) => liveRow(r, now)));
+  }
+  const list = results.length ? h("section", { class: "notebook" }, results) : null;
+  const none = !results.length && !ask && !isQ
+    ? h("p", { class: "empty-text search-empty" }, `לא נמצא פתק עם ״${q}״`) : null;
+  body.replaceChildren(...[
+    ask ?? (isQ || !results.length ? askRow(q, true) : null),
+    none,
+    list,
+    !ask && !isQ && results.length ? askRow(q, false) : null,
+  ].flat().filter(Boolean));
 }
 
 // ============================================================ today's morning and evening messages
@@ -1351,7 +1752,8 @@ function changeSettings(patch, { rerender = true } = {}) {
   clearTimeout(settingsTimer);
   settingsTimer = setTimeout(async () => {
     try {
-      const res = await api.saveSettings(S.settings, S.tz);
+      const res = await send({ kind: "settings", settings: S.settings, tz: S.tz });
+      if (res.queued) { settingsSaved = seq; return; } // sent when the connection is back
       if (seq !== settingsSeq) return; // a newer change is on its way: its answer is the one to keep
       settingsSaved = seq;
       S.settings = withDefaults(res.settings);
@@ -1475,6 +1877,10 @@ function renderSettings() {
       h("div", { class: "list" },
         selectRow("להציק שוב", s.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "לא, פעם אחת מספיק" : nagLabel(n)]),
           (val) => changeSettings({ nag_every_min: Number(val) }), settingIcon("repeat", "var(--c-orange)")),
+        selectRow("איך הוא מציק", s.voice, VOICES.map(([k, name]) => [k, name]),
+          (val) => changeSettings({ voice: val }), settingIcon("waveform", "var(--c-pink)")),
+        h("div", { class: "row voice-sample" }, h("span", { class: "voice-quote" },
+          `״${(VOICES.find(([k]) => k === s.voice) ?? VOICES[0])[2]}״`)),
         switchRow("שעות שקט", s.quiet.enabled, (on) => changeSettings({ quiet: { enabled: on } }), settingIcon("moon", "var(--c-indigo)")),
         s.quiet.enabled ? h("div", { class: "row range-row" }, h("span", { class: "row-title" }, "בין"),
           timePill("שעות שקט מ־", s.quiet.from, (val) => ({ quiet: { from: val } })),
@@ -1918,10 +2324,10 @@ async function applyComposeActions(actions) {
   for (const a of actions) {
     try {
       if (a.action === "delete") {
-        await api.deleteReminder(a.reminder_id);
+        await net.deleteReminder(a.reminder_id);
         S.reminders = S.reminders.filter((x) => x.id !== a.reminder_id);
       } else {
-        const res = await api.updateReminder(a.reminder_id, a.action === "done" ? { done: true } : { due_at: a.due_at });
+        const res = await net.updateReminder(a.reminder_id, a.action === "done" ? { done: true } : { due_at: a.due_at });
         upsertReminder(res.reminder);
         if (res.next) upsertReminder(res.next);
       }
@@ -1956,6 +2362,7 @@ async function submitCompose() {
       renderCompose();
       return;
     }
+    if (navigator.onLine === false) { saveNoteOffline(c, text); return; }
     c.chat = looksLikeChat(text);
     c.phase = "thinking";
     c.voiceNote = null;
@@ -1973,6 +2380,7 @@ async function submitCompose() {
         ? "השיחה ארוכה, אז נקרא רק החלק האחרון שלה. אפשר לשנות הכל לפני השמירה"
         : "הטקסט ארוך, אז נקרא רק החלק הראשון שלו. אפשר לשנות הכל לפני השמירה";
     } catch (e) {
+      if (isOffline(e)) { saveNoteOffline(c, text); return; }
       c.items = fallbackItems(text, c.chat);
       c.fallback = true;
       c.aiNote = `${errorText(e)}. נשמר כמו שכתבת.`;
@@ -2014,7 +2422,7 @@ async function submitCompose() {
         if (n.delete) parts.push(n.delete === 1 ? "פתק נמחק" : `${n.delete} נמחקו`);
       }
       if (items.length) {
-        const res = await api.createReminders(items);
+        const res = await net.createReminders(items);
         res.reminders.forEach(upsertReminder);
         S.categories = res.categories;
         const first = res.reminders[0];
@@ -2037,6 +2445,18 @@ async function submitCompose() {
       toast(errorText(e));
     }
   }
+}
+
+/** No connection: the note waits on the phone as written, and Claude reads it when the connection is back. */
+function saveNoteOffline(c, text) {
+  queueOp({ kind: "note", id: uuid(), text, source: c.source });
+  if (C === c) {
+    C = null;
+    keepDraft(); // saved: no draft left
+    closeSheet($("#sheet-compose"));
+  }
+  render();
+  toast("אין חיבור. הפתק נשמר, ו־Claude יקרא אותו כשהחיבור יחזור");
 }
 
 /** The pad's mic button: start, or stop and send what was said. */
@@ -2201,7 +2621,7 @@ async function saveDetail({ quiet = false } = {}) {
   render();
   if (!Object.keys(patch).length) return;
   try {
-    const res = await api.updateReminder(id, patch);
+    const res = await net.updateReminder(id, patch);
     upsertReminder(res.reminder);
     saveCache();
     render();
@@ -2262,6 +2682,7 @@ function renderDetail() {
       nagInfo ? h("div", { class: "hero-nag hand" }, nagInfo) : null,
       r.progress ? h("div", { class: "progress-last" }, icon("pencil"), h("span", {}, r.progress),
         r.progress_at ? h("span", { class: "progress-ago" }, ` · ${agoText(r.progress_at, now)}`) : null) : null,
+      isStuck(r) ? stuckCard(r) : null,
       h("div", { class: "hero-actions" },
         h("button", { class: "btn btn-success", onclick: async () => { const id = r.id; await saveDetail({ quiet: true }); setDone(id, true); } }, icon("check"), "בוצע"),
         snoozeBtn,
@@ -2449,7 +2870,7 @@ async function tickSubtask(id, item, row) {
   const prev = r.subtasks;
   r.subtasks = D.subtasks.map((x) => ({ ...x }));
   try {
-    const res = await api.updateReminder(id, patch);
+    const res = await net.updateReminder(id, patch);
     upsertReminder(res.reminder);
     if (res.next) upsertReminder(res.next);
     saveCache();
@@ -2470,7 +2891,7 @@ async function tickSubtask(id, item, row) {
 
 async function undoListDone(id, subId) {
   try {
-    const res = await api.updateReminder(id, { done: false, check: { id: subId, done: false } });
+    const res = await net.updateReminder(id, { done: false, check: { id: subId, done: false } });
     upsertReminder(res.reminder);
     if (res.removed) S.reminders = S.reminders.filter((x) => x.id !== res.removed);
     saveCache();
@@ -2508,7 +2929,13 @@ async function sendProgress() {
   document.activeElement?.blur?.();
   renderProgress();
   try {
-    const res = await api.progress(id, PG.text.trim());
+    const res = await send({ kind: "progress", id, text: PG.text.trim() });
+    if (res.queued) {
+      render();
+      if (PG?.id === id) closeProgress();
+      toast("נשמר בטלפון. Claude יקרא את זה כשהחיבור יחזור");
+      return;
+    }
     upsertReminder(res.reminder);
     if (res.next) upsertReminder(res.next); // done, and it repeats: its next time
     saveCache();
@@ -2527,7 +2954,7 @@ async function sendProgress() {
 /** The next reminder after an update, picked again by hand. A repeating one is snoozed, so its series keeps its days. */
 async function moveProgressTime(r, iso) {
   try {
-    const res = await api.updateReminder(r.id, r.repeat ? { snooze_until: iso } : { due_at: iso });
+    const res = await net.updateReminder(r.id, r.repeat ? { snooze_until: iso } : { due_at: iso });
     upsertReminder(res.reminder);
     saveCache();
     render();
@@ -3159,7 +3586,7 @@ async function triageAct(r, act, rowEl) {
   if (act === "skip") return snooze(r.id, { skip: true }, "יחזור בפעם הבאה");
   const label = act === "today" ? `היום ב־${formatTime(at)}` : act === "week" ? "בעוד שבוע" : "מחר";
   try {
-    const res = await api.updateReminder(r.id, { due_at: at.toISOString() });
+    const res = await net.updateReminder(r.id, { due_at: at.toISOString() });
     upsertReminder(res.reminder);
     saveCache();
     render();
@@ -3175,7 +3602,7 @@ async function triageAllTomorrow() {
   let n = 0;
   for (const r of list) {
     try {
-      const res = await api.updateReminder(r.id, r.repeat ? { skip: true } : { due_at: laterDay(r, 1).toISOString() });
+      const res = await net.updateReminder(r.id, r.repeat ? { skip: true } : { due_at: laterDay(r, 1).toISOString() });
       upsertReminder(res.reminder);
       n++;
     } catch { /* the rest still move */ }
@@ -3746,8 +4173,10 @@ async function refresh() {
   try {
     const st = await api.state();
     S.categories = st.categories;
-    S.reminders = st.reminders;
-    if (!settingsPending()) S.settings = withDefaults(st.settings); // not while a change is being saved
+    // What still waits to be sent stays as the app showed it.
+    S.reminders = outbox.ops.reduce((list, op) => applyOp(list, op), st.reminders);
+    // not while a change is being saved, or waits for the connection
+    if (!settingsPending() && !outbox.ops.some((op) => op.kind === "settings")) S.settings = withDefaults(st.settings);
     S.share = st.share ?? null;
     S.me = st.me || S.me;
     S.partner = st.partner ?? null;
@@ -3790,7 +4219,7 @@ async function ensureSession() {
     return true;
   } catch (e) {
     if (e.code === "signup_closed" || e.code === "unknown_code") { S.joined = false; showView(); return false; }
-    if (e.code === "offline") toast("אין חיבור. מוצג המידע האחרון");
+    if (isOffline(e)) toast("אין חיבור. אפשר להמשיך כרגיל, והכל יישלח כשהחיבור יחזור");
     return Boolean(getKey());
   }
 }
@@ -3884,6 +4313,7 @@ async function boot() {
   makeSheet($("#sheet-triage"), { onRequestClose: closeTriage });
   makeSheet($("#sheet-key"), { onRequestClose: () => { closeSheet($("#sheet-key")); render(); } });
   makeSheet($("#sheet-usage"), { onRequestClose: closeUsageSheet });
+  makeSheet($("#sheet-search"), { onRequestClose: closeSearch });
 
   loadCache();
   readInviteParam();
@@ -3895,6 +4325,8 @@ async function boot() {
 
   try { S.config = await api.config(); } catch { S.config = { ai: null, stt: false }; }
   if (!(await ensureSession())) return;
+  showOffline();
+  await flush(); // what waited since the last time the app was open goes first
   await refresh();
   S.push = isDemo ? "unsupported" : await pushStatus();
   render();
@@ -3911,16 +4343,19 @@ async function boot() {
   setInterval(() => {
     ticks++;
     if (document.visibilityState !== "visible") return;
-    if (ticks % 4 === 0) refresh();
+    if (ticks % 4 === 0) { if (outbox.size) flush(); else refresh(); }
     else if (!document.querySelector("dialog.sheet[open]") && !document.querySelector(".rrow-content.dragging") && !isEditing()) render();
   }, 30_000);
   addEventListener("sheets-closed", () => {
     if (stale) { reloadWhenCalm(); return; }
     if (!document.querySelector("dialog.sheet[open]") && !isEditing()) render();
   });
+  // The connection comes and goes: the banner says so, and what waits goes out when it's back.
+  addEventListener("online", () => { showOffline(); render(); flush(); });
+  addEventListener("offline", () => { showOffline(); render(); });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      refresh();
+      if (outbox.size) flush(); else refresh();
       checkForUpdate(); // a new version takes over, and the page reloads when calm
     }
     reloadWhenCalm();
@@ -3933,6 +4368,7 @@ boot();
 if (isDemo) {
   window.nudnikDemo = {
     S, render, showView, navigate, openDetail, openProgress, openTriage, startOrganize, openCategoryEditor,
-    openPartnerSheet, openShareSheet, openKeySheet, openJoinSheet, openUsageSheet, openCompose,
+    openPartnerSheet, openShareSheet, openKeySheet, openJoinSheet, openUsageSheet, openCompose, openSearch, askNudnik,
+    breakIntoSteps,
   };
 }

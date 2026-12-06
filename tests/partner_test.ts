@@ -174,6 +174,27 @@ await tick();
 check(dekel.inbox[0]?.body === "⏰ הגיע הזמן · ביחד עם תומר" && tomer.inbox[0]?.body === "⏰ הגיע הזמן · ביחד עם דקל",
   "a task for both nags both", [dekel.inbox[0]?.body, tomer.inbox[0]?.body]);
 
+// Each hears the nags in the voice they picked: dekel picked the Polish grandmother, tomer kept the classic one.
+const voiced = await ok(dekel, "/settings", "PUT", { settings: { voice: "savta" } });
+check(voiced.settings.voice === "savta" && (await ok(dekel, "/settings", "PUT", { settings: { voice: "nonsense" } })).settings.voice === "classic",
+  "a voice is saved, and an unknown one falls back to the classic nudnik", voiced.settings);
+await ok(dekel, "/settings", "PUT", { settings: { voice: "savta" } });
+dekel.inbox.length = 0;
+tomer.inbox.length = 0;
+await sql`update nudnik.reminders set next_nag_at = now() - interval '1 second' where id = ${bank.id}`;
+await tick();
+const SAVTA_FIRST = ["לא, לא, אני לא אומרת כלום… רק שזה עוד לא נעשה", "אני לא רוצה להפריע. רק מזכירה. בשקט", "בשבילך אני עושה הכל, ובשביל זה… כלום?"];
+const CLASSIC_FIRST = ["רק מזכיר בעדינות 🙂", "עדיין פה, מחכה שזה ייעשה", "תזכורת קטנה, למקרה שזה התפספס"];
+check(SAVTA_FIRST.includes(dekel.inbox[0]?.body) && CLASSIC_FIRST.includes(tomer.inbox[0]?.body),
+  "the next nag: dekel's is the grandmother's, tomer's the classic", [dekel.inbox[0]?.body, tomer.inbox[0]?.body]);
+await sql`update nudnik.reminders set nag_count = 0, next_nag_at = now() - interval '1 second' where id = ${bank.id}`;
+dekel.inbox.length = 0;
+tomer.inbox.length = 0;
+await tick();
+check(dekel.inbox[0]?.body === "⏰ הגיע הזמן, מאמל׳ה · ביחד עם תומר" && tomer.inbox[0]?.body === "⏰ הגיע הזמן · ביחד עם דקל",
+  "the first notification in each voice too", [dekel.inbox[0]?.body, tomer.inbox[0]?.body]);
+await ok(dekel, "/settings", "PUT", { settings: { voice: "classic" } });
+
 // Early heads-ups follow the doer too.
 const soon = new Date(Date.now() + 26 * 3600_000).toISOString();
 const [gift] = (await ok(tomer, "/reminders", "POST", { items: [{ title: "לקנות מתנה לסבתא", due_at: soon, who: "partner" }] })).reminders;

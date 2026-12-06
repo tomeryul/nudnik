@@ -1234,3 +1234,213 @@ export function fitLead(want: Lead, fits: Lead[]): Lead | null {
   for (let i = LEADS.indexOf(want); i >= 0; i--) if (fits.includes(LEADS[i])) return LEADS[i];
   return null;
 }
+
+// ---------------------------------------------------------------- "תקוע?": small steps
+//
+// A reminder put off three times or more is usually too big or too vague to start.
+// On the user's tap (never by itself), one small call breaks it into steps for its
+// list, the first one tiny. About 400 tokens in, 60 out.
+
+export const STEPS_EFFORT = effortFromEnv("CLAUDE_STEPS_EFFORT", "low");
+const STEPS_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["steps"],
+  properties: { steps: { type: "array", items: { type: "string" } } },
+};
+export const STEPS_SYSTEM = `You help with one task in "נודניק" (Nudnik), a Hebrew reminders app that nags until a task is marked done. The user has put this task off again and again: it feels too big or too vague to start. Break it into small, concrete steps, in the order to do them.
+
+# Rules
+- 3 to 6 steps, in Hebrew.
+- The first step is tiny: 2 to 10 minutes, doable right now, with nothing to prepare first. "לפתוח את אתר העירייה ולמצוא את טופס ההנחה", not "להתארגן" or "לחשוב על זה".
+- Each step is one action in the infinitive ("להתקשר ל…", "לשלוח…", "לבחור…"), up to 50 characters, no period, no numbering.
+- Only what this task needs. Use its notes and where it stands, when given, and leave out what is already done.
+- When the task has open list items, they are the plan: break down only the first of them, the one it is stuck on.
+
+# Examples
+Task "לסדר את המחסן" → "לפנות מדף אחד ולזרוק מה שלא צריך", "למיין את מה שנשאר לשלוש ערמות", "להוריד לפח את ערמת הזבל", "לתת את ערמת המסירה לשכנים", "להחזיר את השאר למחסן לפי סוג"
+Task "להגיש בקשה להחזר מס" → "להיכנס לאתר רשות המסים ולמצוא את הטופס", "להוריד טופס 106 מהעבודה", "למלא את הטופס", "לצרף אישורים ולשלוח"`;
+
+export interface StepsTask {
+  title: string;
+  notes: string | null;
+  progress: string | null; // where it stands
+  open_items: string[]; // its list's open items, if any
+  postponed: number;
+}
+
+/** Small steps for a task that keeps being put off: 2 to 6 short lines, the first one tiny. */
+export async function breakSteps(
+  t: StepsTask,
+  opts: { effort?: Effort; system?: string; meter?: Meter } = {},
+): Promise<{ steps: string[]; usage: AiUsage | null }> {
+  let raw: unknown;
+  let usage: AiUsage | null = null;
+  if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
+    const m = await fakeModule();
+    raw = m.heuristicSteps ? m.heuristicSteps(t) : [];
+  } else {
+    const lines = [
+      `Task: "${t.title}"`,
+      t.notes ? `Notes: ${clip(t.notes.replace(/\s+/g, " ").trim(), 300)}` : null,
+      t.progress ? `Where it stands: ${t.progress}` : null,
+      t.open_items.length ? `Open list items, in order:\n${t.open_items.slice(0, 12).map((x) => `- ${clip(x, 80)}`).join("\n")}` : null,
+      `Put off ${t.postponed} times so far.`,
+    ];
+    const out = await callJson<{ steps: string[] }>({
+      system: opts.system ?? STEPS_SYSTEM,
+      user: lines.filter(Boolean).join("\n"),
+      schema: STEPS_SCHEMA,
+      effort: opts.effort ?? STEPS_EFFORT,
+      maxTokens: 2000,
+      meter: opts.meter,
+    });
+    raw = out.data.steps;
+    usage = out.usage;
+  }
+  const seen = new Set<string>();
+  const steps = (Array.isArray(raw) ? raw : [])
+    .filter((s): s is string => typeof s === "string")
+    // "1. ", "2) ", "- ", "• " go; a number that belongs to the step ("10 דקות רק להתחיל") stays.
+    .map((s) => clip(s.replace(/\s+/g, " ").trim().replace(/^(?:[-–•*]\s*|\d{1,2}\s*[.)]\s*|\d{1,2}\s+[-–]\s+)/u, "").replace(/[.。]+$/u, "").trim(), 80))
+    .filter((s) => s && !seen.has(s) && seen.add(s))
+    .slice(0, 6);
+  if (steps.length < 2) throw new AiError("ai_bad_output", "too few steps");
+  return { steps, usage };
+}
+
+// ---------------------------------------------------------------- asking נודניק
+//
+// The search field also takes a question: "מה יש לי מחר?", "מתי שילמתי ארנונה?",
+// "תזיז את כל מה שבשישי לראשון". One call with the user's reminders, open and done,
+// as short handles. Changes come back as suggestions that the user confirms in the
+// app; nothing is changed here.
+
+export const ASK_EFFORT = effortFromEnv("CLAUDE_ASK_EFFORT", "low");
+const ASK_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["answer", "refs", "actions"],
+  properties: {
+    answer: { type: "string" },
+    refs: { type: "array", items: { type: "string" } },
+    actions: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["reminder", "action", "due_local"],
+        properties: {
+          reminder: { type: "string" },
+          action: { type: "string", enum: ["done", "move", "delete"] },
+          due_local: nullable({ type: "string", description: "YYYY-MM-DDTHH:mm, for move" }),
+        },
+      },
+    },
+  },
+};
+export const ASK_SYSTEM = `You answer the user's question about their own reminders in "נודניק" (Nudnik), a Hebrew reminders app. You get NOW with a calendar, the open reminders (handles r1, r2, …) and the ones marked done (handles d1, d2, …, newest first). Answer with three fields.
+
+# answer
+A short answer in Hebrew: at most 3 lines, up to 300 characters.
+- Only facts from the lists. When nothing fits, say so plainly: "לא מצאתי תזכורת על ארנונה".
+- Times as people say them, read from NOW and the calendar: "מחר ב־10:00", "ביום שלישי", "ב־3 בנובמבר". Done ones by when they were done: "סומן בוצע ב־12 בנובמבר".
+- When the question asks for a list ("מה יש לי מחר?"), name how many and the most important; refs carries the rest.
+- No second-person verbs ("שילמת", "תעשה"): "סומן בוצע ב־…", "מחר יש 3 דברים".
+- For a change request, say briefly what would change ("להעביר 3 תזכורות משישי לראשון"); the app asks the user before it does it.
+
+# refs
+The handles the answer is about, in the order of the answer, up to 12. [] when none.
+
+# actions
+Only when the user asks to change reminders: "תזיז / תעביר / תדחה" → "move" with the new due_local; "סיימתי / תסמן שעשיתי" → "done"; "תמחק / תבטל" → "delete". One entry for each open reminder (r handles only). Otherwise [].
+- due_local for "move": local "YYYY-MM-DDTHH:mm", later than NOW. Keep each reminder's hour unless the user names another; "מה שבשישי" means the open reminders whose time falls on the coming Friday.
+
+# Example
+NOW: 2026-12-03 18:00, Thursday. Open: r1 "לשלם ארנונה" 2026-12-04 10:00; r2 "לקנות חלה" 2026-12-04 12:00. Done: d1 "לשלם ארנונה" due 2026-11-04 10:00, done 2026-11-05 09:12.
+- "מתי שילמתי ארנונה?" → answer "ב־5 בנובמבר, וגם מחר ב־10:00 יש תשלום ארנונה פתוח", refs [d1, r1], actions []
+- "תזיז את כל מה שבשישי לראשון" → answer "להעביר 2 תזכורות משישי לראשון, באותן השעות", refs [r1, r2], actions r1 move 2026-12-06T10:00, r2 move 2026-12-06T12:00`;
+
+export interface AskReminder {
+  id: string;
+  title: string;
+  due_local: string | null;
+  done_local: string | null; // null: still open
+  repeat: string | null;
+  progress: string | null;
+  place: string | null;
+}
+export interface AskAction {
+  reminder_id: string;
+  action: "done" | "move" | "delete";
+  due_local: string | null;
+}
+
+/** One question about the user's reminders: a short answer, the reminders it is about, and changes to suggest. */
+export async function askNudnik(
+  question: string,
+  now: NowInfo,
+  open: AskReminder[],
+  done: AskReminder[],
+  opts: { effort?: Effort; system?: string; meter?: Meter } = {},
+): Promise<{ answer: string; refs: string[]; actions: AskAction[]; usage: AiUsage | null }> {
+  const byHandle = new Map<string, AskReminder>();
+  const line = (r: AskReminder, handle: string) => {
+    byHandle.set(handle, r);
+    const when = r.due_local ? r.due_local.replace("T", " ") : r.place ? `waits for a place (${r.place})` : "no time";
+    return `- ${handle}: ${clip(r.title, 100)} · ${when}` +
+      (r.done_local ? ` · done ${r.done_local.replace("T", " ")}` : "") +
+      (r.repeat ? ` · repeats ${r.repeat}` : "") +
+      (r.progress ? ` · stands: ${clip(r.progress, 60)}` : "");
+  };
+  const openLines = open.map((r, i) => line(r, `r${i + 1}`));
+  const doneLines = done.map((r, i) => line(r, `d${i + 1}`));
+  let data: { answer?: unknown; refs?: unknown; actions?: { reminder?: unknown; action?: unknown; due_local?: unknown }[] };
+  let usage: AiUsage | null = null;
+  if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
+    const m = await fakeModule();
+    const handles = [...byHandle.entries()].map(([handle, r]) => ({ handle, ...r }));
+    data = m.heuristicAsk ? m.heuristicAsk(question, handles, now.local) : { answer: "", refs: [], actions: [] };
+  } else {
+    const out = await callJson<typeof data>({
+      system: opts.system ?? ASK_SYSTEM,
+      user: [
+        describeNow(now),
+        "",
+        "Open reminders:",
+        openLines.join("\n") || "(none)",
+        "",
+        "Done, newest first:",
+        doneLines.join("\n") || "(none)",
+        "",
+        `The question:\n"""\n${question}\n"""`,
+      ].join("\n"),
+      schema: ASK_SCHEMA,
+      effort: opts.effort ?? ASK_EFFORT,
+      maxTokens: 4000,
+      meter: opts.meter,
+    });
+    data = out.data;
+    usage = out.usage;
+  }
+  const answer = typeof data.answer === "string" ? clip(data.answer.trim(), 400) : "";
+  const refs = [...new Set((Array.isArray(data.refs) ? data.refs : []).map((x) => String(x).trim()))]
+    .map((h) => byHandle.get(h)?.id)
+    .filter((x): x is string => Boolean(x))
+    .slice(0, 12);
+  const seen = new Set<string>();
+  const actions: AskAction[] = [];
+  for (const a of Array.isArray(data.actions) ? data.actions : []) {
+    const handle = String(a?.reminder ?? "").trim();
+    const r = handle.startsWith("r") ? byHandle.get(handle) : undefined;
+    const action = a?.action as AskAction["action"];
+    if (!r || seen.has(r.id) || !["done", "move", "delete"].includes(action)) continue;
+    const due = action === "move" && typeof a.due_local === "string" && LOCAL_RE.test(a.due_local) && a.due_local > now.local
+      ? a.due_local
+      : null;
+    if (action === "move" && !due) continue;
+    seen.add(r.id);
+    actions.push({ reminder_id: r.id, action, due_local: due });
+  }
+  return { answer, refs, actions, usage };
+}

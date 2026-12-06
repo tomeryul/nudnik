@@ -22,7 +22,7 @@ Deno.env.set("NUDNIK_DB_URL", DB);
 Deno.env.set("NUDNIK_FAKE_AI", "1");
 Deno.env.set("NUDNIK_FAKE_AI_MODULE", new URL("../web/parse-heuristic.js", import.meta.url).href);
 Deno.env.delete("ANTHROPIC_API_KEY");
-const { handle, runTick, nagBody, nagLine, listLine, cleanSubtasks } = await import("../supabase/functions/nudnik/app.ts");
+const { handle, runTick, nagBody, nagLine, listLine, cleanSubtasks, VOICES } = await import("../supabase/functions/nudnik/app.ts");
 const { localDateTimeStr } = await import("../supabase/functions/nudnik/time.ts");
 
 const tz = "Asia/Jerusalem";
@@ -49,6 +49,20 @@ check(lines.every((l) => l && l.length <= 70), "a fixed line for every nag", lin
 check(new Set(lines).size === lines.length, "no line twice in a row of nags", lines);
 check(nagLine(1, "a") !== nagLine(1, "b") || nagLine(1, "c") !== nagLine(1, "a"), "different reminders get different variants");
 check(!lines.some((l) => /(?:^|\s)(?:אתה|את)(?:\s|$)|תתקשר|תעשה|תסיים/.test(l)), "no gendered 'you'", lines);
+// The voices (settings ← "איך הוא מציק"): fixed lines too, and the classic one is what nobody picked.
+for (const [key, v] of Object.entries(VOICES) as [string, any][]) {
+  const all = [v.now, v.alone, ...v.steps.flat(), ...v.loop];
+  check(v.steps.length === 3 && v.steps.every((x: string[]) => x.length === 3) && v.loop.length >= 6, `${key}: three steps of three, and a loop`);
+  check(all.every((l) => l && l.length <= 70) && new Set(all).size === all.length, `${key}: short lines, none twice`, all);
+  // "את" only as the object marker ("סוגרים את זה"), never as "you".
+  check(!all.some((l) => /(?:^|\s)אתה(?:\s|$)|(?:^|\s)את(?!\s+(?:זה|שלהם))(?:[\s,.?!]|$)|תתקשר|תעשה|תסיים|תעשי|תסיימי/.test(l)),
+    `${key}: no gendered 'you'`, all.filter((l) => /(?:^|\s)את(?:\s|$)/.test(l)));
+  const run = [1, 2, 3, 4, 5, 9].map((n) => nagLine(n, "0f8fad5b-d9cb-469f-a165-70867728950e", key));
+  check(new Set(run).size === run.length && run.every((l) => all.includes(l)), `${key}: its own lines, in order`, run);
+  check(nagBody({ nag_count: 0, nag_lines: [], notes: "בתיק" }, null, key) === `⏰ ${v.now} · בתיק`, `${key}: its first notification`);
+}
+check(nagLine(4, "x", "nonsense") === nagLine(4, "x") && nagLine(4, "x", "classic") === nagLine(4, "x"), "no voice, or an unknown one: the classic nudnik");
+check(nagBody({ nag_count: 0, nag_lines: [], notes: null }, null, "coach") === "⏰ הגיע הזמן! יאללה, מתחילים 💪", "the coach starts the workout");
 check(nagBody({ nag_count: 2, nag_lines: ["א", "ב", "ג", "ד"], notes: null }) === "ב", "an older reminder keeps Claude's lines");
 check(nagBody({ nag_count: 6, nag_lines: ["א", "ב", "ג", "ד"], notes: null, id: "x" }) === nagLine(6, "x"), "…and fixed lines after them");
 const list = [{ id: "a1b2", text: "חליפה", done: true }, { id: "c3d4", text: "גרביים", done: false }, { id: "e5f6", text: "מטען", done: false }];

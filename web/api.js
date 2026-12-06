@@ -61,6 +61,12 @@ class HttpApi {
   deleteReminder(id) { return this.req(`/reminders/${id}`, { method: "DELETE" }); }
   /** "מה התקדם?": Claude marks it done, or notes where it stands and when to remind next. */
   progress(id, text) { return this.req(`/reminders/${id}/progress`, { method: "POST", body: { text } }); }
+  /** "תקוע?": Claude breaks a reminder put off again and again into small steps for its list. */
+  steps(id) { return this.req(`/reminders/${id}/steps`, { method: "POST", body: {} }); }
+  /** Every reminder with these words, done ones from long ago too. No Claude. */
+  search(q) { return this.req(`/search?q=${encodeURIComponent(q)}`); }
+  /** A question about the reminders: an answer, the reminders it's about, and changes to confirm. */
+  ask(text) { return this.req("/ask", { method: "POST", body: { text } }); }
   createCategory(c) { return this.req("/categories", { method: "POST", body: c }); }
   updateCategory(id, c) { return this.req(`/categories/${id}`, { method: "PATCH", body: c }); }
   deleteCategory(id) { return this.req(`/categories/${id}`, { method: "DELETE" }); }
