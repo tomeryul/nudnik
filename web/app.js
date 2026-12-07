@@ -987,8 +987,8 @@ function freeToday() {
 function renderHome() {
   const v = $(VIEWS.home);
   const now = new Date();
-  // The strip design can show another day of the coming week here; the list design shows today only.
-  const sel = UPCOMING === "strip" ? homeDay(now) : null;
+  // Today, or another day of the coming week picked on the strip.
+  const sel = homeDay(now);
   const selD = sel ? keyDate(sel) : null;
   const tomorrow = selD && dayDiff(selD, now) === 1;
   const heading = !selD ? "היום" : tomorrow ? "מחר" : longDay.format(selD);
@@ -1008,7 +1008,7 @@ function renderHome() {
     h("h1", { class: "large-title", id: "home-title" }, heading),
     h("button", { class: "title-hand hand title-link", "aria-label": `${sub}, לוח חודשי`, onclick: () => openCalendar(sel) },
       sub));
-  const strip = UPCOMING === "strip" && S.loaded ? weekBar(now, sel) : null;
+  const strip = S.loaded ? weekBar(now, sel) : null;
   const body = sel ? [] : [...banners()];
   if (!S.loaded) {
     body.push(h("section", { class: "notebook" },
@@ -1024,16 +1024,13 @@ function renderHome() {
       body.push(h("h2", { class: "fridge-label" }, icon("bellRing"), "על המקרר"),
         h("div", { class: "fridge" }, g.fridge.map((r, i) => stickyNote(r, now, i))));
     }
-    // Only today here: the other days are a tap away (strip) or summed up under it (list).
+    // Only today here: the other days are a tap away on the strip, the rest in the calendar.
     const today = [...g.today, ...g.doneToday];
     if (!myOpen().length) body.push(emptyNote(g.doneToday.length));
     else if (today.length) body.push(notebook([{ title: g.fridge.length ? "עוד היום" : "היום", items: today, when: "time" }], now));
     else if (!g.fridge.length) body.push(freeToday());
-    if (UPCOMING === "list") body.push(comingUp(g, now));
-    else {
-      const aside = asideRows(g);
-      if (aside.length) body.push(h("div", { class: "list home-aside" }, aside));
-    }
+    const aside = asideRows(g);
+    if (aside.length) body.push(h("div", { class: "list home-aside" }, aside));
   }
   v.replaceChildren(...[navbar, title, strip, ...body].filter(Boolean));
   observeTitle(v);
@@ -1314,13 +1311,11 @@ function dailyMessage(d, latest) {
   return msg;
 }
 
-// ============================================================ what is coming: two designs, until tomer picks one
-// "strip": seven days pinned at the top of home; a tap shows that day right there.
-// "list":  under today, the next note in big letters, then the coming days in short.
-// ?up=strip or ?up=list picks one for the preview; the one not picked goes away.
-const UPCOMING = new URLSearchParams(location.search).get("up") === "list" ? "list" : "strip";
+// ============================================================ the coming week: seven days pinned at the top of home
+// A tap on a day shows it right there on home, in place of today, so nothing that is
+// coming needs a search or the calendar.
 
-/** The day home shows (strip design): a day key within the coming week, or null for today. */
+/** The day home shows: a day key within the coming week, or null for today. */
 function homeDay(now) {
   const k = S.homeDay;
   if (!k) return null;
@@ -1373,7 +1368,7 @@ function weekBar(now, sel) {
     })));
 }
 
-/** Another day of the coming week on home (strip design): its notes, and a note for it. */
+/** Another day of the coming week on home: its notes, and a note for it. */
 function otherDay(k, now) {
   const d = keyDate(k);
   const diff = dayDiff(d, now);
@@ -1401,92 +1396,6 @@ function asideRows(g) {
       settingIcon("heart", "var(--c-pink)"), h("span", { class: "row-title" }, `אצל ${partnerName()}`),
       h("span", { class: "row-value" }, String(away)), icon("chevron")) : null,
   ].filter(Boolean);
-}
-
-/** A day in a word: "מחר", "רביעי", or "ראשון 13.12" from next week on. */
-function dayWord(d, now) {
-  const diff = dayDiff(d, now);
-  const name = longDay.format(d).replace(/^יום\s+/, "");
-  return diff === 0 ? "היום" : diff === 1 ? "מחר" : diff < 7 ? name : `${name} ${d.getDate()}.${d.getMonth() + 1}`;
-}
-
-/**
- * The list design: the next note on a card of its own ("מחר 09:00"), then what comes
- * after it, by day for the rest of this week, then next week, in short. A day's
- * heading opens it in the calendar.
- */
-function comingUp(g, now) {
-  const ahead = [...g.tomorrow, ...g.later];
-  const aside = asideRows(g);
-  if (!ahead.length && !aside.length) return null;
-  const [first, ...rest] = ahead;
-
-  let hero = null;
-  if (first) {
-    const d = new Date(first.due_at);
-    const cat = catById(first.category_id);
-    const list = listCount(first);
-    hero = h("button", {
-      class: "next-card", style: { "--c": catColor(cat) }, onclick: () => openDetail(first.id),
-      "aria-label": `הבא בתור: ${first.title}, ${dayWord(d, now)} ב־${formatTime(d)}`,
-    },
-      h("span", { class: "next-when" },
-        h("span", { class: "next-day" }, dayWord(d, now)),
-        h("span", { class: "next-time hand" }, formatTime(d))),
-      h("span", { class: "next-main" },
-        h("span", { class: "next-label" }, "הבא בתור"),
-        h("span", { class: "next-title" }, first.title,
-          first.priority === "high" ? h("span", { class: "prio" }, " !!") : null),
-        h("span", { class: "next-meta" },
-          cat ? catTag(cat) : null,
-          first.repeat ? h("span", { class: "meta" }, icon("repeat"), repeatText(first.repeat)) : null,
-          list ? h("span", { class: "meta" }, icon("list"), list.short) : null)));
-  }
-
-  // Days of this week (to Saturday) one by one; next week as one; the rest as a count.
-  const today = startOfDay(now);
-  const endWeek = new Date(today); endWeek.setDate(endWeek.getDate() + (6 - today.getDay()));
-  const endNext = new Date(endWeek); endNext.setDate(endNext.getDate() + 7);
-  const groups = [];
-  let beyond = [];
-  for (const r of rest) {
-    const d = new Date(r.due_at);
-    if (d > endNext) { beyond.push(r); continue; }
-    const thisWeek = startOfDay(d) <= endWeek;
-    const key = thisWeek ? dayKey(d) : "next-week";
-    let gr = groups.find((x) => x.key === key);
-    if (!gr) groups.push(gr = { key, day: startOfDay(d), title: thisWeek ? dayWord(d, now) : "בשבוע הבא", week: !thisWeek, items: [] });
-    gr.items.push(r);
-  }
-  const MAX = 3;
-  const days = groups.map((gr) => h("div", { class: "cu-day" },
-    h("button", { class: "cu-head", onclick: () => openCalendar(dayKey(gr.day)) },
-      h("span", { class: "cu-name" }, gr.title),
-      gr.week ? null : h("span", { class: "cu-date" }, `${gr.day.getDate()}.${gr.day.getMonth() + 1}`),
-      h("span", { class: "cu-count" }, countText(gr.items.length)), icon("chevron")),
-    gr.items.slice(0, MAX).map((r) => {
-      const d = new Date(r.due_at);
-      return h("button", { class: "peek-row", onclick: () => openDetail(r.id) },
-        h("span", { class: "peek-time hand" }, gr.week ? h("small", {}, WEEKDAYS[d.getDay()]) : null, formatTime(d)),
-        h("span", { class: "peek-title" }, r.title),
-        r.priority === "high" ? h("span", { class: "prio", "aria-label": "עדיפות גבוהה" }, "!!") : null);
-    }),
-    gr.items.length > MAX ? h("button", { class: "peek-more", onclick: () => openCalendar(dayKey(gr.day)) },
-      gr.items.length - MAX === 1 ? "ועוד אחת" : `ועוד ${gr.items.length - MAX}`) : null));
-  if (beyond.length) {
-    const d = new Date(beyond[0].due_at);
-    days.push(h("button", { class: "cu-head cu-beyond", onclick: () => openCalendar(dayKey(d)) },
-      h("span", { class: "cu-name" }, "בהמשך"),
-      h("span", { class: "cu-count" }, `${countText(beyond.length)}, הראשונה ב־${d.getDate()}.${d.getMonth() + 1}`), icon("chevron")));
-  }
-
-  return h("section", { class: "coming" },
-    h("div", { class: "nb-head" },
-      h("h2", { class: "hand" }, "בקרוב"),
-      h("button", { class: "upnext-all", onclick: () => openCalendar() }, "לוח חודשי", icon("chevron"))),
-    hero,
-    days.length ? h("div", { class: "cu-days" }, days) : null,
-    aside.length ? h("div", { class: "list upnext-links" }, aside) : null);
 }
 
 const countText = (n) => (n === 0 ? "אין משימות" : n === 1 ? "משימה אחת" : `${n} משימות`);

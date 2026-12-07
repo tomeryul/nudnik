@@ -199,7 +199,7 @@ await page.keyboard.press("Enter");
 await page.waitForTimeout(300);
 ok(await page.evaluate(() => Boolean(document.activeElement?.matches(".menu button"))), "from the keyboard, its first choice");
 
-// 11. what is coming, strip design (the default): seven days pinned on home, a tap shows the day right there
+// 11. the coming week: seven days pinned on home, a tap shows the day right there
 await fresh();
 ok(await page.locator("#view-home .week-bar .wb-day").count() === 7, "seven days in the strip");
 ok(await page.locator(".wb-day").first().getAttribute("aria-pressed") === "true", "today is the day on show");
@@ -220,18 +220,6 @@ await page.evaluate(() => scrollTo(0, 700));
 await page.waitForTimeout(300);
 box = await page.locator(".week-bar-in").boundingBox();
 ok(box.y > 40 && box.y < 80, `the strip stays under the bar on a scroll (y ${Math.round(box.y)})`);
-
-// 12. what is coming, list design (?up=list): the next note big, then the coming days in short
-await page.goto(`${base}/index.html?demo&up=list`);
-await page.evaluate(() => { localStorage.clear(); localStorage.setItem("nudnik.key-saved", "1"); });
-await page.reload(); await page.waitForTimeout(700);
-ok(!(await page.locator(".week-bar").count()), "no strip in the list design");
-const hero = page.locator(".next-card");
-ok((await hero.textContent()).includes("לקבוע טסט לרכב") && (await hero.textContent()).includes("מחר"), "the next note, with its day");
-ok(await page.locator(".cu-day .peek-row", { hasText: "לקבוע טסט לרכב" }).count() === 0, "and not again in the list under it");
-await page.locator(".cu-head").first().tap();
-await page.waitForTimeout(450);
-ok(await page.evaluate(() => window.nudnikDemo.S.tab === "cal" && window.nudnikDemo.S.cal.day === "2026-12-07"), "a day's heading opens that day");
 
 console.log(errors.length ? `page errors: ${errors.join(" | ")}` : "no page errors");
 console.log(fails ? `${fails} FAILED` : "all passed");
