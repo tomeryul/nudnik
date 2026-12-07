@@ -4,7 +4,8 @@
 //   GET  /state                  categories + reminders + settings + the last morning/evening messages
 //   POST /parse                  Claude: note or pasted chat -> proposed reminders (not saved)
 //   POST /reminders              save reminders (creates categories as needed)
-//   PATCH/DELETE /reminders/:id  edit, complete, snooze, delete; tick one item of its list (`check`)
+//   PATCH/DELETE /reminders/:id  edit, complete, snooze, skip, delete; tick one item of its list (`check`);
+//                                DELETE ?following=1: a repeating one from this time on
 //   POST /reminders/:id/progress Claude: "how is it going" in the user's words -> done, or where it stands + next reminder
 //   POST/PATCH/DELETE /categories[/:id]
 //   POST /organize, /organize/apply   Claude regroups everything
@@ -871,10 +872,23 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       });
     } else if (b.place === null) set.place = null;
   }
-  // Skip this time: a repeating reminder jumps to its next time without being marked done.
+  // Skip this time ("לדלג", or deleting only this time of a series): a repeating reminder
+  // jumps to its next time without being marked done. Its list starts over, all unticked,
+  // as for the next time of one marked done: this time's ticks are not the next one's.
   if (b.skip === true && curRepeat && cur.due_at && !cur.done_at) {
     const due = zonedToUtc(nextAfterNow(curRepeat, localOf(cur.due_at, user.tz), user.tz), user.tz);
     Object.assign(set, { due_at: due, next_nag_at: due, nag_count: 0, last_nagged_at: null });
+    if (!list && cleanSubtasks(cur.subtasks)?.some((x) => x.done)) set.subtasks = sql.json(freshSubtasks(cur.subtasks) as any);
+  }
+  // Undo of a skip: back to that time, with the series' rule as it is (a time moved by
+  // hand would carry the series along). The list comes back with `subtasks`.
+  if (b.unskip !== undefined && curRepeat && !cur.done_at && b.due_at === undefined && b.skip === undefined) {
+    const due = isoOrNull(b.unskip, "unskip");
+    if (due) {
+      Object.assign(set, {
+        due_at: due, next_nag_at: due > now ? due : new Date(now.getTime() + 60_000), nag_count: 0, last_nagged_at: null,
+      });
+    }
   }
   const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
   if (b.heads_up !== undefined) {
@@ -1251,17 +1265,42 @@ function headsUpAt(due: Date | null, lead: Lead, tz: string, now: Date): Date | 
   return at > now ? at : null;
 }
 
-async function routeDeleteReminder(sql: Sql, user: User, id: string) {
-  const [r]: any[] = await sql`
-    delete from nudnik.reminders where id = ${id} and user_id = ${user.id}
-    returning id, category_id, title, notes, due_at, priority, nag_every_min, nag_lines, done_at, source, repeat, place, subtasks,
-      case when together then 'both' when assignee_id is null then 'me' else 'partner' end as who`;
-  if (!r) {
+/**
+ * Deletes a reminder. `?following=1` on one time of a repeating reminder deletes the
+ * series from there on: this time and every time after it (the times marked done after
+ * it, and the one still open), but not the times before it. An open time is already the
+ * last of its series, so for it the two are the same. Only this time of an open one is
+ * a skip (PATCH `skip`), not a delete. The deleted rows come back for an undo: `deleted`
+ * (the one asked for) and `following` (the rest, in order).
+ */
+async function routeDeleteReminder(sql: Sql, req: Request, user: User, id: string) {
+  const following = ["1", "true"].includes(new URL(req.url).searchParams.get("following") ?? "");
+  const rows: any[] = await sql`
+    with recursive series as (
+      select id, series_next, 0 as n from nudnik.reminders where id = ${id} and user_id = ${user.id}
+      union all
+      select r.id, r.series_next, s.n + 1 from series s join nudnik.reminders r on r.id = s.series_next
+      where r.user_id = ${user.id} and s.n < ${following ? 1000 : 0}
+    )
+    delete from nudnik.reminders r using series s where r.id = s.id
+    returning s.n, r.series_next, r.id, r.category_id, r.title, r.notes, r.due_at, r.priority, r.nag_every_min, r.nag_lines,
+      r.done_at, r.source, r.repeat, r.place, r.subtasks,
+      case when r.together then 'both' when r.assignee_id is null then 'me' else 'partner' end as who`;
+  if (!rows.length) {
     // A reminder from the partner can be handed back, not deleted.
     const [theirs] = await sql`select 1 from nudnik.reminders where id = ${id} and assignee_id = ${user.id}`;
     throw new HttpError(theirs ? 403 : 404, theirs ? "not_owner" : "not_found");
   }
-  return json({ deleted: r });
+  rows.sort((a, b) => a.n - b.n);
+  // Only this time, done, out of the middle of a series: the time before it now leads to
+  // the one after it, so the series still holds together.
+  if (!following && rows[0].series_next) {
+    await sql`
+      update nudnik.reminders set series_next = ${rows[0].series_next}
+      where series_next = ${id} and user_id = ${user.id}`;
+  }
+  const [r, ...rest] = rows.map(({ n: _, series_next: __, ...x }) => x);
+  return json({ deleted: r, following: following ? rest : undefined });
 }
 
 async function routeCategory(sql: Sql, req: Request, user: User, id: string | null) {
@@ -2937,7 +2976,7 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/ask" && m === "POST") return await routeAsk(sql, req, user);
     if (parts[0] === "reminders" && parts.length === 2 && isUuid(parts[1])) {
       if (m === "PATCH") return await routeUpdateReminder(sql, req, user, parts[1]);
-      if (m === "DELETE") return await routeDeleteReminder(sql, user, parts[1]);
+      if (m === "DELETE") return await routeDeleteReminder(sql, req, user, parts[1]);
     }
     if (parts[0] === "categories") {
       if (parts.length === 1 && m === "POST") return await routeCategory(sql, req, user, null);
