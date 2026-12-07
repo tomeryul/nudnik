@@ -226,8 +226,12 @@ export class MockApi {
         r.series_next = null;
       }
     }
-    if (patch.skip && r.repeat && r.due_at) {
+    if (patch.skip && r.repeat && r.due_at && !r.done_at) {
       r.due_at = demoNext(r.repeat, r.due_at); r.next_nag_at = r.due_at; r.nag_count = 0;
+      if (patch.subtasks === undefined) r.subtasks = (r.subtasks || []).map((x) => ({ ...x, done: false }));
+    }
+    if (patch.unskip && r.repeat && !r.done_at && patch.due_at === undefined && patch.skip === undefined) {
+      r.due_at = patch.unskip; r.next_nag_at = patch.unskip; r.nag_count = 0;
     }
     if (patch.snooze_min || patch.snooze_until) {
       // Like the server: "later" puts it off to that time (never earlier than its own time).
@@ -307,11 +311,17 @@ export class MockApi {
     const at = out.done ? null : res.reminder.next_nag_at || res.reminder.due_at;
     return { ...res, done: out.done, status: out.status, next_at: at, kept: !out.done && !next };
   }
-  async deleteReminder(id) {
+  async deleteReminder(id, following = false) {
     const r = this.db.reminders.find((x) => x.id === id);
-    this.db.reminders = this.db.reminders.filter((x) => x.id !== id);
+    // Like the server: from a time of a series on, the times after it go too.
+    const gone = [];
+    for (let x = r; following && x?.series_next;) {
+      x = this.db.reminders.find((y) => y.id === x.series_next);
+      if (x) gone.push(x);
+    }
+    this.db.reminders = this.db.reminders.filter((x) => x.id !== id && !gone.includes(x));
     this.save();
-    return { deleted: r };
+    return { deleted: r, following: following ? gone : undefined };
   }
   async createCategory(c) { const id = this.ensureCat(c); this.save(); return { id, categories: this.cats() }; }
   async updateCategory(id, c) {

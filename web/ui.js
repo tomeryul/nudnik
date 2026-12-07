@@ -220,6 +220,52 @@ export function closeMenu() {
 }
 addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
 
+// ------------------------------------------------------------ action sheet
+/**
+ * The choices an action brings up, as on iPhone ("only this time, or all of them?"): from
+ * the bottom, the action's own choices together (destructive ones in red), and "ביטול"
+ * apart under them. Resolves with the `value` of the choice, or null: "ביטול", a tap
+ * outside, Escape. A modal <dialog> of its own, so it comes up over an open sheet too.
+ */
+export function actionSheet({ title, message, actions, cancel = "ביטול" }) {
+  return new Promise((resolve) => {
+    document.querySelectorAll("dialog.action-sheet").forEach((d) => d.remove());
+    closeMenu();
+    const locked = document.documentElement.style.overflow === "hidden";
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      dialog.classList.add("closing");
+      setTimeout(() => {
+        dialog.close();
+        dialog.remove();
+        if (!locked && !document.querySelector("dialog[open]")) document.documentElement.style.overflow = "";
+      }, matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 200);
+      resolve(value);
+    };
+    const head = title || message
+      ? h("div", { class: "as-head" },
+        title ? h("p", { class: "as-title", id: "as-title" }, title) : null,
+        message ? h("p", { class: "as-message", id: "as-message" }, message) : null)
+      : null;
+    const dialog = h("dialog", {
+      class: "action-sheet", "aria-labelledby": title ? "as-title" : null, "aria-describedby": message ? "as-message" : null,
+    },
+    h("div", { class: "as-group" }, head,
+      actions.map((a) => h("button", { class: `as-btn${a.destructive ? " destructive" : ""}`, onclick: () => finish(a.value) }, a.label))),
+    h("div", { class: "as-group" }, h("button", { class: "as-btn as-cancel", onclick: () => finish(null) }, cancel)));
+    dialog.addEventListener("cancel", (e) => { e.preventDefault(); finish(null); });
+    dialog.addEventListener("click", (e) => { if (e.target === dialog) finish(null); });
+    document.body.append(dialog);
+    dialog.showModal();
+    document.documentElement.style.overflow = "hidden";
+    // Like a menu: from the keyboard the first choice has the focus; from a finger nothing is ringed.
+    if (performance.now() - lastKeyAt < 1000) dialog.querySelector(".as-btn")?.focus({ preventScroll: true });
+    else { dialog.tabIndex = -1; dialog.focus({ preventScroll: true }); }
+  });
+}
+
 // ------------------------------------------------------------ sheets
 /**
  * Make a <dialog class="sheet"> draggable by its head: it follows the finger,
