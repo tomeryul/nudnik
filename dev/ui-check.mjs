@@ -237,6 +237,65 @@ await page.locator(".wb-day").first().tap();
 await page.waitForTimeout(450);
 ok((await page.locator("#home-title").textContent()) === "היום", "and today is a tap away");
 
+// 13. "every 14 days", counted from the day it's done (tomer, Dec 7): the switch under "חוזר"
+await fresh();
+await page.evaluate(() => {
+  const db = JSON.parse(localStorage.getItem("nudnik.demo"));
+  const due = "2026-12-03T07:00:00.000Z"; // Thursday 09:00, three days late
+  db.reminders.push({
+    id: "f0d0e000-0000-4000-8000-000000000014", title: "לשטוף את האוטו", notes: null, category_id: null, due_at: due,
+    priority: "normal", nag_every_min: 60, nag_count: 4, last_nagged_at: due, next_nag_at: "2026-12-06T09:00:00.000Z",
+    done_at: null, source: "text", created_at: "2026-11-19T07:00:00.000Z", nag_lines: [], subtasks: [], postponed: 0,
+    repeat: { freq: "daily", every: 14, from_done: true, label: "כל 14 ימים מהביצוע" },
+  });
+  localStorage.setItem("nudnik.demo", JSON.stringify(db));
+});
+await page.reload(); await page.waitForTimeout(700);
+const CAR = "f0d0e000-0000-4000-8000-000000000014";
+await page.evaluate((id) => window.nudnikDemo.openDetail(id), CAR);
+await page.waitForTimeout(500);
+const fromDone = page.locator('#sheet-detail input[aria-label="לספור מיום הביצוע"]');
+ok(await fromDone.count() === 1 && await fromDone.isChecked(), "a note counted from when it's done has its switch on");
+ok((await page.locator("#sheet-detail .from-done-foot").textContent()).includes("14 ימים אחרי"), "and says when the next one comes");
+ok((await page.locator("#sheet-detail .hero").textContent()).includes("כל 14 ימים מהביצוע"), "the note shows its rule");
+await page.screenshot({ path: `${out}/from-done-on.png` });
+await fromDone.evaluate((el) => el.click());
+await page.waitForTimeout(300);
+ok((await page.locator("#sheet-detail .from-done-foot").textContent()).includes("לפי הלוח"), "switched off: by the calendar");
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(600);
+let car = await page.evaluate((id) => window.nudnikDemo.S.reminders.find((r) => r.id === id), CAR);
+ok(car.repeat.from_done === false && car.repeat.label === "כל 14 ימים", `saved off: ${car.repeat.label}`);
+await page.evaluate((id) => window.nudnikDemo.openDetail(id), CAR);
+await page.waitForTimeout(500);
+await page.locator('#sheet-detail input[aria-label="לספור מיום הביצוע"]').evaluate((el) => el.click());
+await page.waitForTimeout(300);
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(600);
+car = await page.evaluate((id) => window.nudnikDemo.S.reminders.find((r) => r.id === id), CAR);
+ok(car.repeat.from_done === true && car.repeat.label === "כל 14 ימים מהביצוע", `and on again: ${car.repeat.label}`);
+// done three days late: the next one is 14 days from today (Sunday 6.12 → Sunday 20.12), at its hour
+await page.evaluate((id) => window.nudnikDemo.openDetail(id), CAR);
+await page.waitForTimeout(500);
+await page.locator("#sheet-detail .hero .btn-success").evaluate((el) => el.click());
+await page.waitForTimeout(900);
+const nextCar = await page.evaluate(() => window.nudnikDemo.S.reminders.find((r) => r.title === "לשטוף את האוטו" && !r.done_at));
+ok(nextCar && nextCar.due_at === "2026-12-20T07:00:00.000Z", `done today: next time 14 days from today, ${nextCar?.due_at}`);
+ok((await page.locator("#toast").textContent()).includes("הפעם הבאה"), "the toast says when");
+await page.screenshot({ path: `${out}/from-done-toast.png` });
+// a rule on fixed weekdays or a Hebrew date has no such switch
+await page.evaluate(() => window.nudnikDemo.openDetail(window.nudnikDemo.S.reminders.find((r) => r.title === "להוציא את הזבל").id));
+await page.waitForTimeout(500);
+ok(await page.locator('#sheet-detail input[aria-label="לספור מיום הביצוע"]').count() === 1
+  && !(await page.locator('#sheet-detail input[aria-label="לספור מיום הביצוע"]').isChecked()), "a weekly note: the switch, off");
+await page.locator('#sheet-detail select[aria-label="חוזר"]').selectOption("hebrew");
+await page.waitForTimeout(300);
+ok(await page.locator('#sheet-detail input[aria-label="לספור מיום הביצוע"]').count() === 0, "a Hebrew date: no switch");
+await page.locator('#sheet-detail select[aria-label="חוזר"]').selectOption("weekly");
+await page.waitForTimeout(300);
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(400);
+
 console.log(errors.length ? `page errors: ${errors.join(" | ")}` : "no page errors");
 console.log(fails ? `${fails} FAILED` : "all passed");
 await browser.close();

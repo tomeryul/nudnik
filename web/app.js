@@ -132,17 +132,35 @@ function repeatKey(rep) {
   if ((rep.every ?? 1) === 1 && (rep.freq !== "weekly" || oneDay)) return rep.freq;
   return "custom"; // "בימים א׳, ג׳", "כל 3 חודשים": shown by its label
 }
-function repeatFromKey(key) {
-  return ({
+/** A choice of the list as a rule. "לספור מיום הביצוע" stays as it was (`keep`), where the rule allows it. */
+function repeatFromKey(key, keep) {
+  const rule = ({
     daily: { freq: "daily", every: 1 },
     weekly: { freq: "weekly", every: 1 },
     biweekly: { freq: "weekly", every: 2 },
     monthly: { freq: "monthly", every: 1 },
     yearly: { freq: "yearly", every: 1 },
     hebrew: { freq: "yearly", every: 1, cal: "hebrew" },
-  })[key] || null;
+  })[key];
+  if (!rule) return null;
+  const from_done = Boolean(keep?.from_done) && canCountFromDone(rule);
+  return { ...rule, from_done, ...(from_done ? { label: `${everyText(rule)} מהביצוע` } : {}) };
 }
 const repeatText = (rep) => rep?.label || REPEAT_CHOICES.find(([k]) => k === repeatKey(rep))?.[1] || "";
+
+// "כל 29 ימים מהביצוע": the next time is counted from the day it was marked done (repeat.ts
+// nextFromDone). Not for several weekdays (a fixed week) or a Hebrew date (on its own day).
+const canCountFromDone = (rep) => Boolean(rep) && rep.cal !== "hebrew" && (rep.freq !== "weekly" || (rep.weekdays?.length ?? 0) <= 1);
+/** "29 ימים", "יומיים", "שבוע", "3 חודשים": the gap of a rule. */
+function repeatSpan(rep) {
+  const n = rep?.every || 1;
+  const [one, two, many] = ({
+    daily: ["יום", "יומיים", "ימים"], weekly: ["שבוע", "שבועיים", "שבועות"],
+    monthly: ["חודש", "חודשיים", "חודשים"], yearly: ["שנה", "שנתיים", "שנים"],
+  })[rep?.freq] || ["יום", "יומיים", "ימים"];
+  return n === 1 ? one : n === 2 ? two : `${n} ${many}`;
+}
+const everyText = (rep) => `כל ${repeatSpan(rep)}`;
 /** The choices for a select; the current one is named by its own label ("כל יום שלישי", "כל חודש ב־5"). */
 function repeatOptions(rep) {
   const key = repeatKey(rep);
@@ -2319,7 +2337,7 @@ function proposalRow(it, i) {
       if (it.due_at) it.place = null; // a time replaces a place
       // The rule's day ("כל יום חמישי", "ב־5 לחודש") follows the new date; a several-day rule stays.
       const key = repeatKey(it.repeat);
-      if (key && key !== "custom") it.repeat = repeatFromKey(key);
+      if (key && key !== "custom") it.repeat = repeatFromKey(key, it.repeat);
       timeText.textContent = it.due_at ? formatDue(it.due_at) : "הוספת זמן";
       timeChip.classList.toggle("accent", !it.due_at);
       timeChip.classList.toggle("warn", Boolean(it.due_at) && new Date(it.due_at) <= new Date());
@@ -2334,7 +2352,7 @@ function proposalRow(it, i) {
   const repSel = h("select", { class: "overlay-input", "aria-label": "חזרה" },
     repeatOptions(it.repeat).map(([v, l]) => h("option", { value: v, selected: v === repeatKey(it.repeat) }, l)));
   repSel.addEventListener("change", () => {
-    if (repSel.value !== "custom") it.repeat = repeatFromKey(repSel.value);
+    if (repSel.value !== "custom") it.repeat = repeatFromKey(repSel.value, it.repeat);
     if (it.repeat) it.place = null;
     renderCompose();
   });
@@ -2524,7 +2542,8 @@ async function submitCompose() {
       due_at: it.due_at,
       category_id: it.catChoice && it.catChoice !== "new" ? it.catChoice : null,
       new_category: it.catChoice === "new" ? it.new_category : null,
-      repeat: it.place ? null : it.repeat || null,
+      // "לספור מיום הביצוע" said plainly, so the server's default for "every N days" doesn't decide again
+      repeat: it.place || !it.repeat ? null : { ...it.repeat, from_done: Boolean(it.repeat.from_done) },
       place: it.place || null,
       priority: it.priority,
       nag_every_min: nagFor(it),
@@ -2718,7 +2737,9 @@ function detailDirty() {
   if ((D.category_id || null) !== (r.category_id || null)) patch.category_id = D.category_id || null;
   if (D.nag_every_min !== r.nag_every_min) patch.nag_every_min = D.nag_every_min;
   if (D.priority !== r.priority) patch.priority = D.priority;
-  if (repeatKey(D.repeat) !== repeatKey(r.repeat)) patch.repeat = D.repeat;
+  if (repeatKey(D.repeat) !== repeatKey(r.repeat) || Boolean(D.repeat?.from_done) !== Boolean(r.repeat?.from_done)) {
+    patch.repeat = D.repeat && { ...D.repeat, from_done: Boolean(D.repeat.from_done) };
+  }
   if ((D.place || null) !== (waitsForPlace(r) ? r.place : null)) patch.place = D.place || null;
   if (D.who !== (r.who || "me")) patch.who = D.who;
   if (!isMine(r)) delete patch.category_id;
@@ -2833,7 +2854,7 @@ function renderDetail() {
       D.due_at = new Date(v).toISOString();
       // A one-day rule follows the new date (the server re-anchors it); show it plainly until saved.
       const key = repeatKey(D.repeat);
-      if (key && key !== "custom") D.repeat = repeatFromKey(key);
+      if (key && key !== "custom") D.repeat = repeatFromKey(key, D.repeat);
       dueText.textContent = formatDue(D.due_at);
     },
     onDone: () => D && renderDetail(),
@@ -2856,15 +2877,19 @@ function renderDetail() {
         hasDue ? h("label", { class: "row nested" }, h("span", { class: "row-title" }, "מתי"),
           h("span", { class: "time-pill" }, dueText, dueInput)) : null,
         hasDue ? selectRow("חוזר", repeatKey(D.repeat), repeatOptions(D.repeat), (v) => {
-          if (v !== "custom") D.repeat = repeatFromKey(v);
+          if (v !== "custom") D.repeat = repeatFromKey(v, D.repeat);
           renderDetail();
         }, settingIcon("calendar", "var(--c-blue)")) : null,
+        hasDue && canCountFromDone(D.repeat) ? fromDoneRow(r) : null,
         hasDue ? null : selectRow("לפי מקום", D.place || "", [["", "לא"], ...PLACES], (v) => {
           D.place = v || null;
           renderDetail();
         }, settingIcon("pin", "var(--c-green)")),
         selectRow("להציק", D.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "פעם אחת" : nagLabel(n)]),
-          (v) => { D.nag_every_min = Number(v); renderDetail(); }, settingIcon("repeat", "var(--c-orange)")))),
+          (v) => { D.nag_every_min = Number(v); renderDetail(); }, settingIcon("repeat", "var(--c-orange)"))),
+      hasDue && canCountFromDone(D.repeat) ? h("p", { class: "list-footer from-done-foot" }, D.repeat.from_done
+        ? `הפעם הבאה תיקבע ${repeatSpan(D.repeat)} אחרי היום שמסמנים בוצע, גם אם זה באיחור. עד אז הפתק נשאר ומזכיר.`
+        : "הפעם הבאה לפי הלוח הקבוע, גם כשמסמנים בוצע באיחור.") : null),
     S.partner ? h("section", { class: "section" },
       h("div", { class: "list" },
         selectRow("של מי", D.who, Object.entries(WHO_LABEL()), (v) => { D.who = v; renderDetail(); },
@@ -2896,6 +2921,23 @@ function renderDetail() {
 }
 
 /**
+ * "לספור מיום הביצוע" under "חוזר": the next time comes the rule's gap after the day it's
+ * marked done, instead of on the series' own days (tomer, Dec 7 2026). Its label says so
+ * until the server's own comes back.
+ */
+function fromDoneRow(r) {
+  const input = h("input", { type: "checkbox", role: "switch", class: "switch", checked: Boolean(D.repeat.from_done), "aria-label": "לספור מיום הביצוע" });
+  input.addEventListener("change", () => {
+    if (!D?.repeat) return;
+    const on = input.checked;
+    const saved = r.repeat && !r.repeat.from_done === !on && repeatKey(r.repeat) === repeatKey(D.repeat) ? r.repeat.label : null;
+    D.repeat = { ...D.repeat, from_done: on, label: saved || (on ? `${everyText(D.repeat)} מהביצוע` : everyText(D.repeat)) };
+    renderDetail();
+  });
+  return h("label", { class: "row nested" }, h("span", { class: "row-title" }, "לספור מיום הביצוע"), input);
+}
+
+/**
  * When the note is due, on the note itself: a tap opens the date and time wheels right
  * there, so the most common change doesn't need a scroll down to "מתי".
  */
@@ -2915,7 +2957,7 @@ function heroWhen(r, now) {
       D.due_at = new Date(v).toISOString();
       D.place = null; // a time replaces a place
       const key = repeatKey(D.repeat);
-      if (key && key !== "custom") D.repeat = repeatFromKey(key);
+      if (key && key !== "custom") D.repeat = repeatFromKey(key, D.repeat);
       text.textContent = formatDue(D.due_at);
       label.classList.add("ok");
     },

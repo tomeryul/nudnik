@@ -37,7 +37,7 @@ import {
 } from "./ai.ts";
 import { type HeadsUpItem, planHeadsUps } from "./headsup.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
-import { asRepeat, latestDue, makeRepeat, nextAfter, nextLocal, type Repeat } from "./repeat.ts";
+import { asRepeat, latestDue, makeRepeat, nextAfter, nextFromDone, nextLocal, type Repeat } from "./repeat.ts";
 import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import { shrinkImage } from "./image.ts";
 import {
@@ -400,11 +400,18 @@ const localOf = (d: Date | string, tz: string) => localDateTimeStr(new Date(d), 
  * A repeat rule for a reminder due at `dueLocal` (or, with none, the first
  * fitting day from now at 09:00). The time moves to the first day the rule
  * allows ("every Tuesday" saved on a Thursday starts next Tuesday).
+ * "Every N days" (N ≥ 2) counts from when it's done unless told otherwise: "כל 29
+ * ימים" done 3 days late comes back 29 days after that (tomer, Dec 7 2026). A rule
+ * by the calendar's days ("every Sunday", "the 1st of the month") keeps them.
  */
 function repeatFor(input: unknown, dueLocal: string | null, tz: string): { rule: Repeat; dueLocal: string } | null {
   const nowLocal = localDateTimeStr(new Date(), tz);
   let first = dueLocal ?? `${nowLocal.slice(0, 10)}T09:00`;
   if (!dueLocal && first <= nowLocal) first = `${addDays(nowLocal.slice(0, 10), 1)}T09:00`;
+  if (input && typeof input === "object" && typeof (input as any).from_done !== "boolean") {
+    const raw = input as Record<string, unknown>;
+    input = { ...raw, from_done: raw.freq === "daily" && Number(raw.every ?? 1) >= 2 };
+  }
   const rule = makeRepeat(input, first);
   if (!rule) return null;
   if (rule.freq === "weekly" && rule.weekdays?.length) {
@@ -872,9 +879,18 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
     } else if (b.place === null) set.place = null;
   }
   // Skip this time: a repeating reminder jumps to its next time without being marked done.
+  // One counted from when it's done counts from today (or from its own day, if that's still ahead).
   if (b.skip === true && curRepeat && cur.due_at && !cur.done_at) {
-    const due = zonedToUtc(nextAfterNow(curRepeat, localOf(cur.due_at, user.tz), user.tz), user.tz);
-    Object.assign(set, { due_at: due, next_nag_at: due, nag_count: 0, last_nagged_at: null });
+    if (curRepeat.from_done) {
+      const today = localOf(now, user.tz).slice(0, 10), own = localOf(cur.due_at, user.tz).slice(0, 10);
+      const dueLocal = nextFromDone(curRepeat, own > today ? own : today);
+      const due = zonedToUtc(dueLocal, user.tz);
+      Object.assign(set, { due_at: due, next_nag_at: due, nag_count: 0, last_nagged_at: null });
+      set.repeat = sql.json((makeRepeat(curRepeat, dueLocal) ?? curRepeat) as any);
+    } else {
+      const due = zonedToUtc(nextAfterNow(curRepeat, localOf(cur.due_at, user.tz), user.tz), user.tz);
+      Object.assign(set, { due_at: due, next_nag_at: due, nag_count: 0, last_nagged_at: null });
+    }
   }
   const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
   if (b.heads_up !== undefined) {
@@ -902,15 +918,20 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
     set.next_nag_at = null;
     set.done_by = user.id;
     // A repeating reminder: the next one is made now, and kept on this row so an undo can take it back.
+    // Counted from when it's done: from today, however late (or early) it was done.
     if (curRepeat && cur.due_at) {
-      const dueLocal = nextAfterNow(curRepeat, localOf(cur.due_at, user.tz), user.tz);
+      const dueLocal = curRepeat.from_done
+        ? nextFromDone(curRepeat, localOf(now, user.tz).slice(0, 10))
+        : nextAfterNow(curRepeat, localOf(cur.due_at, user.tz), user.tz);
+      // its day moves with it ("כל שבוע מהביצוע" done on a Thursday is on Thursdays now)
+      const nextRule = curRepeat.from_done ? makeRepeat(curRepeat, dueLocal) ?? curRepeat : curRepeat;
       const due = zonedToUtc(dueLocal, user.tz);
       const [next] = await sql`
         insert into nudnik.reminders ${sql({
           user_id: cur.user_id, assignee_id: cur.assignee_id, together: cur.together, category_id: cur.category_id, title: cur.title, notes: cur.notes, due_at: due,
           priority: cur.priority, nag_every_min: cur.nag_every_min, nag_lines: cur.nag_lines, next_nag_at: due,
           subtasks: sql.json(freshSubtasks(cur.subtasks) as any), // the list starts over, all unticked
-          source: cur.source, raw_text: cur.raw_text, repeat: sql.json(curRepeat as any),
+          source: cur.source, raw_text: cur.raw_text, repeat: sql.json(nextRule as any),
           ...nextHeadsUp(cur, due, user.tz, now),
         } as any)}
         returning ${REMINDER_COLS(sql, user.id)}`;
@@ -2163,12 +2184,15 @@ function nagFrom(
  * the new one (yesterday's "לקחת כדור" turns into today's), and nags afresh. Its list
  * starts over too, all unticked, like the next time of one marked done: yesterday's
  * ticks are not today's. It is reset in SQL, so an item added at that moment stays.
+ * Not one counted from when it's done ("כל 29 ימים מהביצוע"): it waits, overdue, until
+ * it's done, and its next time is counted from that day.
  */
 async function rollMissedRepeats(sql: Sql, now: Date) {
   const rows = await sql`
     select r.id, r.due_at, r.repeat, u.tz
     from nudnik.reminders r join nudnik.users u on u.id = r.user_id
     where r.done_at is null and r.repeat is not null and r.due_at < ${now}
+      and (r.repeat -> 'from_done') is distinct from 'true'::jsonb
     limit 500`;
   let rolled = 0;
   for (const r of rows) {

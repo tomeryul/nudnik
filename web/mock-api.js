@@ -26,17 +26,34 @@ const NEXT_STEP = "הצעד הבא: ";
 
 // Repeating reminders, roughly: the server keeps the real rule (repeat.ts).
 const DAY_NAMES = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
+const SPAN = { daily: ["יום", "יומיים", "ימים"], weekly: ["שבוע", "שבועיים", "שבועות"], monthly: ["חודש", "חודשיים", "חודשים"], yearly: ["שנה", "שנתיים", "שנים"] };
+const everyText = (freq, n) => { const [one, two, many] = SPAN[freq]; return `כל ${n === 1 ? one : n === 2 ? two : `${n} ${many}`}`; };
 function demoRule(input, dueIso) {
   if (!input?.freq) return null;
   const d = dueIso ? new Date(dueIso) : new Date();
   const every = Math.max(1, Number(input.every) || 1);
   const cal = input.cal === "hebrew" || input.hebrew ? "hebrew" : undefined;
-  const label = cal ? "כל שנה, בתאריך העברי"
-    : input.freq === "daily" ? (every === 2 ? "כל יומיים" : "כל יום")
+  // Like the server: "every N days" counts from when it's done unless told otherwise.
+  const asked = typeof input.from_done === "boolean" ? input.from_done : input.freq === "daily" && every >= 2;
+  const from_done = asked && !cal && !(input.freq === "weekly" && (input.weekdays?.length ?? 0) > 1);
+  const label = from_done ? `${everyText(input.freq, every)} מהביצוע`
+    : cal ? "כל שנה, בתאריך העברי"
+    : input.freq === "daily" ? everyText("daily", every)
     : input.freq === "weekly" ? (every === 2 ? `כל שבועיים, ביום ${DAY_NAMES[d.getDay()]}` : `כל יום ${DAY_NAMES[d.getDay()]}`)
     : input.freq === "monthly" ? `כל חודש ב־${d.getDate()}`
     : `כל שנה ב־${d.getDate()}.${d.getMonth() + 1}`;
-  return { freq: input.freq, every, cal, weekdays: input.freq === "weekly" ? [d.getDay()] : undefined, label };
+  return { freq: input.freq, every, cal, weekdays: input.freq === "weekly" ? [d.getDay()] : undefined, from_done, label };
+}
+/** Counted from when it's done: the gap after `fromIso`'s day, at the series' hour (from `dueIso`). */
+function demoFromDone(rule, dueIso, fromIso) {
+  const due = new Date(dueIso);
+  const d = new Date(fromIso);
+  d.setHours(due.getHours(), due.getMinutes(), 0, 0);
+  if (rule.freq === "daily") d.setDate(d.getDate() + rule.every);
+  else if (rule.freq === "weekly") d.setDate(d.getDate() + 7 * rule.every);
+  else if (rule.freq === "monthly") d.setMonth(d.getMonth() + rule.every);
+  else d.setFullYear(d.getFullYear() + rule.every);
+  return d.toISOString();
 }
 function demoNext(rule, dueIso) {
   const d = new Date(dueIso);
@@ -209,7 +226,7 @@ export class MockApi {
     if (patch.done === true && !r.done_at) {
       r.done_at = now.toISOString(); r.next_nag_at = null;
       if (r.repeat && r.due_at) {
-        const due = demoNext(r.repeat, r.due_at);
+        const due = r.repeat.from_done ? demoFromDone(r.repeat, r.due_at, now.toISOString()) : demoNext(r.repeat, r.due_at);
         next = {
           ...r, id: uuid(), due_at: due, next_nag_at: due, done_at: null, nag_count: 0, created_at: now.toISOString(),
           subtasks: (r.subtasks || []).map((x) => ({ ...x, done: false })),
@@ -227,7 +244,9 @@ export class MockApi {
       }
     }
     if (patch.skip && r.repeat && r.due_at) {
-      r.due_at = demoNext(r.repeat, r.due_at); r.next_nag_at = r.due_at; r.nag_count = 0;
+      r.due_at = r.repeat.from_done ? demoFromDone(r.repeat, r.due_at, new Date(Math.max(now, new Date(r.due_at))).toISOString())
+        : demoNext(r.repeat, r.due_at);
+      r.next_nag_at = r.due_at; r.nag_count = 0;
     }
     if (patch.snooze_min || patch.snooze_until) {
       // Like the server: "later" puts it off to that time (never earlier than its own time).
