@@ -104,6 +104,17 @@ check(found.length === 1 && found[0].id === arnona.id, "every word must match, i
 found = (await api(`/search?q=${encodeURIComponent("מתאם")}`)).data.reminders;
 check(found.length === 1 && found[0].id === pack.id, "…and in the list", found.map((x: any) => x.title));
 check((await api(`/search?q=${encodeURIComponent("100%_")}`)).data.reminders.length === 0, "% and _ are plain characters");
+// Only the words of the list count, not how it is stored (its ids, "text", "done", true/false).
+const idBit = pack.subtasks[0].id.slice(0, 4);
+for (const q of ["text", "done", "false", idBit]) {
+  found = (await api(`/search?q=${encodeURIComponent(q)}`)).data.reminders;
+  check(!found.some((x: any) => x.id === pack.id), `a search for "${q}" doesn't find a note by its list's insides`, found.map((x: any) => x.title));
+}
+// Like the search on the phone: "בארנונה" finds "ארנונה" (a one-letter prefix of a longer word).
+found = (await api(`/search?q=${encodeURIComponent("בארנונה")}`)).data.reminders;
+check(found.some((x: any) => x.id === arnona.id), "a word with a prefix finds the old one too, like on the phone", found.map((x: any) => x.title));
+found = (await api(`/search?q=${encodeURIComponent("למתאם")}`)).data.reminders;
+check(found.length === 1 && found[0].id === pack.id, "…in the list too", found.map((x: any) => x.title));
 
 // ---------------------------------------------------------------- a question
 res = await api("/ask", "POST", { text: "מתי שילמתי ארנונה?" });
