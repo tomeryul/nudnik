@@ -2,6 +2,8 @@
 // It counts from the series' first date (`anchor`) at a fixed local time, so a
 // reminder at 09:00 stays at 09:00 across daylight saving, "every 2 weeks" keeps
 // its rhythm, and "the 31st" comes back to the 31st after a short month.
+// A rule can instead count from when it was done (`from_done`): "every 29 days" done
+// 3 days late comes back 29 days after that day, and until it's done it stays as it is.
 import { anniversaryDate, hebrewDayMonthText, hebrewYearOf, hdateOf } from "./calendar.ts";
 import { addDays } from "./time.ts";
 
@@ -21,6 +23,7 @@ export interface Repeat {
   hmonth?: number;
   hyear?: number;
   label: string; // Hebrew, for the app and the Shortcut's notification
+  from_done?: true; // the next time is counted from the day it was marked done (see nextFromDone)
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -36,11 +39,33 @@ function addMonths(y: number, m: number, n: number): [number, number] {
   return [Math.floor(t / 12), (t % 12) + 1];
 }
 
+/** "כל יום", "כל 3 ימים", "כל שבועיים", "כל חודש"…: how often, with no day. */
+function everyText(freq: Freq, n: number): string {
+  const [one, two, many] = {
+    daily: ["כל יום", "כל יומיים", "ימים"],
+    weekly: ["כל שבוע", "כל שבועיים", "שבועות"],
+    monthly: ["כל חודש", "כל חודשיים", "חודשים"],
+    yearly: ["כל שנה", "כל שנתיים", "שנים"],
+  }[freq];
+  return n === 1 ? one : n === 2 ? two : `כל ${n} ${many}`;
+}
+
+/**
+ * Whether a rule can count from when it's done: not one of several weekdays
+ * ("בימים א׳, ג׳" is a fixed week) and not a Hebrew date (a birthday is on its day).
+ */
+export function canCountFromDone(r: { freq: Freq; weekdays?: number[]; cal?: string }): boolean {
+  if (r.cal === "hebrew") return false;
+  return r.freq !== "weekly" || (r.weekdays?.length ?? 0) <= 1;
+}
+
 const HE_DAYS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
 const HE_DAY_LETTERS = ["א׳", "ב׳", "ג׳", "ד׳", "ה׳", "ו׳", "ש׳"];
 
 export function repeatLabel(r: Omit<Repeat, "label">): string {
   const n = r.every;
+  // Counted from when it was done: its day moves with that, so the label names no day.
+  if (r.from_done) return `${everyText(r.freq, n)} מהביצוע`;
   if (r.freq === "daily") return n === 1 ? "כל יום" : n === 2 ? "כל יומיים" : `כל ${n} ימים`;
   if (r.freq === "weekly") {
     const days = r.weekdays?.length ? r.weekdays : [weekday(r.anchor)];
@@ -73,10 +98,17 @@ export function makeRepeat(input: unknown, dueLocal: string, keep?: Repeat | nul
   const every = Math.min(Math.max(Math.round(Number(raw.every ?? raw.interval ?? 1)) || 1, 1), 99);
   const [date, time] = dueLocal.split("T");
   const r: Omit<Repeat, "label"> = { freq, every, anchor: date, time };
+  const days = (Array.isArray(raw.weekdays) ? raw.weekdays : [])
+    .map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6);
+  // Counted from when it's done: the day is wherever that lands, so it follows this time's date.
+  const fromDone = raw.from_done === true &&
+    canCountFromDone({ freq, weekdays: [...new Set(days)], cal: raw.cal === "hebrew" ? "hebrew" : undefined });
+  if (fromDone) {
+    r.from_done = true;
+    keep = null;
+  }
   if (freq === "weekly") {
-    const days = (Array.isArray(raw.weekdays) ? raw.weekdays : [])
-      .map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6);
-    r.weekdays = [...new Set(days.length ? days : [weekday(date)])].sort();
+    r.weekdays = [...new Set(days.length && !fromDone ? days : [weekday(date)])].sort();
   }
   if (freq === "monthly") r.day = keep?.freq === "monthly" && keep.day ? keep.day : +date.slice(8, 10);
   if (freq === "yearly") {
@@ -142,6 +174,24 @@ export function nextDate(r: Repeat, after: string): string {
     if (d > from) return d;
   }
   return addDays(from, 365 * r.every);
+}
+
+/**
+ * The next time of a rule counted from when it's done (`from_done`): `every` days,
+ * weeks, months or years after the day it was done (`doneDate`, YYYY-MM-DD), at the
+ * series' hour. Done 3 days late, it comes back 3 days later than the plan; done
+ * early, earlier. A month after the 31st is the last day of a shorter month.
+ */
+export function nextFromDone(r: Repeat, doneDate: string): string {
+  const n = r.every;
+  let date: string;
+  if (r.freq === "daily") date = addDays(doneDate, n);
+  else if (r.freq === "weekly") date = addDays(doneDate, 7 * n);
+  else {
+    const [y, m] = addMonths(+doneDate.slice(0, 4), +doneDate.slice(5, 7), r.freq === "monthly" ? n : 12 * n);
+    date = ymd(y, m, Math.min(+doneDate.slice(8, 10), daysInMonth(y, m)));
+  }
+  return `${date}T${r.time}`;
 }
 
 /** The next time of the series after the occurrence on `date`, as local "YYYY-MM-DDTHH:mm". */
