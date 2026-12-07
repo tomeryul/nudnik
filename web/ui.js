@@ -126,6 +126,13 @@ export function nagLabel(min) {
   return `כל ${min / 60} שעות`;
 }
 export const NAG_CHOICES = [5, 10, 15, 30, 60, 120, 0];
+/**
+ * How often a reminder nags again by its priority (the server's PRIORITY_NAG), when
+ * Settings → להציק שוב is "לפי העדיפות": important every 10 minutes, everyday every
+ * hour, a nice-to-have every two hours.
+ */
+export const PRIORITY_NAG = { high: 10, normal: 60, low: 120 };
+export const PRIORITY_LABEL = { high: "עדיפות גבוהה", normal: "עדיפות רגילה", low: "עדיפות נמוכה" };
 
 const pad = (n) => String(n).padStart(2, "0");
 /** Date -> "YYYY-MM-DDTHH:mm" in the device's local time (for datetime-local inputs). */

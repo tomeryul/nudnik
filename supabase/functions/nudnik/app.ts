@@ -118,7 +118,8 @@ function slowResponse(kind: "json" | "text", work: () => Promise<string>): Respo
 // ---------------------------------------------------------------- settings
 
 interface Settings {
-  nag_every_min: number;
+  nag_every_min: number; // how often to nag again when nag_auto is off
+  nag_auto: boolean; // on: by each reminder's priority (PRIORITY_NAG)
   quiet: { enabled: boolean; from: string; to: string };
   summary: { enabled: boolean; at: string };
   wrap: { enabled: boolean; at: string }; // evening wrap-up: what's left of today
@@ -129,6 +130,7 @@ interface Settings {
 
 const DEFAULT_SETTINGS: Settings = {
   nag_every_min: 10,
+  nag_auto: true,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
   wrap: { enabled: true, at: "21:00" },
@@ -141,6 +143,7 @@ function mergeSettings(raw: unknown): Settings {
   const s = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>;
   return {
     nag_every_min: NAG_CHOICES.includes(s.nag_every_min) ? s.nag_every_min : DEFAULT_SETTINGS.nag_every_min,
+    nag_auto: typeof s.nag_auto === "boolean" ? s.nag_auto : DEFAULT_SETTINGS.nag_auto,
     quiet: {
       enabled: typeof s.quiet?.enabled === "boolean" ? s.quiet.enabled : DEFAULT_SETTINGS.quiet.enabled,
       from: isHm(s.quiet?.from) ? s.quiet.from : DEFAULT_SETTINGS.quiet.from,
@@ -193,6 +196,17 @@ function isoOrNull(v: unknown, field: string): Date | null {
   const d = new Date(String(v));
   if (Number.isNaN(d.getTime())) throw new HttpError(400, "bad_request", `${field} is not a date`);
   return d;
+}
+
+/**
+ * How often an unanswered reminder nags again, by how much it matters (Claude judges it
+ * when it reads the note): an important one every 10 minutes, an everyday one every hour,
+ * a nice-to-have every two hours. A frequency the user said ("תציק לי כל 5 דקות") wins.
+ */
+export const PRIORITY_NAG: Record<string, number> = { high: 10, normal: 60, low: 120 };
+export function defaultNag(settings: { nag_auto?: boolean; nag_every_min: number }, priority: unknown): number {
+  if (settings.nag_auto === false) return settings.nag_every_min;
+  return PRIORITY_NAG[String(priority)] ?? PRIORITY_NAG.normal;
 }
 
 function nagChoice(v: unknown, fallback: number): number {
@@ -648,6 +662,7 @@ function cleanParsed(parsed: ParsedReminder[], known: Set<string>, tz: string, u
         if (out) ({ rule: repeat, dueLocal } = out);
       }
       const categoryId = r.category_id && known.has(r.category_id) ? r.category_id : null;
+      const priority = ["low", "normal", "high"].includes(r.priority) ? r.priority : "normal";
       return {
         title: str(r.title, 300)!,
         notes: str(r.notes, 2000),
@@ -663,10 +678,11 @@ function cleanParsed(parsed: ParsedReminder[], known: Set<string>, tz: string, u
             color: color(r.new_category.color),
           }
           : null,
-        priority: ["low", "normal", "high"].includes(r.priority) ? r.priority : "normal",
+        priority,
+        // null: none was said, and the frequency comes from the priority (or the user's fixed one) when saved
         nag_every_min: r.nag_every_min === null || r.nag_every_min === undefined
           ? null
-          : nagChoice(r.nag_every_min, user.settings.nag_every_min),
+          : nagChoice(r.nag_every_min, defaultNag(user.settings, priority)),
         subtasks: (Array.isArray(r.subtasks) ? r.subtasks : [])
           .map((l) => str(l, SUBTASK_LEN))
           .filter(Boolean)
@@ -711,14 +727,15 @@ async function insertReminders(sql: Sql, user: User, items: Record<string, any>[
           due = zonedToUtc(out.dueLocal, user.tz);
         }
       }
+      const priority = ["low", "normal", "high"].includes(it.priority) ? it.priority : "normal";
       const row = {
         user_id: user.id,
         category_id: categoryId,
         title,
         notes: str(it.notes, 2000),
         due_at: due,
-        priority: ["low", "normal", "high"].includes(it.priority) ? it.priority : "normal",
-        nag_every_min: nagChoice(it.nag_every_min, user.settings.nag_every_min),
+        priority,
+        nag_every_min: nagChoice(it.nag_every_min, defaultNag(user.settings, priority)),
         nag_lines: nagLines,
         subtasks: tx.json((cleanSubtasks(it.subtasks) ?? []) as any),
         next_nag_at: doneAt ? null : due,
@@ -777,6 +794,12 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
   if (b.notes !== undefined) set.notes = str(b.notes, 2000);
   if (b.priority !== undefined && ["low", "normal", "high"].includes(b.priority)) set.priority = b.priority;
   if (b.nag_every_min !== undefined) set.nag_every_min = nagChoice(b.nag_every_min, cur.nag_every_min);
+  // A new priority brings its own frequency, unless the user picked one for this reminder
+  // (it no longer matches what the old priority would have given).
+  else if (set.priority && set.priority !== cur.priority && user.settings.nag_auto !== false &&
+    cur.nag_every_min === PRIORITY_NAG[cur.priority]) {
+    set.nag_every_min = PRIORITY_NAG[set.priority as string];
+  }
   if (mine && b.category_id !== undefined) {
     if (b.category_id === null) set.category_id = null;
     else if (await ownsCategory(sql, user.id, b.category_id)) set.category_id = b.category_id;

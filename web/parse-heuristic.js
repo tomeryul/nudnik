@@ -172,11 +172,19 @@ export function heuristicParse(text, nowLocal, categories = []) {
       hebrew_date: null,
       place: placeHit ? placeHit[1] : null,
       ...pickCategory(piece, categories),
-      priority: /דחוף|חייב|לא לשכוח/.test(piece) ? "high" : "normal",
+      priority: priorityOf(piece),
       nag_every_min: null,
       subtasks: [],
     };
   });
+}
+
+// What is at stake, roughly as the instructions tell Claude: it sets how often it nags.
+const HIGH = /דחוף|חייב|לא לשכוח|בהקדם|לשלם|תשלום|חשבון|קנס|ארנונה|תרופ|כדור|מרשם|רופא|תור ל|טיסה|רכבת|לאסוף את|מהגן|מבית הספר|דדליין|להגיש|הגשה|פגישה|מבחן/;
+const LOW = /מתישהו|אם יהיה זמן|לא דחוף|כשיהיה זמן|לסדר את|לחשוב על|רעיון|לבדוק אולי/;
+function priorityOf(text) {
+  if (LOW.test(text)) return "low";
+  return HIGH.test(text) && !/לקבוע תור|לקבוע פגישה/.test(text) ? "high" : "normal";
 }
 
 export function heuristicOrganize(reminders, categories = []) {

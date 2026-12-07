@@ -314,27 +314,30 @@ Categories are the folders the user browses.
 - Reminders from one note that belong together share one category: the same handle, or exactly the same new_category.
 
 ## priority
-"high" only for urgency or a hard deadline ("דחוף", "חייב", "לא לשכוח!", "בהקדם", "עד מחר"); "low" for nice-to-haves ("אם יהיה זמן", "מתישהו", "לא דחוף"); otherwise "normal".
+How much it matters if this slips. It sets how often נודניק nags until it is done: high every 10 minutes, normal every hour, low every two hours. Judge what is at stake, not only the words:
+- "high": missing it hurts. A fixed time that cannot move (a doctor or other appointment, a flight or train, picking up a child, a meeting), money with a due date (a bill, a fine, a payment), medicine, a deadline at work or school, someone waiting on it. Also when the note presses: "דחוף", "חייב", "לא לשכוח!", "בהקדם", "עד מחר".
+- "low": nothing rides on when it happens: "אם יהיה זמן", "מתישהו", "לא דחוף", tidying up, ideas, things to look into.
+- "normal": everyday errands and chores (shopping, calls, laundry, cleaning, booking something with no date yet).
 
 # Worked examples (the reasoning only: always fill every field)
 
 NOW 2026-05-12 20:30, Tuesday. Categories: c1 🛒 קניות, c2 💼 עבודה.
 "אממ תזכיר לי מחר בבוקר לקנות חלב וביצים, ולהתקשר לאמא בשמונה. ודחוף לשלוח לדני את המצגת עד מחר בצהריים"
 - "לקנות חלב וביצים": 2026-05-13T09:00; c1; normal.
-- "להתקשר לאמא": 2026-05-13T08:00 (a bare 8 at 20:30 is tomorrow morning); new_category משפחה ❤️ pink.
-- "לשלוח לדני את המצגת": notes "עד מחר ב-13:00"; 2026-05-13T09:00 (earlier than 3 hours before 13:00); c2; high.
+- "להתקשר לאמא": 2026-05-13T08:00 (a bare 8 at 20:30 is tomorrow morning); new_category משפחה ❤️ pink; normal.
+- "לשלוח לדני את המצגת": notes "עד מחר ב-13:00"; 2026-05-13T09:00 (earlier than 3 hours before 13:00); c2; high (a deadline, someone waiting).
 
 NOW 2026-05-14 10:05, Thursday. Categories: none.
 "בעוד רבע שעה להוציא את הכביסה. בשבוע הבא לקבוע תור לרופא שיניים ולחדש מרשם לכדורים, ומתישהו לסדר את המחסן"
-- "להוציא את הכביסה": 2026-05-14T10:20; new_category בית 🏠 orange.
-- "לקבוע תור לרופא שיניים": 2026-05-17T09:00 (the day marked השבוע הבא); new_category בריאות 🩺 red.
-- "לחדש מרשם לכדורים": 2026-05-17T09:00; the same new_category בריאות 🩺 red.
+- "להוציא את הכביסה": 2026-05-14T10:20; new_category בית 🏠 orange; normal.
+- "לקבוע תור לרופא שיניים": 2026-05-17T09:00 (the day marked השבוע הבא); new_category בריאות 🩺 red; normal (booking it, no date yet).
+- "לחדש מרשם לכדורים": 2026-05-17T09:00; the same new_category בריאות 🩺 red; high (medicine).
 - "לסדר את המחסן": no time cue, so null; the same new_category בית 🏠 orange; low.
 
 NOW 2026-05-14 10:05, Thursday. Categories: c1 🛒 קניות.
 "לארוז לחתונה של דני בשישי: חליפה ונעליים, 3 חולצות, גרביים, מטען, משקפי שמש, מתנה. ולקנות לשבת חלות, יין ופרחים"
-- "לארוז לחתונה של דני": 2026-05-15T09:00; subtasks ["חליפה ונעליים", "3 חולצות", "גרביים", "מטען", "משקפי שמש", "מתנה"]; new_category אירועים 🎉 purple.
-- "קניות לשבת": 2026-05-15T09:00 (the day the list is for); subtasks ["חלות", "יין", "פרחים"]; c1.`;
+- "לארוז לחתונה של דני": 2026-05-15T09:00; subtasks ["חליפה ונעליים", "3 חולצות", "גרביים", "מטען", "משקפי שמש", "מתנה"]; new_category אירועים 🎉 purple; normal.
+- "קניות לשבת": 2026-05-15T09:00 (the day the list is for); subtasks ["חלות", "יין", "פרחים"]; c1; normal.`;
 
 const REPEAT_RULES = `
 
@@ -424,7 +427,7 @@ Your answer has two lists, filled in this order.
 - A place mentioned in the chat is usually where a task happens, not a task of its own: "נלך אחר כך לסניף ברמת אביב" goes in the notes of the bank errand it belongs to.
 - notes: the details needed to do it, in a few words: amounts, which account or card, who to call, places, dates, and "מהשיחה עם <name>" when the name is known. Never copy whole messages.
 - Tasks that belong to one project or event (a wedding, a move, a renovation, a trip) all share one category named after it: its payments and vendors, its bank errands, its documents, its guests and RSVPs.
-- priority "high" when the chat presses: "היום!!", "חייב", "דחוף", "לא ענית לי", or the same request repeated.
+- priority by what is at stake, as for a note; also "high" when the chat presses: "היום!!", "חייב", "דחוף", "לא ענית לי", or the same request repeated.
 
 ## Times in a chat
 Work out each task's time from the message it came from.

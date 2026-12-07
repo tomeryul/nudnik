@@ -1,7 +1,7 @@
 // Demo backend: same interface as the real API, stored in localStorage.
 // Used when no server is configured (e.g. a design preview).
 import { heuristicAsk, heuristicCommands, heuristicOrganize, heuristicParse, heuristicProgress, heuristicSteps } from "./parse-heuristic.js";
-import { leadTime, nowLocal, toLocalInput } from "./ui.js";
+import { leadTime, nowLocal, PRIORITY_NAG, toLocalInput } from "./ui.js";
 
 const STORE = "nudnik.demo";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -13,6 +13,7 @@ const uuid = () => crypto.randomUUID?.() ??
 
 const DEFAULT_SETTINGS = {
   nag_every_min: 10,
+  nag_auto: true,
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
   wrap: { enabled: true, at: "21:00" },
@@ -152,7 +153,8 @@ export class MockApi {
       const r = {
         id: it.id || uuid(), title: it.title, notes: it.notes ?? null, category_id,
         due_at: due, repeat, place, priority: it.priority || "normal",
-        nag_every_min: it.nag_every_min ?? this.db.settings.nag_every_min, nag_count: 0, last_nagged_at: null,
+        nag_every_min: it.nag_every_min ?? (this.db.settings.nag_auto === false ? this.db.settings.nag_every_min
+          : PRIORITY_NAG[it.priority] ?? PRIORITY_NAG.normal), nag_count: 0, last_nagged_at: null,
         next_nag_at: it.done_at ? null : due, done_at: it.done_at ?? null,
         source: it.source || "text", created_at: new Date().toISOString(), nag_lines: it.nag_lines || [],
         subtasks: demoList(it.subtasks), postponed: 0,

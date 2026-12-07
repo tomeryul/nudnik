@@ -2,7 +2,8 @@
 import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, newKey, placeUrl, setKey, shareUrl } from "./api.js";
 import {
   closeSheet, copyText, dayDiff, fillSheet, formatAgo, formatDue, formatTime, formatToday, h, icon, isEditing, isIOS,
-  growing, isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, toast,
+  growing, isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, PRIORITY_LABEL,
+  PRIORITY_NAG, toast,
   startOfDay, toLocalInput, whenSettled,
 } from "./ui.js";
 import { VoiceInput, voiceAvailable } from "./voice.js";
@@ -13,6 +14,7 @@ const $ = (sel) => document.querySelector(sel);
 const CACHE = "nudnik.cache";
 const DEFAULT_SETTINGS = {
   nag_every_min: 10,
+  nag_auto: true, // by each reminder's priority (PRIORITY_NAG); off: nag_every_min for all
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
   wrap: { enabled: true, at: "21:00" },
@@ -35,6 +37,12 @@ const withDefaults = (st) => {
   for (const k of NESTED) out[k] = { ...DEFAULT_SETTINGS[k], ...((st || {})[k] || {}) };
   delete out.escalate; // Telegram and calls were removed (Dec 2026); older caches still have it
   return out;
+};
+/** How often a new reminder nags: what was said or picked for it, else by its priority (or the fixed setting). */
+const nagFor = (it) => {
+  if (it.nag_every_min !== null && it.nag_every_min !== undefined) return it.nag_every_min;
+  const st = withDefaults(S.settings);
+  return st.nag_auto ? PRIORITY_NAG[it.priority] ?? PRIORITY_NAG.normal : st.nag_every_min;
 };
 const COLORS = ["red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray"];
 
@@ -294,7 +302,7 @@ async function sendNote(op) {
   if (items.length) {
     await api.createReminders(items.map((it, i) => ({
       ...it, id: i === 0 ? op.id : undefined, source: op.source || "text", raw_text: op.text,
-      nag_every_min: it.nag_every_min ?? S.settings.nag_every_min, who: "me",
+      nag_every_min: nagFor(it), who: "me",
     })));
   }
   for (const a of actions) {
@@ -1926,8 +1934,10 @@ function renderSettings() {
     h("section", { class: "section" },
       h("h3", { class: "list-header" }, "הנודניק"),
       h("div", { class: "list" },
-        selectRow("להציק שוב", s.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "לא, פעם אחת מספיק" : nagLabel(n)]),
-          (val) => changeSettings({ nag_every_min: Number(val) }), settingIcon("repeat", "var(--c-orange)")),
+        selectRow("להציק שוב", s.nag_auto ? "auto" : s.nag_every_min,
+          [["auto", "לפי העדיפות"], ...NAG_CHOICES.map((n) => [n, n === 0 ? "לא, פעם אחת מספיק" : nagLabel(n)])],
+          (val) => changeSettings(val === "auto" ? { nag_auto: true } : { nag_auto: false, nag_every_min: Number(val) }),
+          settingIcon("repeat", "var(--c-orange)")),
         voicePicker(s.voice),
         switchRow("שעות שקט", s.quiet.enabled, (on) => changeSettings({ quiet: { enabled: on } }), settingIcon("moon", "var(--c-indigo)")),
         s.quiet.enabled ? h("div", { class: "row range-row" }, h("span", { class: "row-title" }, "בין"),
@@ -1941,6 +1951,7 @@ function renderSettings() {
         switchRow("תזכורת מוקדמת", s.heads_up?.enabled !== false, (on) => changeSettings({ heads_up: { enabled: on } }),
           settingIcon("sparkles", "linear-gradient(135deg,#8B7CFF,#5A45E6)"))),
       h("p", { class: "list-footer" },
+        s.nag_auto ? "לפי העדיפות: Claude מעריך כמה כל משימה חשובה. עדיפות גבוהה מציקה כל 10 דק׳, רגילה כל שעה ונמוכה כל שעתיים. " : "",
         "בשעות השקט, ובשבת ובחגים במצב שבת, ההצקות מחכות (תזכורת לשעה מסוימת עדיין מגיעה בזמן). ",
         "תזכורת מוקדמת: מה שצריך להתכונן אליו (טיסה, תור, תשלום) מקבל עוד התראה יום או כמה ימים לפני.")),
 
@@ -2293,11 +2304,17 @@ function proposalRow(it, i) {
   const catChip = h("label", { class: "chip cat-chip", style: { "--c": chosen ? `var(--c-${chosen.color || "gray"})` : "var(--c-gray)" } },
     h("span", {}, chosen ? `${chosen.emoji ? chosen.emoji + " " : ""}${chosen.name}` : "בלי מגירה"), catSel);
 
-  const nag = it.nag_every_min ?? S.settings.nag_every_min;
+  const nag = nagFor(it);
   const nagSel = h("select", { class: "overlay-input", "aria-label": "תדירות הצקה" },
     NAG_CHOICES.map((n) => h("option", { value: String(n), selected: n === nag }, n === 0 ? "פעם אחת" : nagLabel(n))));
   nagSel.addEventListener("change", () => { it.nag_every_min = Number(nagSel.value); renderCompose(); });
   const nagChip = h("label", { class: "chip" }, icon("bell"), h("span", {}, nag === 0 ? "פעם אחת" : nagLabel(nag)), nagSel);
+  // How much it matters, as Claude judged it. Changing it changes how often it nags (unless a frequency was picked).
+  const prio = PRIORITY_LABEL[it.priority] ? it.priority : "normal";
+  const prioSel = h("select", { class: "overlay-input", "aria-label": "עדיפות" },
+    Object.entries(PRIORITY_LABEL).map(([v, l]) => h("option", { value: v, selected: v === prio }, l)));
+  prioSel.addEventListener("change", () => { it.priority = prioSel.value; renderCompose(); });
+  const prioChip = h("label", { class: `chip prio-chip ${prio}` }, prio === "high" ? "‼︎" : null, h("span", {}, PRIORITY_LABEL[prio]), prioSel);
 
   // נודניק לשניים: who does it. Claude suggests; it can be changed before saving.
   let whoChip = null;
@@ -2322,8 +2339,7 @@ function proposalRow(it, i) {
       h("div", { class: "proposal-chips" }, whoChip,
         it.place ? placeChip : timeChip,
         it.place ? null : repChip,
-        catChip, it.due_at ? nagChip : null,
-        it.priority === "high" ? h("span", { class: "chip warn" }, "‼︎ דחוף") : null,
+        catChip, prioChip, it.due_at ? nagChip : null,
         !it.place && !it.due_at && !it.repeat ? placeChip : null)),
     C.items.length > 1
       ? h("button", { class: "proposal-x", "aria-label": `להסיר: ${it.title}`, onclick: () => { C.items.splice(i, 1); renderCompose(); } }, icon("xmark"))
@@ -2449,7 +2465,7 @@ async function submitCompose() {
       repeat: it.place ? null : it.repeat || null,
       place: it.place || null,
       priority: it.priority,
-      nag_every_min: it.nag_every_min ?? S.settings.nag_every_min,
+      nag_every_min: nagFor(it),
       nag_lines: it.nag_lines || [],
       subtasks: it.subtasks || [],
       source: C.source,
@@ -2799,8 +2815,12 @@ function renderDetail() {
       h("div", { class: "list" },
         theirs ? null : selectRow("מגירה", D.category_id, cats, (v) => { D.category_id = v; renderDetail(); },
           settingIcon("grid", catColor(catById(D.category_id)))),
-        selectRow("עדיפות", D.priority, [["low", "נמוכה"], ["normal", "רגילה"], ["high", "גבוהה ‼︎"]],
-          (v) => { D.priority = v; renderDetail(); }, settingIcon("bell", "var(--c-pink)")))),
+        selectRow("עדיפות", D.priority, [["low", "נמוכה"], ["normal", "רגילה"], ["high", "גבוהה ‼︎"]], (v) => {
+          // a frequency that came from the old priority follows the new one; one picked by hand stays
+          if (withDefaults(S.settings).nag_auto && D.nag_every_min === PRIORITY_NAG[D.priority]) D.nag_every_min = PRIORITY_NAG[v];
+          D.priority = v;
+          renderDetail();
+        }, settingIcon("bell", "var(--c-pink)")))),
     h("section", { class: "section" },
       h("div", { class: "list" },
         theirs

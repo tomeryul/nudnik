@@ -1001,6 +1001,9 @@ a.row:active, button.row:active { background: var(--fill); }
 .chip.accent { color: var(--pen); border-style: dashed; }
 .chip.warn { color: var(--red); }
 .chip.cat-chip { color: var(--c); }
+.chip.prio-chip.high { color: var(--red); }
+.chip.prio-chip.normal { color: var(--ink-2); }
+.chip.prio-chip.low { color: var(--ink-3); border-style: dashed; }
 
 .thinking { display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--ink-2); padding: 18px 0; font-size: 1.4rem; }
 .thinking .sparkle { color: var(--pen); font-size: 20px; animation: scribble 1s ease-in-out infinite; }
