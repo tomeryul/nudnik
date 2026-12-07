@@ -531,7 +531,7 @@ button.daily-head { min-block-size: 44px; }
 }
 #view-home:has(.week-bar) .navbar::after { box-shadow: none; }
 .week-bar-in {
-  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; padding: 5px;
+  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)) auto; gap: 2px; padding: 5px;
   border-radius: 22px; background: var(--paper);
   box-shadow: inset 0 1px 0 light-dark(rgba(255, 255, 255, .8), rgba(255, 255, 255, .05)), 0 1px 3px var(--shadow-1),
     0 0 0 .5px var(--shadow-1), 0 12px 24px -18px var(--shadow-2);
@@ -556,6 +556,16 @@ button.daily-head { min-block-size: 44px; }
 .wb-day.today .wb-name, .wb-day.today .wb-num { color: var(--pen); }
 .wb-day.sel { background: var(--fill); }
 .wb-day.sel .wb-num { background: var(--pen-fill); color: #fff; font-weight: 800; }
+/* the last place: the notes with no day, a count in a square (days are circles), after a thin line */
+.wb-undated { position: relative; padding-inline: 7px; margin-inline-start: 4px; }
+.wb-undated::before {
+  content: ""; position: absolute; inset-block: 12px; inset-inline-start: -4px; inline-size: 1px; background: var(--rule);
+}
+.wb-undated .wb-name { font-size: .64rem; white-space: nowrap; }
+.wb-undated .wb-num { inline-size: auto; min-inline-size: 32px; padding-inline: 6px; border-radius: 10px;
+  box-shadow: inset 0 0 0 1.5px var(--rule); }
+.wb-undated.free .wb-num { box-shadow: none; }
+.wb-undated.sel .wb-num { box-shadow: none; }
 /* the day changes: its page slides in from the side it came from (RTL: later days are to the left) */
 #view-home[data-swap] > :not(.navbar, .week-bar) { animation: day-in-next 240ms var(--ease-out); }
 #view-home[data-swap="prev"] > :not(.navbar, .week-bar) { animation-name: day-in-prev; }

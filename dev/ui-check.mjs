@@ -201,7 +201,7 @@ ok(await page.evaluate(() => Boolean(document.activeElement?.matches(".menu butt
 
 // 11. the coming week: seven days pinned on home, a tap shows the day right there
 await fresh();
-ok(await page.locator("#view-home .week-bar .wb-day").count() === 7, "seven days in the strip");
+ok(await page.locator("#view-home .week-bar .wb-day:not(.wb-undated)").count() === 7, "seven days in the strip");
 ok(await page.locator(".wb-day").first().getAttribute("aria-pressed") === "true", "today is the day on show");
 await page.locator(".wb-day").nth(1).tap();
 await page.waitForTimeout(450);
@@ -220,6 +220,22 @@ await page.evaluate(() => scrollTo(0, 700));
 await page.waitForTimeout(300);
 box = await page.locator(".week-bar-in").boundingBox();
 ok(box.y > 40 && box.y < 80, `the strip stays under the bar on a scroll (y ${Math.round(box.y)})`);
+
+// 12. the last place on the strip: every note with no day, right on home
+await fresh();
+const loose = page.locator(".wb-undated");
+ok((await loose.locator(".wb-num").textContent()) === "2", `the strip counts the notes with no day: ${await loose.locator(".wb-num").textContent()}`);
+await loose.tap();
+await page.waitForTimeout(450);
+ok((await page.locator("#home-title").textContent()) === "בלי תאריך", "a tap shows them on home");
+ok(await page.locator("#view-home .rrow", { hasText: "להחליף פילטר במזגן" }).count() === 1
+  && await page.locator("#view-home .rrow", { hasText: "להוציא כביסה מהמכונה" }).count() === 1, "both of them, by place and whenever");
+await page.locator("#view-home .rrow .check").first().tap();
+await page.waitForTimeout(900);
+ok((await loose.locator(".wb-num").textContent()) === "1", "ticking one leaves one");
+await page.locator(".wb-day").first().tap();
+await page.waitForTimeout(450);
+ok((await page.locator("#home-title").textContent()) === "היום", "and today is a tap away");
 
 console.log(errors.length ? `page errors: ${errors.join(" | ")}` : "no page errors");
 console.log(fails ? `${fails} FAILED` : "all passed");
