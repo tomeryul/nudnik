@@ -728,9 +728,10 @@ function stuckCard(r) {
   const btn = h("button", { class: "btn btn-small btn-prominent" }, icon("sparkles"), "לפרק לצעדים");
   btn.addEventListener("click", () => breakIntoSteps(r.id, btn));
   return h("div", { class: "stuck-card" },
-    h("div", { class: "stuck-text" },
+    h("div", { class: "stuck-head" },
       h("strong", { class: "hand" }, "תקוע?"),
-      h("span", {}, ` נדחה כבר ${r.postponed} פעמים. Claude יפרק את זה לצעדים קטנים, ואזכיר על הראשון.`)),
+      h("span", { class: "stuck-count" }, `נדחה כבר ${r.postponed} פעמים`)),
+    h("p", { class: "stuck-text" }, "Claude יפרק את זה לצעדים קטנים, ואזכיר על הראשון."),
     btn);
 }
 
@@ -979,7 +980,10 @@ function renderHome() {
   const now = new Date();
   const navbar = navBar({
     title: "היום",
-    lead: [iconBtn("gear", "הגדרות", () => switchTab("settings")), iconBtn("search", "חיפוש, או לשאול את נודניק", () => openSearch())],
+    // Settings and search, one group like the one on the other side.
+    lead: [h("div", { class: "nav-group nav-icons" },
+      h("button", { "aria-label": "הגדרות", title: "הגדרות", onclick: () => switchTab("settings") }, icon("gear")),
+      h("button", { "aria-label": "חיפוש, או לשאול את נודניק", title: "חיפוש", onclick: () => openSearch() }, icon("search")))],
     // The two other ways to see the notes, as one group: by day, and by drawer.
     trail: [h("div", { class: "nav-group" },
       h("button", { "aria-label": "לוח חודשי", title: "לוח חודשי", onclick: () => openCalendar() }, icon("calendar")),
@@ -1180,7 +1184,8 @@ function askCard(ask, now) {
   // The answer on a note of its own; the reminders it is about under it, as in any list.
   const refs = ask.reminders.length ? h("section", { class: "notebook ask-refs" }, ask.reminders.map((r) => liveRow(r, now))) : null;
   return [h("section", { class: "ask-card" },
-    h("p", { class: "ask-answer hand" }, ask.answer),
+    // a long answer in smaller handwriting, so it still reads at a glance
+    h("p", { class: `ask-answer hand${ask.answer.length > 70 ? " long" : ""}` }, ask.answer),
     ask.actions.length ? h("div", { class: "ask-actions" },
       h("div", { class: "list" }, ask.actions.map((a) => h("div", { class: "row" },
         h("span", { class: `ask-verb ${a.action}` }, icon(verb[a.action])),
@@ -1200,9 +1205,14 @@ function renderSearchResults() {
   const q = SR.q.trim();
   if (!q) {
     body.replaceChildren(
-      h("p", { class: "hint search-hint" }, "חיפוש בכל הפתקים, גם במה שכבר בוצע. ואפשר גם לשאול:"),
-      h("div", { class: "examples" }, ASK_CHIPS.map((c) => h("button", { class: "chip", onclick: () => { setSearchText(c); askNudnik(c); } }, c))),
-      h("p", { class: "hint" }, "שאלה עוברת ל־Claude. שינוי שהוא מציע מחכה לאישור."));
+      h("p", { class: "search-hint" }, icon("search"), "מילה מתוך פתק, גם ממה שכבר בוצע"),
+      h("section", { class: "section" },
+        h("h3", { class: "list-header" }, "או לשאול את נודניק"),
+        h("div", { class: "list" }, ASK_CHIPS.map((c) => h("button", { class: "row ask-example", onclick: () => { setSearchText(c); askNudnik(c); } },
+          h("span", { class: "ask-spark", "aria-hidden": "true" }, icon("sparkles")),
+          h("span", { class: "row-title" }, c),
+          h("span", { class: "row-chevron" }, icon("chevron"))))),
+        h("p", { class: "list-footer" }, "שאלה עוברת ל־Claude. שינוי שהוא מציע מחכה לאישור שלך.")));
     return;
   }
   const found = searchLocal(q);
@@ -1844,6 +1854,47 @@ function appearanceSection(s) {
     h("p", { class: "list-footer", id: "theme-footer" }, appearanceFooter(t)));
 }
 
+/** Where the voices were scrolled to, so a new render of Settings keeps the same ones in view. */
+let voiceScroll = null;
+/** Settings → איך הוא מציק: each voice as the notification it sends, side by side. */
+function voicePicker(current) {
+  const box = h("div", { class: "voice-picker", role: "radiogroup", "aria-label": "איך הוא מציק" });
+  const pick = (k, btn) => {
+    for (const b of box.children) b.setAttribute("aria-checked", String(b === btn));
+    // Only the choice changes on screen: a new render would bring the row back to its start.
+    if (k !== withDefaults(S.settings).voice) changeSettings({ voice: k }, { rerender: false });
+  };
+  for (const [k, name, line] of VOICES) {
+    const btn = h("button", {
+      class: "voice-option", role: "radio", "aria-checked": String(k === current), "aria-label": `${name}: ${line}`,
+      onclick: () => pick(k, btn),
+    },
+      h("span", { class: "voice-notif", "aria-hidden": "true" },
+        h("span", { class: "vn-head" },
+          h("img", { class: "vn-icon", src: "icons/favicon-32.png", alt: "" }),
+          h("span", { class: "vn-app" }, "נודניק"),
+          h("span", { class: "vn-time" }, "עכשיו")),
+        h("b", { class: "vn-title" }, "להתקשר לאמא"),
+        h("span", { class: "vn-body" }, line)),
+      h("span", { class: "voice-name", "aria-hidden": "true" }, h("span", { class: "theme-check" }, icon("check")), name));
+    box.append(btn);
+  }
+  box.addEventListener("scroll", () => { voiceScroll = box.scrollLeft; }, { passive: true });
+  requestAnimationFrame(() => {
+    if (!box.isConnected) return;
+    if (voiceScroll !== null) { box.scrollLeft = voiceScroll; return; }
+    // The first time: the chosen voice in the middle (the row itself doesn't move the page).
+    const on = box.querySelector('[aria-checked="true"]');
+    if (!on || on === box.firstElementChild) return;
+    const b = box.getBoundingClientRect(), o = on.getBoundingClientRect();
+    box.scrollLeft += (o.left + o.width / 2) - (b.left + b.width / 2);
+  });
+  return [
+    h("div", { class: "row voice-row" }, settingIcon("waveform", "var(--c-pink)"), h("span", { class: "row-title" }, "איך הוא מציק")),
+    box,
+  ];
+}
+
 function renderSettings() {
   const v = $(VIEWS.settings);
   const s = withDefaults(S.settings);
@@ -1877,10 +1928,7 @@ function renderSettings() {
       h("div", { class: "list" },
         selectRow("להציק שוב", s.nag_every_min, NAG_CHOICES.map((n) => [n, n === 0 ? "לא, פעם אחת מספיק" : nagLabel(n)]),
           (val) => changeSettings({ nag_every_min: Number(val) }), settingIcon("repeat", "var(--c-orange)")),
-        selectRow("איך הוא מציק", s.voice, VOICES.map(([k, name]) => [k, name]),
-          (val) => changeSettings({ voice: val }), settingIcon("waveform", "var(--c-pink)")),
-        h("div", { class: "row voice-sample" }, h("span", { class: "voice-quote" },
-          `״${(VOICES.find(([k]) => k === s.voice) ?? VOICES[0])[2]}״`)),
+        voicePicker(s.voice),
         switchRow("שעות שקט", s.quiet.enabled, (on) => changeSettings({ quiet: { enabled: on } }), settingIcon("moon", "var(--c-indigo)")),
         s.quiet.enabled ? h("div", { class: "row range-row" }, h("span", { class: "row-title" }, "בין"),
           timePill("שעות שקט מ־", s.quiet.from, (val) => ({ quiet: { from: val } })),
@@ -2671,7 +2719,7 @@ function renderDetail() {
       // the next nag, unless it's just the note's own time (shown right above)
       next && next > now && !(r.due_at && Math.abs(next - new Date(r.due_at)) < 60_000)
         ? `ההצקה הבאה ${formatDue(r.next_nag_at, now)}` : null,
-    ].filter(Boolean).join(" · ");
+    ].filter(Boolean);
     const snoozeBtn = h("button", { class: "btn btn-tinted" }, icon("clock"), "אחר כך");
     snoozeBtn.addEventListener("click", () => snoozeMenu(snoozeBtn, r.id, () => saveDetail({ quiet: true })));
     const rc = catById(r.category_id);
@@ -2679,7 +2727,8 @@ function renderDetail() {
       rc || whose ? h("div", { class: "hero-cat" }, rc ? catTag(rc) : null, rc && whose ? " · " : null, whose) : null,
       heroWhen(r, now),
       r.repeat ? h("div", { class: "hero-nag hand" }, icon("repeat"), " ", repeatText(r.repeat)) : null,
-      nagInfo ? h("div", { class: "hero-nag hand" }, nagInfo) : null,
+      // each part whole on its line: "ההצקה הבאה היום 10:35" never leaves its time alone below
+      nagInfo.length ? h("div", { class: "hero-nag hand" }, nagInfo.map((t, i) => [i ? " · " : null, h("span", {}, t)])) : null,
       r.progress ? h("div", { class: "progress-last" }, icon("pencil"), h("span", {}, r.progress),
         r.progress_at ? h("span", { class: "progress-ago" }, ` · ${agoText(r.progress_at, now)}`) : null) : null,
       isStuck(r) ? stuckCard(r) : null,
@@ -3754,6 +3803,9 @@ const USAGE_KINDS = {
     count: (n) => (n === 1 ? "בדיקה יומית אחת" : `${numFmt.format(n)} בדיקות יומיות`),
   },
   progress: { label: "״מה התקדם?״", icon: "send", color: "var(--c-purple)", count: (n) => (n === 1 ? "עדכון אחד" : `${numFmt.format(n)} עדכונים`) },
+  steps: { label: "״תקוע?״ (צעדים קטנים)", icon: "list", color: "var(--c-red)", count: (n) => (n === 1 ? "פתק אחד" : `${numFmt.format(n)} פתקים`) },
+  ask: { label: "שאלות לנודניק", icon: "search", color: "var(--c-indigo)", count: (n) => (n === 1 ? "שאלה אחת" : `${numFmt.format(n)} שאלות`) },
+  check: { label: "בדיקות של ההוראות", icon: "gear", color: "var(--c-gray)", count: (n) => (n === 1 ? "בדיקה אחת" : `${numFmt.format(n)} בדיקות`) },
 };
 
 let usageAt = 0;

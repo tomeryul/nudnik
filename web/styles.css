@@ -50,8 +50,8 @@
   /* sticky-note papers (always dark ink on them) */
   --note-ink: #2B2620;
   --st-yellow: #FFE47A; --st-pink: #FFC9D3; --st-blue: #CFE0FF; --st-green: #D6EFC2; --st-lavender: #E3D7FA;
-  --legal: light-dark(#FFF4A8, #39341F);
-  --legal-rule: light-dark(#B9CBEA, rgba(170, 190, 240, .2));
+  --legal: #FFF4A8;
+  --legal-rule: #B9CBEA;
   --tape: rgba(236, 225, 196, .78);
 
   /* category inks: text on paper (tags, stamps, swatches) */
@@ -229,6 +229,8 @@ p, .list-footer, .hint, .banner-text span, .share-intro, .empty-text, .meta-foot
   content: ""; position: absolute; inset-block: 12px; inset-inline-start: 0; inline-size: 1px; background: var(--rule);
 }
 .nav-group > button:active { background: var(--fill); }
+.nav-icons > button { padding-inline: 12px; }
+.nav-icons > button svg { font-size: 20px; color: var(--ink); }
 .title-link { padding: 0; border: 0; background: none; text-align: start; position: relative; }
 .title-link::after { content: ""; position: absolute; inset: -8px -6px; }
 .title-link:active { opacity: .6; }
@@ -741,10 +743,44 @@ button.daily-head { min-block-size: 44px; }
   block-size: 1px; background: var(--rule);
 }
 .row-title { flex: 1; min-inline-size: 0; }
-/* How the picked voice sounds: a line under its picker, part of the same row. */
-.row.voice-sample { min-block-size: 0; padding-block: 0 12px; padding-inline-start: 58px; margin-block-start: -6px; }
-.list > .row.voice-sample::before { display: none; }
-.voice-quote { font-size: 0.86rem; line-height: 1.35; color: var(--ink-2); font-style: italic; }
+/* איך הוא מציק: each voice as the notification it sends, in a row that scrolls sideways */
+.voice-row { padding-block-end: 6px; }
+.voice-picker {
+  display: flex; gap: 12px; overflow-x: auto; overscroll-behavior-x: contain;
+  padding: 6px 16px 14px; scroll-padding-inline: 16px; scroll-snap-type: x mandatory; scrollbar-width: none;
+}
+.voice-picker::-webkit-scrollbar { display: none; }
+.voice-option {
+  flex: none; display: flex; flex-direction: column; align-items: center; gap: 9px; padding: 0;
+  border: 0; background: none; color: var(--ink); scroll-snap-align: start;
+  -webkit-user-select: none; user-select: none;
+}
+.voice-option:focus-visible { outline: none; }
+.voice-option:focus-visible .voice-notif { outline: 2px solid var(--pen); outline-offset: 3px; }
+/* an iPhone notification, in miniature */
+.voice-notif {
+  display: flex; flex-direction: column; gap: 2px; inline-size: 214px; min-block-size: 92px; padding: 9px 12px 10px;
+  border-radius: 16px; text-align: start; color: var(--ink);
+  background: light-dark(#F3EEE6, #3A342C);
+  box-shadow: inset 0 0 0 .5px light-dark(rgba(60, 40, 20, .1), rgba(255, 240, 220, .08)), 0 6px 14px -10px var(--shadow-2);
+  transition: transform var(--press) var(--ease-out), box-shadow 180ms var(--ease-out);
+}
+.voice-option:active .voice-notif { transform: scale(.96); }
+.voice-option[aria-checked="true"] .voice-notif {
+  box-shadow: 0 0 0 2px var(--pen), 0 8px 18px -10px var(--shadow-2);
+}
+.vn-head { display: flex; align-items: center; gap: 6px; margin-block-end: 3px; font-size: .7rem; color: var(--ink-2); }
+.vn-icon { inline-size: 17px; block-size: 17px; border-radius: 5px; flex: none; }
+.vn-app { font-weight: 700; letter-spacing: .01em; }
+.vn-time { margin-inline-start: auto; color: var(--ink-3); }
+.vn-title { font-size: .84rem; line-height: 1.25; }
+.vn-body {
+  font-size: .84rem; line-height: 1.3; color: var(--ink);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+}
+.voice-name { display: flex; align-items: center; gap: 7px; font-size: .9rem; font-weight: 600; }
+.voice-name .theme-check { inline-size: 22px; block-size: 22px; font-size: 12px; }
+.voice-option[aria-checked="true"] .theme-check { background: var(--pen-fill); color: #fff; box-shadow: none; }
 .row-title.nowrap { white-space: nowrap; }
 .row-value { color: var(--ink-2); }
 .row-icon {
@@ -903,8 +939,10 @@ a.row:active, button.row:active { background: var(--fill); }
   background-color: var(--legal); border-radius: 0 0 6px 6px;
   background-image: linear-gradient(transparent 41px, var(--legal-rule) 41px, var(--legal-rule) 42px);
   background-size: 100% 42px; background-position: 0 22px;
-  box-shadow: 0 10px 20px -12px var(--shadow-2);
+  box-shadow: 0 10px 20px -12px rgba(40, 26, 10, .5);
 }
+/* At night the pad stays yellow paper under the desk lamp, like the notes on it: light colours inside, dimmed. */
+.pad, .scrap { color-scheme: light; filter: var(--paper-dim); }
 .pad::before {
   content: ""; position: absolute; inset-block: 0; inset-inline-start: 38px; inline-size: 4px;
   border-inline: 1px solid var(--margin-line);
@@ -970,7 +1008,7 @@ a.row:active, button.row:active { background: var(--fill); }
 
 .scrap {
   display: flex; gap: 8px; align-items: flex-start; margin: 18px 18px 18px; padding: 12px 14px;
-  background: var(--legal); rotate: -.6deg; box-shadow: 0 8px 16px -10px var(--shadow-2);
+  background: var(--legal); rotate: -.6deg; box-shadow: 0 8px 16px -10px rgba(40, 26, 10, .5);
 }
 .scrap p { margin: 0; flex: 1; font-size: 1.35rem; line-height: 1.3; color: var(--pen); }
 /* A pasted chat: its first lines are enough to recognise it. */
@@ -1037,13 +1075,17 @@ a.row:active, button.row:active { background: var(--fill); }
 .hero .btn-success { background: #2648A8; }
 /* "תקוע?": put off again and again; a torn-off slip inside the note offers to break it down */
 .stuck-card {
-  display: flex; align-items: center; gap: 12px; margin-block-start: 14px; padding: 10px 12px;
-  border-radius: 10px; background: rgba(255, 255, 255, .5); box-shadow: inset 0 0 0 1.4px rgba(43, 38, 32, .22);
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 16px 2px 4px; padding: 11px 14px 13px;
+  border-radius: 3px; background: rgba(255, 255, 255, .62); rotate: -.8deg;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, .05), 0 8px 14px -10px rgba(60, 40, 20, .45);
 }
-.stuck-text { flex: 1; min-inline-size: 0; font-size: .86rem; line-height: 1.35; color: rgba(43, 38, 32, .78); text-wrap: pretty; }
-.stuck-text strong { font-size: 1.3rem; line-height: 1; color: #C0392B; }
-.stuck-card .btn { flex: none; gap: 6px; background: #2648A8; }
+.stuck-head { display: flex; align-items: baseline; gap: 8px; }
+.stuck-head strong { font-size: 1.45rem; line-height: 1; font-weight: 400; color: #C0392B; }
+.stuck-count { font-size: .8rem; font-weight: 700; color: rgba(43, 38, 32, .62); }
+.stuck-text { margin: 0 0 8px; font-size: .88rem; line-height: 1.4; color: rgba(43, 38, 32, .82); text-wrap: pretty; }
+.stuck-card .btn { gap: 6px; background: #2648A8; }
 .stuck-card .btn .spinner { inline-size: 14px; block-size: 14px; }
+.hero-nag > span { white-space: nowrap; }
 .title-input, .notes-input {
   inline-size: 100%; border: 0; outline: none; background: transparent; color: var(--ink); padding: 0;
   font-size: max(16px, 1rem);
@@ -1392,7 +1434,19 @@ a.row:active, button.row:active { background: var(--fill); }
 .search-input::placeholder { color: var(--ink-3); }
 .search-input::-webkit-search-cancel-button { filter: grayscale(1); opacity: .6; }
 .search-body { padding-block-start: 4px; }
-.search-hint { margin-block: 18px 16px; }
+.search-hint {
+  display: flex; align-items: center; justify-content: center; gap: 7px; margin: 14px 24px 26px;
+  color: var(--ink-2); font-size: .88rem;
+}
+.search-hint svg { font-size: 14px; color: var(--ink-3); }
+.search-body .section { margin-inline: 16px; }
+.ask-example { min-block-size: 48px; }
+.ask-example .row-title { font-weight: 600; }
+.ask-spark {
+  display: grid; place-items: center; inline-size: 26px; block-size: 26px; border-radius: 50%; flex: none;
+  color: #fff; font-size: 13px; background: linear-gradient(135deg, #8B7CFF, #5A45E6);
+}
+.ask-example:has(.ask-spark) { --inset: 54px; }
 .search-empty { text-align: center; color: var(--ink-2); margin: 28px 24px 10px; }
 .sheet-body .notebook { margin-inline: 12px; }
 
@@ -1410,12 +1464,17 @@ a.row:active, button.row:active { background: var(--fill); }
 
 /* Claude's answer: a note of its own, and the changes it suggests waiting for an OK */
 .ask-card {
-  position: relative; margin: 6px 16px 18px; padding: 18px 16px 14px;
+  position: relative; margin: 16px 16px 18px; padding: 20px 16px 14px;
   background: var(--st-blue, var(--paper)); color: var(--note-ink); border-radius: 3px; rotate: .5deg;
   box-shadow: var(--note-shadow); filter: var(--paper-dim);
 }
+.ask-card::before {
+  content: ""; position: absolute; inset-block-start: -10px; left: 50%; translate: -50% 0;
+  inline-size: 72px; block-size: 22px; background: var(--tape); rotate: -2deg; box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+}
 .ask-card .thinking { color: rgba(43, 38, 32, .7); padding: 6px 0; }
-.ask-answer { margin: 0; font-size: 1.3rem; line-height: 1.25; text-wrap: pretty; white-space: pre-line; }
+.ask-answer { margin: 0; font-size: 1.45rem; line-height: 1.2; text-wrap: pretty; white-space: pre-line; }
+.ask-answer.long { font-size: 1.22rem; line-height: 1.25; }
 .ask-answer:not(.hand) { font-size: 1rem; margin-block-end: 10px; }
 .ask-actions { margin-block-start: 14px; }
 .ask-actions .list { background: rgba(255, 255, 255, .62); box-shadow: none; border-radius: 12px; }
