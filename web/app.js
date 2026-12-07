@@ -987,12 +987,13 @@ function freeToday() {
 function renderHome() {
   const v = $(VIEWS.home);
   const now = new Date();
-  // Today, or another day of the coming week picked on the strip.
+  // Today, another day of the coming week picked on the strip, or the notes with no day.
   const sel = homeDay(now);
-  const selD = sel ? keyDate(sel) : null;
+  const loose = sel === UNDATED;
+  const selD = sel && !loose ? keyDate(sel) : null;
   const tomorrow = selD && dayDiff(selD, now) === 1;
-  const heading = !selD ? "היום" : tomorrow ? "מחר" : longDay.format(selD);
-  const sub = !selD ? handDate(now) : tomorrow ? handDate(selD) : `${selD.getDate()}.${selD.getMonth() + 1}`;
+  const heading = loose ? "בלי תאריך" : !selD ? "היום" : tomorrow ? "מחר" : longDay.format(selD);
+  const sub = loose ? null : !selD ? handDate(now) : tomorrow ? handDate(selD) : `${selD.getDate()}.${selD.getMonth() + 1}`;
   const navbar = navBar({
     title: heading,
     // Settings and search, one group like the one on the other side.
@@ -1006,8 +1007,8 @@ function renderHome() {
   });
   const title = h("div", { class: "title-block" },
     h("h1", { class: "large-title", id: "home-title" }, heading),
-    h("button", { class: "title-hand hand title-link", "aria-label": `${sub}, לוח חודשי`, onclick: () => openCalendar(sel) },
-      sub));
+    sub ? h("button", { class: "title-hand hand title-link", "aria-label": `${sub}, לוח חודשי`, onclick: () => openCalendar(sel) },
+      sub) : null);
   const strip = S.loaded ? weekBar(now, sel) : null;
   const body = sel ? [] : [...banners()];
   if (!S.loaded) {
@@ -1015,6 +1016,8 @@ function renderHome() {
       h("h2", { class: "nb-head" }, h("span", { class: "skeleton", style: { inlineSize: "90px" } })),
       [0, 1, 2].map(() => h("div", { class: "rrow" }, h("div", { class: "rrow-content" }, h("span", { class: "check" }),
         h("div", { class: "rrow-main" }, h("div", { class: "skeleton", style: { inlineSize: "62%" } })))))));
+  } else if (loose) {
+    body.push(undatedPage(groupReminders(now), now));
   } else if (sel) {
     body.push(otherDay(sel, now));
   } else {
@@ -1313,12 +1316,14 @@ function dailyMessage(d, latest) {
 
 // ============================================================ the coming week: seven days pinned at the top of home
 // A tap on a day shows it right there on home, in place of today, so nothing that is
-// coming needs a search or the calendar.
+// coming needs a search or the calendar. The last place on the strip is "בלי תאריך":
+// every open note with no day, the same way.
+const UNDATED = "undated";
 
-/** The day home shows: a day key within the coming week, or null for today. */
+/** What home shows: a day key within the coming week, UNDATED, or null for today. */
 function homeDay(now) {
   const k = S.homeDay;
-  if (!k) return null;
+  if (!k || k === UNDATED) return k || null;
   const diff = dayDiff(keyDate(k), now);
   return diff > 0 && diff < 7 ? k : null;
 }
@@ -1352,7 +1357,16 @@ function weekBar(now, sel) {
     // What is late from earlier days is today's business too.
     return { d, k: dayKey(d), items: i === 0 ? [...late, ...items] : items };
   });
-  return h("nav", { class: "week-bar", "aria-label": "השבוע הקרוב" },
+  const loose = myOpen().filter((r) => !r.due_at);
+  const looseOn = sel === UNDATED;
+  const undated = h("button", {
+    class: ["wb-day", "wb-undated", looseOn && "sel", !loose.length && "free"].filter(Boolean).join(" "),
+    "aria-label": `בלי תאריך, ${countText(loose.length)}`, "aria-pressed": String(looseOn), onclick: () => pickHomeDay(UNDATED),
+  },
+    h("span", { class: "wb-name" }, "בלי תאריך"),
+    h("span", { class: "wb-num" }, String(loose.length)),
+    dayDots(loose, now));
+  return h("nav", { class: "week-bar", "aria-label": "השבוע הקרוב, ומה שבלי תאריך" },
     h("div", { class: "week-bar-in" }, days.map(({ d, k, items }, i) => {
       const open = items.filter((r) => !r.done_at).length;
       const on = k === (sel || dayKey(now));
@@ -1365,7 +1379,19 @@ function weekBar(now, sel) {
         h("span", { class: "wb-name" }, i === 0 ? "היום" : WEEKDAYS[d.getDay()]),
         h("span", { class: "wb-num" }, String(d.getDate())),
         dayDots(items, now));
-    })));
+    }), undated));
+}
+
+/** The open notes with no day, on home: by place, then whenever, and a note for them. */
+function undatedPage(g, now) {
+  const add = h("button", { class: "nb-link nb-add", onclick: () => openCompose({ focus: true }) }, icon("plus"), "פתק חדש");
+  if (g.places.length || g.undated.length) {
+    return notebook([{ title: "לפי מקום", items: g.places }, { title: "מתי שיתאפשר", items: g.undated }], now, [add]);
+  }
+  return h("section", { class: "notebook" },
+    h("h2", { class: "nb-head" }, h("span", { class: "hand" }, "בלי תאריך")),
+    h("p", { class: "nb-empty hand" }, "כל המשימות עם תאריך"),
+    add);
 }
 
 /** Another day of the coming week on home: its notes, and a note for it. */
@@ -1384,14 +1410,10 @@ function otherDay(k, now) {
       addHere);
 }
 
-/** "בלי תאריך" and "אצל דקל": the notes no day shows, as two plain rows. */
+/** "אצל דקל": what I handed to the partner, as a plain row under today ("בלי תאריך" is on the strip). */
 function asideRows(g) {
-  const undated = g.places.length + g.undated.length;
   const away = g.away.filter((r) => !r.done_at).length;
   return [
-    undated ? h("button", { class: "row", onclick: () => openCalendar(null, { undated: true }) },
-      settingIcon("tray", "var(--c-gray)"), h("span", { class: "row-title" }, "בלי תאריך"),
-      h("span", { class: "row-value" }, String(undated)), icon("chevron")) : null,
     away ? h("button", { class: "row", onclick: () => navigate(() => { S.tab = "cats"; S.catId = "partner"; }) },
       settingIcon("heart", "var(--c-pink)"), h("span", { class: "row-title" }, `אצל ${partnerName()}`),
       h("span", { class: "row-value" }, String(away)), icon("chevron")) : null,
