@@ -272,6 +272,8 @@ tools/make-icons.mjs      יצירת האייקונים
 
 - **שרת**: להחיל את `supabase/migrations/*.sql` ולפרוס את `supabase/functions/nudnik` עם `verify_jwt = false`
   (הפונקציה מאמתת לבד לפי הכותרת `x-nudnik-key`).
+  בלי ה-CLI של Supabase: `SUPABASE_ACCESS_TOKEN=sbp_… ./dev/deploy.sh` מעלה את כל הקבצים של הפונקציה מהדיסק ב-Management API
+  (טוקן אישי עם הרשאת Edge Functions לקריאה וכתיבה בלבד), ומדפיס איזו גרסה חיה עכשיו. מיגרציות חדשות מחילים קודם.
 - **אפליקציה**: כל אחסון סטטי ב-https. ב-GitHub Pages ה-workflow ב-`.github/workflows/pages.yml` מפרסם את `web/`.
   כתובת השרת מוגדרת ב-`web/config.js`.
 - **גרסה חדשה לאפליקציה שכבר פתוחה**: כל שינוי ב-`web/` מעלה את `VERSION` ב-`web/sw.js`. אייפון משאיר אפליקציה ממסך הבית
