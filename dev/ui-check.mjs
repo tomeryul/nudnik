@@ -237,7 +237,65 @@ await page.locator(".wb-day").first().tap();
 await page.waitForTimeout(450);
 ok((await page.locator("#home-title").textContent()) === "היום", "and today is a tap away");
 
-// 13. "every 14 days", counted from the day it's done (tomer, Dec 7): the switch under "חוזר"
+// 13. deleting a repeating note asks: only this time, or this time and all after it
+await fresh();
+const trash0 = await title("להוציא את הזבל");
+await page.locator(".wb-day").nth(1).tap();
+await page.waitForTimeout(450);
+row = page.locator("#view-home .rrow-content", { hasText: "להוציא את הזבל" }).first();
+box = await row.boundingBox();
+await longPress(box.x + box.width * 0.6, box.y + box.height / 2);
+await page.locator(".menu button", { hasText: "מחיקה" }).tap();
+await page.waitForTimeout(450);
+const sheetBtns = () => page.$$eval("dialog.action-sheet[open] .as-btn", (bs) => bs.map((b) => b.textContent.trim()));
+ok((await sheetBtns()).join("|") === "למחוק רק את הפעם הזו|למחוק את זו ואת כל הבאות|ביטול", `a repeating note asks first: ${(await sheetBtns()).join("|")}`);
+ok((await page.locator(".action-sheet .as-title").textContent()).includes("חוזר"), "the question says it repeats");
+await page.screenshot({ path: `${out}/repeat-delete-sheet.png` });
+await page.locator(".as-cancel").tap();
+await page.waitForTimeout(400);
+ok(!(await page.locator("dialog.action-sheet").count()), "ביטול closes it");
+ok((await title("להוציא את הזבל"))?.due_at === trash0.due_at, "and nothing is deleted");
+// a swipe to delete asks too; "only this time" skips to the next time of the series
+row = page.locator("#view-home .rrow-content", { hasText: "להוציא את הזבל" }).first();
+box = await row.boundingBox();
+await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: box.x + 60, y: box.y + box.height / 2 }] });
+for (let i = 1; i <= 8; i++) { await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: box.x + 60 + i * 30, y: box.y + box.height / 2 }] }); await page.waitForTimeout(16); }
+await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+await page.waitForTimeout(500);
+ok(await page.locator("dialog.action-sheet[open]").count() === 1, "a swipe to delete asks too");
+await page.locator(".as-btn", { hasText: "רק את הפעם הזו" }).tap();
+await page.waitForTimeout(700);
+let trash = await title("להוציא את הזבל");
+ok(Boolean(trash) && new Date(trash.due_at) - new Date(trash0.due_at) === 7 * 864e5, `only this time: next week's comes instead (${trash?.due_at})`);
+ok(!(await page.locator("#view-home .rrow", { hasText: "להוציא את הזבל" }).count()), "and it leaves tomorrow");
+ok((await page.locator("#toast").textContent()).includes("נמחק לפעם הזו"), "the toast says so");
+await page.locator("#toast button", { hasText: "ביטול" }).tap();
+await page.waitForTimeout(600);
+ok((await title("להוציא את הזבל"))?.due_at === trash0.due_at, "its undo brings this time back");
+// from the note: "this and all after it" deletes it
+await page.locator("#view-home .rrow-content", { hasText: "להוציא את הזבל" }).first().tap();
+await page.waitForTimeout(500);
+await page.locator("#sheet-detail .row.action.destructive").tap();
+await page.waitForTimeout(450);
+ok(await page.locator("dialog.action-sheet[open]").count() === 1 && await page.locator("#sheet-detail[open]").count() === 1, "from the note, it asks over the note");
+await page.screenshot({ path: `${out}/repeat-delete-detail.png` });
+await page.locator(".as-btn", { hasText: "ואת כל הבאות" }).tap();
+await page.waitForTimeout(700);
+ok(!(await title("להוציא את הזבל")) && !(await page.locator("#sheet-detail[open]").count()), "all of them: the note is gone, and the sheet closed");
+ok((await page.locator("#toast").textContent()).includes("כל הפעמים הבאות"), "the toast says all of them");
+// a note that doesn't repeat is deleted at once, as before
+await page.locator(".wb-day").first().tap();
+await page.waitForTimeout(450);
+row = page.locator("#view-home .rrow-content", { hasText: "לקנות חלב" }).first();
+await row.scrollIntoViewIfNeeded();
+await page.waitForTimeout(300);
+box = await row.boundingBox();
+await longPress(box.x + box.width * 0.6, box.y + box.height / 2);
+await page.locator(".menu button", { hasText: "מחיקה" }).tap();
+await page.waitForTimeout(450);
+ok(!(await page.locator("dialog.action-sheet").count()) && !(await title("לקנות חלב וביצים")), "a note that doesn't repeat: deleted without a question");
+
+// 14. "every 14 days", counted from the day it's done (tomer, Dec 7): the switch under "חוזר"
 await fresh();
 await page.evaluate(() => {
   const db = JSON.parse(localStorage.getItem("nudnik.demo"));

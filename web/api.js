@@ -58,7 +58,8 @@ class HttpApi {
   parse(text, tz) { return this.req("/parse", { method: "POST", body: { text, tz } }); }
   createReminders(items) { return this.req("/reminders", { method: "POST", body: { items } }); }
   updateReminder(id, patch) { return this.req(`/reminders/${id}`, { method: "PATCH", body: patch }); }
-  deleteReminder(id) { return this.req(`/reminders/${id}`, { method: "DELETE" }); }
+  /** `following`: a repeating one from this time on (this time, and the ones after it). */
+  deleteReminder(id, following = false) { return this.req(`/reminders/${id}${following ? "?following=1" : ""}`, { method: "DELETE" }); }
   /** "מה התקדם?": Claude marks it done, or notes where it stands and when to remind next. */
   progress(id, text) { return this.req(`/reminders/${id}/progress`, { method: "POST", body: { text } }); }
   /** "תקוע?": Claude breaks a reminder put off again and again into small steps for its list. */

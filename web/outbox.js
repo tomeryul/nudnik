@@ -46,9 +46,29 @@ const asList = (v) => (Array.isArray(v) ? v : [])
   .filter((x) => x.text.trim());
 
 /**
+ * The next time of a repeating reminder after `dueIso` that is later than `now`, roughly
+ * (by its frequency, and its weekdays; the server keeps the real rule, repeat.ts).
+ */
+export function roughNext(rule, dueIso, now = new Date()) {
+  const d = new Date(dueIso);
+  const every = Math.max(1, Number(rule?.every) || 1);
+  const days = rule?.freq === "weekly" && every === 1 && rule.weekdays?.length ? rule.weekdays : null;
+  for (let i = 0; i < 1000; i++) {
+    if (days) d.setDate(d.getDate() + 1);
+    else if (rule?.freq === "daily") d.setDate(d.getDate() + every);
+    else if (rule?.freq === "weekly") d.setDate(d.getDate() + 7 * every);
+    else if (rule?.freq === "monthly") d.setMonth(d.getMonth() + every);
+    else d.setFullYear(d.getFullYear() + every);
+    if (d > now && (!days || days.includes(d.getDay()))) break;
+  }
+  return d.toISOString();
+}
+
+/**
  * The list of reminders after `op`, as the server would leave it, near enough: done and
- * undone, "later", a new time, edits, a tick on the list, a delete, a new note. A repeating
- * reminder's next time, and anything Claude decides, come with the server's answer later.
+ * undone, "later", a new time, skipping a time of a series (or deleting only it) and its
+ * undo, edits, a tick on the list, a delete, a new note. A repeating reminder's next time
+ * once done, and anything Claude decides, come with the server's answer later.
  */
 export function applyOp(reminders, op, now = new Date()) {
   const list = reminders.map((r) => r);
@@ -121,6 +141,17 @@ export function applyOp(reminders, op, now = new Date()) {
     r.done_at = null;
     r.done_by = null;
     r.next_nag_at = r.due_at && new Date(r.due_at) > now ? r.due_at : new Date(now.getTime() + 60_000).toISOString();
+  }
+  // This time of a series skipped (or deleted alone): the next one, its list unticked. And back.
+  if (p.skip === true && r.repeat && r.due_at && !r.done_at) {
+    const next = roughNext(r.repeat, r.due_at, now);
+    Object.assign(r, { due_at: next, next_nag_at: next, nag_count: 0 });
+    if (p.subtasks === undefined) r.subtasks = (r.subtasks || []).map((x) => ({ ...x, done: false }));
+  }
+  if (p.unskip && r.repeat && !r.done_at) {
+    r.due_at = p.unskip;
+    r.next_nag_at = new Date(p.unskip) > now ? p.unskip : new Date(now.getTime() + 60_000).toISOString();
+    r.nag_count = 0;
   }
   if (p.snooze_min !== undefined || p.snooze_until !== undefined) {
     const until = p.snooze_until ?? new Date(now.getTime() + Math.max(1, Number(p.snooze_min) || 10) * 60_000).toISOString();

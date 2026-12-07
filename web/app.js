@@ -1,7 +1,7 @@
 // נודניק — main app: state, views, sheets.
 import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, newKey, placeUrl, setKey, shareUrl } from "./api.js";
 import {
-  closeSheet, copyText, dayDiff, fillSheet, formatAgo, formatDue, formatTime, formatToday, h, icon, isEditing, isIOS,
+  actionSheet, closeSheet, copyText, dayDiff, fillSheet, formatAgo, formatDue, formatTime, formatToday, h, icon, isEditing, isIOS,
   growing, isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, PRIORITY_LABEL,
   PRIORITY_NAG, toast,
   startOfDay, toLocalInput, whenSettled,
@@ -257,7 +257,7 @@ const uuid = () => crypto.randomUUID?.() ??
 
 async function runOp(op) {
   if (op.kind === "update") return api.updateReminder(op.id, op.patch);
-  if (op.kind === "delete") return api.deleteReminder(op.id);
+  if (op.kind === "delete") return api.deleteReminder(op.id, op.following);
   if (op.kind === "create") return api.createReminders(op.items);
   if (op.kind === "progress") return api.progress(op.id, op.text);
   if (op.kind === "settings") return api.saveSettings(op.settings, op.tz);
@@ -295,7 +295,7 @@ function queueOp(op) {
 }
 const net = {
   updateReminder: (id, patch) => send({ kind: "update", id, patch }),
-  deleteReminder: (id) => send({ kind: "delete", id }),
+  deleteReminder: (id, following = false) => send({ kind: "delete", id, ...(following ? { following } : {}) }),
   createReminders: (items) => send({ kind: "create", items }),
 };
 
@@ -567,7 +567,7 @@ function reminderRow(r, now, { showCategory = true, when = null, showWho = true 
   content.addEventListener("click", () => { if (!row.dataset.swiped) openDetail(r.id); });
   attachSwipe(row, content, {
     onLead: () => setDone(r.id, !r.done_at, row),
-    onTrail: () => (theirs ? handOver(r.id, "partner", row) : deleteReminder(r.id, row)),
+    onTrail: () => (theirs ? handOver(r.id, "partner", row) : removeReminder(r.id, row)),
   });
   attachLongPress(row, content, () => rowMenu(r, row, content));
   return row;
@@ -585,7 +585,7 @@ function rowMenu(r, row, anchor) {
     ];
   items.push(theirs
     ? { label: `להחזיר ${toP()}`, icon: "handBack", destructive: true, run: () => handOver(r.id, "partner", row) }
-    : { label: "מחיקה", icon: "trash", destructive: true, run: () => deleteReminder(r.id, row) });
+    : { label: "מחיקה", icon: "trash", destructive: true, run: () => removeReminder(r.id, row) });
   openMenu(anchor, items);
 }
 
@@ -785,7 +785,96 @@ async function handOver(id, who, rowEl) {
   }
 }
 
-async function deleteReminder(id, rowEl) {
+// ------------------------------------------------------------ deleting
+/**
+ * Delete, from a swipe, the row's menu, the note or "סידור". A repeating note asks first,
+ * as on iPhone: only this time, or this time and every one after it (`how` when it
+ * already asked: "one" or "all"). Not deleted after all: a swiped row comes back.
+ */
+async function removeReminder(id, rowEl, how) {
+  const r = S.reminders.find((x) => x.id === id);
+  if (!r) return;
+  if (r.repeat && isMine(r) && how === undefined) {
+    how = await askRepeatDelete(r);
+    if (!how) { render(); return; }
+  }
+  if (r.repeat && how === "one" && !r.done_at && r.due_at) return deleteThisTime(r, rowEl);
+  return deleteReminder(id, rowEl, { following: Boolean(r.repeat) && how === "all" });
+}
+
+/** "only this time" ("one"), "this time and all after it" ("all"), or null: not deleted. */
+function askRepeatDelete(r) {
+  return actionSheet({
+    title: [h("span", { class: "hand" }, r.title), `חוזר ${repeatText(r.repeat)}`],
+    message: r.done_at
+      ? "הפעם הזו כבר בוצעה. למחוק רק אותה, או גם את כל הפעמים הבאות?"
+      : "למחוק רק את הפעם הזו, או גם את כל הפעמים הבאות?",
+    actions: [
+      { label: "למחוק רק את הפעם הזו", value: "one", destructive: true },
+      { label: "למחוק את זו ואת כל הבאות", value: "all", destructive: true },
+    ],
+  });
+}
+
+/** Asks about each repeating note that `actions` (Claude's, after a review) delete. False: one was cancelled. */
+async function askDeletes(actions) {
+  for (const a of actions) {
+    const r = a.action === "delete" ? S.reminders.find((x) => x.id === a.reminder_id) : null;
+    if (!r?.repeat || !isMine(r)) continue;
+    a.how = await askRepeatDelete(r);
+    if (!a.how) return false;
+  }
+  return true;
+}
+/** One of Claude's delete actions, as asked: only this time of a repeating note is a skip. */
+async function applyDelete(a) {
+  const r = S.reminders.find((x) => x.id === a.reminder_id);
+  if (r?.repeat && a.how === "one" && !r.done_at && r.due_at) {
+    const res = await net.updateReminder(a.reminder_id, { skip: true });
+    upsertReminder(res.reminder);
+    return;
+  }
+  const res = await net.deleteReminder(a.reminder_id, a.how === "all");
+  const gone = new Set([a.reminder_id, ...(res.following || []).map((x) => x.id)]);
+  S.reminders = S.reminders.filter((x) => !gone.has(x.id));
+}
+
+/**
+ * Only this time of a repeating note: the next time of the series comes instead (the
+ * server skips to it; the series itself stays as it was). The undo brings this time back.
+ */
+async function deleteThisTime(r, rowEl) {
+  const before = { due_at: r.due_at, subtasks: r.subtasks };
+  rowEl?.classList.add("leaving");
+  try {
+    const res = await net.updateReminder(r.id, { skip: true });
+    upsertReminder(res.reminder);
+    saveCache();
+    if (rowEl) setTimeout(render, 400); else render();
+    updateBadge();
+    const next = res.reminder?.due_at;
+    toast(next && !res.queued ? `נמחק לפעם הזו. הפעם הבאה: ${formatDue(next)}` : "נמחק לפעם הזו", {
+      label: "ביטול",
+      run: async () => {
+        try {
+          const ticked = (before.subtasks || []).some((x) => x.done);
+          const back = await net.updateReminder(r.id, { unskip: before.due_at, ...(ticked ? { subtasks: before.subtasks } : {}) });
+          upsertReminder(back.reminder);
+          saveCache();
+          render();
+          updateBadge();
+        } catch (e) { toast(errorText(e)); }
+      },
+    });
+  } catch (e) {
+    rowEl?.classList.remove("leaving");
+    render();
+    toast(errorText(e));
+  }
+}
+
+/** Deletes a note (`following`: a repeating one from this time on). The undo makes it again, with its own id. */
+async function deleteReminder(id, rowEl, { following = false } = {}) {
   const idx = S.reminders.findIndex((x) => x.id === id);
   if (idx < 0) return;
   const [r] = S.reminders.splice(idx, 1);
@@ -793,13 +882,22 @@ async function deleteReminder(id, rowEl) {
   updateBadge();
   saveCache();
   try {
-    const res = await net.deleteReminder(id);
+    const res = await net.deleteReminder(id, following);
     const del = res.deleted || r;
-    toast(`נמחק: ${r.title}`, {
+    // A time already done, from here on: the times after it went too (the open one among them).
+    const more = res.following || [];
+    if (more.length) {
+      const gone = new Set(more.map((x) => x.id));
+      S.reminders = S.reminders.filter((x) => !gone.has(x.id));
+      saveCache();
+      updateBadge();
+      if (rowEl) setTimeout(render, 420); else render();
+    }
+    toast(following ? `נמחק, עם כל הפעמים הבאות: ${r.title}` : `נמחק: ${r.title}`, {
       label: "ביטול",
       run: async () => {
         try {
-          const out = await net.createReminders([{ ...del, id: del.id }]);
+          const out = await net.createReminders([del, ...more].map((x) => ({ ...x, id: x.id })));
           out.reminders.forEach(upsertReminder);
           S.categories = out.categories;
           saveCache();
@@ -1149,6 +1247,7 @@ async function askNudnik(text) {
 
 /** The changes Claude suggested, after the user's OK: one by one, like doing them by hand. */
 async function applyAsk(ask) {
+  if (!(await askDeletes(ask.actions))) return;
   const acts = ask.actions;
   ask.actions = [];
   ask.applying = true;
@@ -1157,8 +1256,7 @@ async function applyAsk(ask) {
   for (const a of acts) {
     try {
       if (a.action === "delete") {
-        await net.deleteReminder(a.reminder_id);
-        S.reminders = S.reminders.filter((x) => x.id !== a.reminder_id);
+        await applyDelete(a);
       } else {
         const res = await net.updateReminder(a.reminder_id, a.action === "done" ? { done: true } : { due_at: a.due_at });
         upsertReminder(res.reminder);
@@ -2449,6 +2547,8 @@ function actionCard(a, i) {
     when = h("label", { class: "chip" }, icon("clock"), shown, input);
   } else if (a.action === "done" && r?.repeat) {
     when = h("span", { class: "chip ghost-text" }, icon("repeat"), "יחזור בפעם הבאה");
+  } else if (a.action === "delete" && r?.repeat) {
+    when = h("span", { class: "chip ghost-text" }, icon("repeat"), `חוזר ${repeatText(r.repeat)}`);
   }
   return h("div", { class: `action-card ${a.action}` },
     h("span", { class: "row-icon", style: { background: look.color } }, icon(look.icon)),
@@ -2468,8 +2568,7 @@ async function applyComposeActions(actions) {
   for (const a of actions) {
     try {
       if (a.action === "delete") {
-        await net.deleteReminder(a.reminder_id);
-        S.reminders = S.reminders.filter((x) => x.id !== a.reminder_id);
+        await applyDelete(a);
       } else {
         const res = await net.updateReminder(a.reminder_id, a.action === "done" ? { done: true } : { due_at: a.due_at });
         upsertReminder(res.reminder);
@@ -2555,6 +2654,8 @@ async function submitCompose() {
     }));
     const actions = C.actions;
     if (!items.length && !actions.length) return;
+    // A repeating note that a note deletes: only this time, or from here on? Cancelled: back to the review.
+    if (!(await askDeletes(actions)) || C?.phase !== "review") return;
     C.phase = "saving";
     renderCompose();
     try {
@@ -2913,8 +3014,7 @@ function renderDetail() {
         theirs
           ? h("button", { class: "row action destructive", onclick: async () => { const id = D.id; await saveDetail({ quiet: true }); handOver(id, "partner"); } },
             `להחזיר ${toP()}`)
-          : h("button", { class: "row action destructive", onclick: () => { const id = D.id; D = null; closeSheet(d); deleteReminder(id); } },
-            "מחיקת הפתק"))),
+          : h("button", { class: "row action destructive", onclick: () => deleteFromDetail(r) }, "מחיקת הפתק"))),
     h("p", { class: "meta-foot" }, [created, theirs ? `נכתב ${fromP()}` : null,
       { voice: "מהקלטה", share: "מקיצור הדרך באייפון" }[r.source]].filter(Boolean).join(" · ")));
   fillSheet(d, D.id, head, body);
@@ -2935,6 +3035,22 @@ function fromDoneRow(r) {
     renderDetail();
   });
   return h("label", { class: "row nested" }, h("span", { class: "row-title" }, "לספור מיום הביצוע"), input);
+}
+
+/**
+ * "מחיקת הפתק": a repeating note asks first, over the open note. Only this time of it keeps
+ * the note going, so what was changed here is saved; otherwise the edits go with it.
+ */
+async function deleteFromDetail(r) {
+  const id = r.id;
+  let how;
+  if (r.repeat) {
+    how = await askRepeatDelete(r);
+    if (!how || D?.id !== id) return;
+  }
+  if (how === "one" && !r.done_at) await saveDetail({ quiet: true });
+  else { D = null; closeSheet($("#sheet-detail")); }
+  removeReminder(id, null, how);
 }
 
 /**
@@ -3748,6 +3864,12 @@ function todaySlot(now = new Date()) {
 }
 
 async function triageAct(r, act, rowEl) {
+  // A repeating note asks what to delete before it leaves the list.
+  let how;
+  if (act === "delete" && r.repeat) {
+    how = await askRepeatDelete(r);
+    if (!how || !T) return;
+  }
   // "Today" is the slot the chip showed; by the tap it may be too late for one.
   const at = act === "today" ? todaySlot() : ["tomorrow", "week"].includes(act) ? laterDay(r, act === "week" ? 7 : 1) : null;
   if (act === "today" && !at) { toast("מאוחר מדי להיום. אפשר מחר"); renderTriage(); return; }
@@ -3755,7 +3877,7 @@ async function triageAct(r, act, rowEl) {
   T.ids = T.ids.filter((x) => x !== r.id);
   setTimeout(() => T && renderTriage(), 300);
   if (act === "done") return setDone(r.id, true);
-  if (act === "delete") return deleteReminder(r.id);
+  if (act === "delete") return removeReminder(r.id, null, how);
   if (act === "skip") return snooze(r.id, { skip: true }, "יחזור בפעם הבאה");
   const label = act === "today" ? `היום ב־${formatTime(at)}` : act === "week" ? "בעוד שבוע" : "מחר";
   try {
