@@ -55,6 +55,7 @@ const S = {
   tab: "home",
   catId: null,
   cal: { month: null, day: null, slide: null }, // the calendar: "YYYY-MM-01" on show, the day picked, how the month came in
+  homeDay: null, // home shows another day of the coming week ("YYYY-MM-DD"), or today (null)
   showDone: false,
   loaded: false,
   push: "unknown",
@@ -986,8 +987,14 @@ function freeToday() {
 function renderHome() {
   const v = $(VIEWS.home);
   const now = new Date();
+  // The strip design can show another day of the coming week here; the list design shows today only.
+  const sel = UPCOMING === "strip" ? homeDay(now) : null;
+  const selD = sel ? keyDate(sel) : null;
+  const tomorrow = selD && dayDiff(selD, now) === 1;
+  const heading = !selD ? "היום" : tomorrow ? "מחר" : longDay.format(selD);
+  const sub = !selD ? handDate(now) : tomorrow ? handDate(selD) : `${selD.getDate()}.${selD.getMonth() + 1}`;
   const navbar = navBar({
-    title: "היום",
+    title: heading,
     // Settings and search, one group like the one on the other side.
     lead: [h("div", { class: "nav-group nav-icons" },
       h("button", { "aria-label": "הגדרות", title: "הגדרות", onclick: () => switchTab("settings") }, icon("gear")),
@@ -998,15 +1005,18 @@ function renderHome() {
       h("button", { onclick: () => switchTab("cats") }, icon("folder"), "מגירות"))],
   });
   const title = h("div", { class: "title-block" },
-    h("h1", { class: "large-title", id: "home-title" }, "היום"),
-    h("button", { class: "title-hand hand title-link", "aria-label": `${handDate(now)}, לוח חודשי`, onclick: () => openCalendar() },
-      handDate(now)));
-  const body = [...banners()];
+    h("h1", { class: "large-title", id: "home-title" }, heading),
+    h("button", { class: "title-hand hand title-link", "aria-label": `${sub}, לוח חודשי`, onclick: () => openCalendar(sel) },
+      sub));
+  const strip = UPCOMING === "strip" && S.loaded ? weekBar(now, sel) : null;
+  const body = sel ? [] : [...banners()];
   if (!S.loaded) {
     body.push(h("section", { class: "notebook" },
       h("h2", { class: "nb-head" }, h("span", { class: "skeleton", style: { inlineSize: "90px" } })),
       [0, 1, 2].map(() => h("div", { class: "rrow" }, h("div", { class: "rrow-content" }, h("span", { class: "check" }),
         h("div", { class: "rrow-main" }, h("div", { class: "skeleton", style: { inlineSize: "62%" } })))))));
+  } else if (sel) {
+    body.push(otherDay(sel, now));
   } else {
     const g = groupReminders(now);
     body.push(dailyNote(now));
@@ -1014,14 +1024,18 @@ function renderHome() {
       body.push(h("h2", { class: "fridge-label" }, icon("bellRing"), "על המקרר"),
         h("div", { class: "fridge" }, g.fridge.map((r, i) => stickyNote(r, now, i))));
     }
-    // Only today here. Every other day is in the calendar, and "בקרוב" sums it up.
+    // Only today here: the other days are a tap away (strip) or summed up under it (list).
     const today = [...g.today, ...g.doneToday];
     if (!myOpen().length) body.push(emptyNote(g.doneToday.length));
     else if (today.length) body.push(notebook([{ title: g.fridge.length ? "עוד היום" : "היום", items: today, when: "time" }], now));
     else if (!g.fridge.length) body.push(freeToday());
-    body.push(upNext(g, now));
+    if (UPCOMING === "list") body.push(comingUp(g, now));
+    else {
+      const aside = asideRows(g);
+      if (aside.length) body.push(h("div", { class: "list home-aside" }, aside));
+    }
   }
-  v.replaceChildren(navbar, title, ...body.filter(Boolean));
+  v.replaceChildren(...[navbar, title, strip, ...body].filter(Boolean));
   observeTitle(v);
 }
 
@@ -1300,47 +1314,86 @@ function dailyMessage(d, latest) {
   return msg;
 }
 
-// ============================================================ "בקרוב": what is coming, in short
-/** The next few days at a glance: a week strip, tomorrow's first notes, and what has no day. */
-function upNext(g, now) {
+// ============================================================ what is coming: two designs, until tomer picks one
+// "strip": seven days pinned at the top of home; a tap shows that day right there.
+// "list":  under today, the next note in big letters, then the coming days in short.
+// ?up=strip or ?up=list picks one for the preview; the one not picked goes away.
+const UPCOMING = new URLSearchParams(location.search).get("up") === "list" ? "list" : "strip";
+
+/** The day home shows (strip design): a day key within the coming week, or null for today. */
+function homeDay(now) {
+  const k = S.homeDay;
+  if (!k) return null;
+  const diff = dayDiff(keyDate(k), now);
+  return diff > 0 && diff < 7 ? k : null;
+}
+
+/** Shows a day of the strip on home, from the top, with today's place kept for coming back. */
+function pickHomeDay(k) {
+  const now = new Date();
+  const was = homeDay(now);
+  const next = k === dayKey(now) ? null : k;
+  if (next === was) return;
+  const v = $(VIEWS.home);
+  if (!was) scrollPos.homeToday = scrollY;
+  S.homeDay = next;
+  unguard?.();
+  paint("home");
+  scrollTo(0, next ? 0 : scrollPos.homeToday || 0);
+  v.dataset.swap = !was || (next && next > was) ? "next" : "prev";
+  clearTimeout(pickHomeDay.t);
+  pickHomeDay.t = setTimeout(() => delete v.dataset.swap, 320);
+}
+
+/** Seven days from today, pinned under the bar: a dot for each note (up to three), today first. */
+function weekBar(now, sel) {
   const byDay = remindersByDay();
-  const openOn = (d) => (byDay.get(dayKey(d)) || []).filter((r) => !r.done_at);
-  const week = Array.from({ length: 7 }, (_, i) => {
-    const d = startOfDay(now);
-    d.setDate(d.getDate() + i + 1);
-    return { d, items: openOn(d) };
+  const today = startOfDay(now);
+  const late = myOpen().filter((r) => isOverdue(r, now) && dayDiff(new Date(r.due_at), now) < 0);
+  const days = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(today);
+    d.setDate(d.getDate() + i);
+    const items = byDay.get(dayKey(d)) || [];
+    // What is late from earlier days is today's business too.
+    return { d, k: dayKey(d), items: i === 0 ? [...late, ...items] : items };
   });
-  const inWeek = week.reduce((n, w) => n + w.items.length, 0);
+  return h("nav", { class: "week-bar", "aria-label": "השבוע הקרוב" },
+    h("div", { class: "week-bar-in" }, days.map(({ d, k, items }, i) => {
+      const open = items.filter((r) => !r.done_at).length;
+      const on = k === (sel || dayKey(now));
+      const say = [i === 0 ? "היום" : i === 1 ? "מחר" : null, `${longDay.format(d)} ${d.getDate()}.${d.getMonth() + 1}`,
+        open ? countText(open) : items.length ? "הכל בוצע" : "אין משימות"].filter(Boolean).join(", ");
+      return h("button", {
+        class: ["wb-day", i === 0 && "today", on && "sel", !open && "free", d.getDay() === 6 && "shabbat"].filter(Boolean).join(" "),
+        "aria-label": say, "aria-pressed": String(on), onclick: () => pickHomeDay(k),
+      },
+        h("span", { class: "wb-name" }, i === 0 ? "היום" : WEEKDAYS[d.getDay()]),
+        h("span", { class: "wb-num" }, String(d.getDate())),
+        dayDots(items, now));
+    })));
+}
+
+/** Another day of the coming week on home (strip design): its notes, and a note for it. */
+function otherDay(k, now) {
+  const d = keyDate(k);
+  const diff = dayDiff(d, now);
+  const items = remindersByDay().get(k) || [];
+  const head = diff === 1 ? "מחר" : longDay.format(d).replace(/^יום\s+/, "");
+  const addHere = h("button", { class: "nb-link nb-add", onclick: () => composeOnDay(d, now) },
+    icon("plus"), diff === 1 ? "פתק למחר" : "פתק ליום הזה");
+  return items.length
+    ? notebook([{ title: head, items, when: "time" }], now, [addHere])
+    : h("section", { class: "notebook" },
+      h("h2", { class: "nb-head" }, h("span", { class: "hand" }, head)),
+      h("p", { class: "nb-empty hand" }, "אין משימות ביום הזה"),
+      addHere);
+}
+
+/** "בלי תאריך" and "אצל דקל": the notes no day shows, as two plain rows. */
+function asideRows(g) {
   const undated = g.places.length + g.undated.length;
   const away = g.away.filter((r) => !r.done_at).length;
-  if (!g.tomorrow.length && !g.later.length && !undated && !away) return null;
-
-  // Tomorrow, or else the next day that has something.
-  const next = g.tomorrow.length ? g.tomorrow : g.later.length ? openOn(new Date(g.later[0].due_at)) : [];
-  const nextDay = next.length ? new Date(next[0].due_at) : null;
-  const MAX = 3;
-  const peek = nextDay ? h("div", { class: "peek" },
-    h("button", { class: "peek-head", onclick: () => openCalendar(dayKey(nextDay)) },
-      h("span", { class: "peek-day" }, dayDiff(nextDay, now) === 1 ? dayTitle(nextDay, now) : `הבא בתור: ${handDate(nextDay)}`),
-      h("span", { class: "nb-count" }, next.length === 1 ? "משימה אחת" : `${next.length} משימות`)),
-    next.slice(0, MAX).map((r) => h("button", { class: "peek-row", onclick: () => openDetail(r.id) },
-      h("span", { class: "peek-time hand" }, formatTime(new Date(r.due_at))),
-      h("span", { class: "peek-title" }, r.title),
-      r.priority === "high" ? h("span", { class: "prio", "aria-label": "עדיפות גבוהה" }, "!!") : null)),
-    next.length > MAX ? h("button", { class: "peek-more", onclick: () => openCalendar(dayKey(nextDay)) },
-      next.length - MAX === 1 ? "ועוד אחת" : `ועוד ${next.length - MAX}`) : null) : null;
-
-  const strip = h("div", { class: "week-strip", role: "group", "aria-label": "השבוע הקרוב" },
-    week.map(({ d, items }, i) => h("button", {
-      class: ["wday", d.getDay() === 6 && "shabbat", !items.length && "free", i === 0 && "next"].filter(Boolean).join(" "),
-      "aria-label": `${i === 0 ? "מחר, " : ""}${longDay.format(d)} ${d.getDate()}.${d.getMonth() + 1}: ${countText(items.length)}`,
-      onclick: () => openCalendar(dayKey(d)),
-    },
-      h("span", { class: "wday-name" }, i === 0 ? "מחר" : WEEKDAYS[d.getDay()]),
-      h("span", { class: "wday-num" }, String(d.getDate())),
-      dayDots(items, now))));
-
-  const links = [
+  return [
     undated ? h("button", { class: "row", onclick: () => openCalendar(null, { undated: true }) },
       settingIcon("tray", "var(--c-gray)"), h("span", { class: "row-title" }, "בלי תאריך"),
       h("span", { class: "row-value" }, String(undated)), icon("chevron")) : null,
@@ -1348,14 +1401,92 @@ function upNext(g, now) {
       settingIcon("heart", "var(--c-pink)"), h("span", { class: "row-title" }, `אצל ${partnerName()}`),
       h("span", { class: "row-value" }, String(away)), icon("chevron")) : null,
   ].filter(Boolean);
+}
 
-  return h("section", { class: "upnext" },
+/** A day in a word: "מחר", "רביעי", or "ראשון 13.12" from next week on. */
+function dayWord(d, now) {
+  const diff = dayDiff(d, now);
+  const name = longDay.format(d).replace(/^יום\s+/, "");
+  return diff === 0 ? "היום" : diff === 1 ? "מחר" : diff < 7 ? name : `${name} ${d.getDate()}.${d.getMonth() + 1}`;
+}
+
+/**
+ * The list design: the next note on a card of its own ("מחר 09:00"), then what comes
+ * after it, by day for the rest of this week, then next week, in short. A day's
+ * heading opens it in the calendar.
+ */
+function comingUp(g, now) {
+  const ahead = [...g.tomorrow, ...g.later];
+  const aside = asideRows(g);
+  if (!ahead.length && !aside.length) return null;
+  const [first, ...rest] = ahead;
+
+  let hero = null;
+  if (first) {
+    const d = new Date(first.due_at);
+    const cat = catById(first.category_id);
+    const list = listCount(first);
+    hero = h("button", {
+      class: "next-card", style: { "--c": catColor(cat) }, onclick: () => openDetail(first.id),
+      "aria-label": `הבא בתור: ${first.title}, ${dayWord(d, now)} ב־${formatTime(d)}`,
+    },
+      h("span", { class: "next-when" },
+        h("span", { class: "next-day" }, dayWord(d, now)),
+        h("span", { class: "next-time hand" }, formatTime(d))),
+      h("span", { class: "next-main" },
+        h("span", { class: "next-label" }, "הבא בתור"),
+        h("span", { class: "next-title" }, first.title,
+          first.priority === "high" ? h("span", { class: "prio" }, " !!") : null),
+        h("span", { class: "next-meta" },
+          cat ? catTag(cat) : null,
+          first.repeat ? h("span", { class: "meta" }, icon("repeat"), repeatText(first.repeat)) : null,
+          list ? h("span", { class: "meta" }, icon("list"), list.short) : null)));
+  }
+
+  // Days of this week (to Saturday) one by one; next week as one; the rest as a count.
+  const today = startOfDay(now);
+  const endWeek = new Date(today); endWeek.setDate(endWeek.getDate() + (6 - today.getDay()));
+  const endNext = new Date(endWeek); endNext.setDate(endNext.getDate() + 7);
+  const groups = [];
+  let beyond = [];
+  for (const r of rest) {
+    const d = new Date(r.due_at);
+    if (d > endNext) { beyond.push(r); continue; }
+    const thisWeek = startOfDay(d) <= endWeek;
+    const key = thisWeek ? dayKey(d) : "next-week";
+    let gr = groups.find((x) => x.key === key);
+    if (!gr) groups.push(gr = { key, day: startOfDay(d), title: thisWeek ? dayWord(d, now) : "בשבוע הבא", week: !thisWeek, items: [] });
+    gr.items.push(r);
+  }
+  const MAX = 3;
+  const days = groups.map((gr) => h("div", { class: "cu-day" },
+    h("button", { class: "cu-head", onclick: () => openCalendar(dayKey(gr.day)) },
+      h("span", { class: "cu-name" }, gr.title),
+      gr.week ? null : h("span", { class: "cu-date" }, `${gr.day.getDate()}.${gr.day.getMonth() + 1}`),
+      h("span", { class: "cu-count" }, countText(gr.items.length)), icon("chevron")),
+    gr.items.slice(0, MAX).map((r) => {
+      const d = new Date(r.due_at);
+      return h("button", { class: "peek-row", onclick: () => openDetail(r.id) },
+        h("span", { class: "peek-time hand" }, gr.week ? h("small", {}, WEEKDAYS[d.getDay()]) : null, formatTime(d)),
+        h("span", { class: "peek-title" }, r.title),
+        r.priority === "high" ? h("span", { class: "prio", "aria-label": "עדיפות גבוהה" }, "!!") : null);
+    }),
+    gr.items.length > MAX ? h("button", { class: "peek-more", onclick: () => openCalendar(dayKey(gr.day)) },
+      gr.items.length - MAX === 1 ? "ועוד אחת" : `ועוד ${gr.items.length - MAX}`) : null));
+  if (beyond.length) {
+    const d = new Date(beyond[0].due_at);
+    days.push(h("button", { class: "cu-head cu-beyond", onclick: () => openCalendar(dayKey(d)) },
+      h("span", { class: "cu-name" }, "בהמשך"),
+      h("span", { class: "cu-count" }, `${countText(beyond.length)}, הראשונה ב־${d.getDate()}.${d.getMonth() + 1}`), icon("chevron")));
+  }
+
+  return h("section", { class: "coming" },
     h("div", { class: "nb-head" },
       h("h2", { class: "hand" }, "בקרוב"),
-      h("span", { class: "nb-count" }, inWeek ? `${countText(inWeek)} בשבוע הקרוב` : "שבוע פנוי"),
       h("button", { class: "upnext-all", onclick: () => openCalendar() }, "לוח חודשי", icon("chevron"))),
-    strip, peek,
-    links.length ? h("div", { class: "list upnext-links" }, links) : null);
+    hero,
+    days.length ? h("div", { class: "cu-days" }, days) : null,
+    aside.length ? h("div", { class: "list upnext-links" }, aside) : null);
 }
 
 const countText = (n) => (n === 0 ? "אין משימות" : n === 1 ? "משימה אחת" : `${n} משימות`);
