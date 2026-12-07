@@ -1124,9 +1124,15 @@ async function routeSteps(sql: Sql, user: User, id: string) {
 
 // ---------------------------------------------------------------- search and questions
 
-/** Words of a search, as the search matches them: each must appear (in the title, notes or list). */
+/**
+ * Words of a search, as the search matches them: each must appear (in the title, notes or list).
+ * As on the phone (searchLocal in app.js), a longer word that starts with a one-letter prefix
+ * is looked for without it, so "בארנונה" finds "ארנונה".
+ */
+const SEARCH_PREFIXES = "והבלמשכ";
 function searchWords(q: string): string[] {
-  return [...new Set(q.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])].filter((w) => w.length >= 2).slice(0, 6);
+  return [...new Set(q.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])].filter((w) => w.length >= 2).slice(0, 6)
+    .map((w) => (w.length > 3 && SEARCH_PREFIXES.includes(w[0]) ? w.slice(1) : w));
 }
 
 /** Every reminder with all the words, done ones too (the app has only the last two weeks of those). */
@@ -1134,7 +1140,9 @@ async function routeSearch(sql: Sql, req: Request, user: User) {
   const words = searchWords(new URL(req.url).searchParams.get("q") ?? "");
   if (!words.length) return json({ reminders: [] });
   const like = (w: string) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-  const all = words.map((w) => sql`(title ilike ${like(w)} or coalesce(notes, '') ilike ${like(w)} or subtasks::text ilike ${like(w)})`);
+  // The list's words only: not its ids, keys or ticks ("text", "done", "false").
+  const items = sql`jsonb_path_query_array(subtasks, '$[*].text')::text`;
+  const all = words.map((w) => sql`(title ilike ${like(w)} or coalesce(notes, '') ilike ${like(w)} or ${items} ilike ${like(w)})`);
   const where = all.reduce((a, b) => sql`${a} and ${b}`);
   const reminders = await sql`
     select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
