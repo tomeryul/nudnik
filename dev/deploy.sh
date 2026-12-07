@@ -37,4 +37,4 @@ fi
 
 # What is live now: its version, and that it still takes requests without a JWT.
 curl -sS "$API/$SLUG" -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" |
-  python3 -c 'import json, sys; f = json.load(sys.stdin); print(f"live: {f[\"slug\"]} version {f[\"version\"]}, {f[\"status\"]}, verify_jwt={f[\"verify_jwt\"]}")'
+  python3 -c 'import json, sys; print("live: {slug} version {version}, {status}, verify_jwt={verify_jwt}".format(**json.load(sys.stdin)))'
