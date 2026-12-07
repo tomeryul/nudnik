@@ -199,6 +199,28 @@ await page.keyboard.press("Enter");
 await page.waitForTimeout(300);
 ok(await page.evaluate(() => Boolean(document.activeElement?.matches(".menu button"))), "from the keyboard, its first choice");
 
+// 11. the coming week: seven days pinned on home, a tap shows the day right there
+await fresh();
+ok(await page.locator("#view-home .week-bar .wb-day").count() === 7, "seven days in the strip");
+ok(await page.locator(".wb-day").first().getAttribute("aria-pressed") === "true", "today is the day on show");
+await page.locator(".wb-day").nth(1).tap();
+await page.waitForTimeout(450);
+ok((await page.locator("#home-title").textContent()) === "מחר", "a tap on tomorrow shows it on home");
+ok(await page.locator("#view-home .rrow", { hasText: "לקבוע טסט לרכב" }).count() === 1, "with tomorrow's notes");
+ok(!(await page.locator("#view-home .fridge").count()), "and without today's fridge");
+await page.locator("#view-home .nb-add").tap();
+await page.waitForTimeout(400);
+ok((await page.locator("#compose-text").inputValue()) === "מחר ", "its pad starts with the day");
+await page.evaluate(() => document.querySelector("#sheet-compose .circle-btn")?.click());
+await page.waitForTimeout(400);
+await page.locator(".wb-day").first().tap();
+await page.waitForTimeout(450);
+ok((await page.locator("#home-title").textContent()) === "היום", "a tap on today brings today back");
+await page.evaluate(() => scrollTo(0, 700));
+await page.waitForTimeout(300);
+box = await page.locator(".week-bar-in").boundingBox();
+ok(box.y > 40 && box.y < 80, `the strip stays under the bar on a scroll (y ${Math.round(box.y)})`);
+
 console.log(errors.length ? `page errors: ${errors.join(" | ")}` : "no page errors");
 console.log(fails ? `${fails} FAILED` : "all passed");
 await browser.close();

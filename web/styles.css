@@ -509,62 +509,64 @@ button.daily-head { min-block-size: 44px; }
   100% { opacity: 0; max-block-size: 0; }
 }
 
-/* ------------------------------------------------------------ "בקרוב": an index card with the week ahead */
-.upnext {
-  margin: 0 var(--margin) 26px; padding-block-end: 6px;
-  background: var(--paper); border-radius: var(--r-page); box-shadow: var(--card-shadow); overflow: hidden;
-}
-.upnext > .nb-head {
-  align-items: center; padding-block: 6px 2px; padding-inline: 16px 6px;
-  border-block-end: 1.5px solid var(--margin-line); /* the red line under an index card's heading */
-}
-.upnext > .nb-head h2 { margin: 0; font-size: 1.6rem; line-height: 1; color: var(--red); }
-.upnext-all {
-  display: inline-flex; align-items: center; gap: 2px; margin-inline-start: auto; min-block-size: 44px; padding-inline: 10px;
-  border: 0; background: transparent; color: var(--pen); font-weight: 700; font-size: .88rem;
-}
-.upnext-all svg { font-size: 14px; }
-
-/* seven days, each a little column: name, number, ink dots */
-.week-strip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); padding: 8px 6px 6px; }
-.wday {
-  display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 6px 0 8px; min-block-size: 64px;
-  border: 0; border-radius: 12px; background: transparent; color: var(--ink);
-}
-.wday:active { background: var(--fill); }
-.wday-name { font-weight: 700; font-size: .72rem; color: var(--ink-3); }
-.wday.shabbat .wday-name { color: var(--red); }
-.wday-num { font: 800 1.2rem/1.1 var(--serif); font-variant-numeric: tabular-nums; }
-.wday.free .wday-num { font-weight: 500; color: var(--ink-3); }
-.wday.next .wday-name { color: var(--pen); }
+/* ------------------------------------------------------------ the coming week: a strip pinned at the top of home */
+/* little ink dots under a day: one for each note, up to three (the strip and the calendar) */
 .dots { display: flex; justify-content: center; gap: 3px; block-size: 6px; }
 .dots i { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--c, var(--pen)); }
 .dots i.late { background: var(--red); }
 .dots i.done { background: var(--ink-3); opacity: .5; }
 
-/* tomorrow (or the next day with something), its first notes */
-.peek { border-block-start: 1px solid var(--rule); }
-.peek-head {
-  display: flex; align-items: baseline; gap: 10px; inline-size: 100%; padding: 12px 16px 4px;
-  border: 0; background: transparent; color: var(--ink); text-align: start;
+/* seven days pinned under the bar, like the week in the iPhone's Calendar */
+.week-bar {
+  /* tucked a little under the bar (the bar is 52px, or the status bar + 44px), so nothing shows between them */
+  position: sticky; top: calc(max(52px, env(safe-area-inset-top) + 44px) - 8px); z-index: 9;
+  margin: -14px 0 10px; padding: 8px var(--margin) 10px;
+  transition: background-color 200ms var(--ease-out), box-shadow 200ms var(--ease-out);
 }
-.peek-day { font-weight: 800; font-size: .94rem; }
-.peek-row {
-  display: flex; align-items: baseline; gap: 12px; inline-size: 100%; min-block-size: 44px; padding: 9px 16px 7px;
-  border: 0; border-block-end: 1px solid var(--rule); background: transparent; color: var(--ink); text-align: start;
+/* once the page scrolls under it, the strip and the bar are one frosted band */
+#view-home:has(.navbar[data-scrolled="true"]) .week-bar {
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  background: color-mix(in srgb, var(--desk) 88%, transparent);
+  box-shadow: 0 1px 0 var(--rule);
 }
-.peek-row:active { background: var(--fill); }
-.peek-time { flex: none; min-inline-size: 3em; font-size: 1.3rem; line-height: 1; color: var(--pen); font-variant-numeric: tabular-nums; }
-.peek-title { flex: 1; min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.peek-row .prio { flex: none; }
-.peek-more {
-  display: block; min-block-size: 40px; padding: 6px 16px; border: 0; background: transparent;
-  font: 1.25rem var(--hand); color: var(--pen);
+#view-home:has(.week-bar) .navbar::after { box-shadow: none; }
+.week-bar-in {
+  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; padding: 5px;
+  border-radius: 22px; background: var(--paper);
+  box-shadow: inset 0 1px 0 light-dark(rgba(255, 255, 255, .8), rgba(255, 255, 255, .05)), 0 1px 3px var(--shadow-1),
+    0 0 0 .5px var(--shadow-1), 0 12px 24px -18px var(--shadow-2);
 }
-/* "בלי תאריך", "אצל דקל": plain rows on the same card */
-.upnext .list { background: transparent; box-shadow: none; border-radius: 0; border-block-start: 1px solid var(--rule); margin-block-start: 8px; }
-.upnext .peek + .list { margin-block-start: 0; border-block-start: 0; }
-.upnext .row > svg.icon:last-child { color: var(--ink-3); font-size: 15px; }
+.wb-day {
+  display: flex; flex-direction: column; align-items: center; gap: 3px; min-block-size: 64px; padding: 5px 0 7px;
+  border: 0; border-radius: 17px; background: transparent; color: var(--ink);
+  transition: background-color 160ms var(--ease-out);
+}
+.wb-day:active { background: var(--fill); }
+.wb-name { font-weight: 700; font-size: .7rem; line-height: 1.2; color: var(--ink-2); }
+.wb-day.shabbat .wb-name { color: var(--red); }
+.wb-num {
+  display: grid; place-items: center; inline-size: 32px; block-size: 32px; border-radius: 50%;
+  font: 800 1.12rem/1 var(--serif); font-variant-numeric: tabular-nums;
+  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out);
+}
+/* a day with nothing on it steps back */
+.wb-day.free .wb-name { color: var(--ink-3); }
+.wb-day.free .wb-num { font-weight: 500; color: var(--ink-3); }
+/* today in blue pen; the day on show, circled in it */
+.wb-day.today .wb-name, .wb-day.today .wb-num { color: var(--pen); }
+.wb-day.sel { background: var(--fill); }
+.wb-day.sel .wb-num { background: var(--pen-fill); color: #fff; font-weight: 800; }
+/* the day changes: its page slides in from the side it came from (RTL: later days are to the left) */
+#view-home[data-swap] > :not(.navbar, .week-bar) { animation: day-in-next 240ms var(--ease-out); }
+#view-home[data-swap="prev"] > :not(.navbar, .week-bar) { animation-name: day-in-prev; }
+@keyframes day-in-next { from { opacity: 0; translate: -18px 0; } }
+@keyframes day-in-prev { from { opacity: 0; translate: 18px 0; } }
+@media (prefers-reduced-motion: reduce) {
+  @keyframes day-in-next { from { opacity: 0; } }
+  @keyframes day-in-prev { from { opacity: 0; } }
+}
+.home-aside { margin: 0 var(--margin) 26px; }
+.home-aside .row > svg.icon:last-child { color: var(--ink-3); font-size: 15px; }
 
 /* ------------------------------------------------------------ the calendar: a month on a planner page */
 .cal-title { align-items: center; }
