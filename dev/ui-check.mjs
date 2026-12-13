@@ -354,6 +354,69 @@ await page.waitForTimeout(300);
 await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
 await page.waitForTimeout(400);
 
+// 12. mail and calendar: connect the calendar (its events become notes marked "מהיומן"), make the Gmail script
+await fresh();
+await page.locator('[aria-label="הגדרות"]').first().tap();
+await page.waitForTimeout(400);
+const calRow = page.locator("#view-settings .row", { hasText: "יומן Google" });
+ok(await calRow.count() === 1 && (await calRow.textContent()).includes("לא מחובר"), "Settings: the calendar, not connected");
+await calRow.scrollIntoViewIfNeeded();
+await page.screenshot({ path: `${out}/intake-settings.png` });
+await calRow.tap();
+await page.waitForTimeout(600);
+ok(await page.locator("#sheet-intake[open]").count() === 1, "it opens the mail and calendar sheet");
+await page.screenshot({ path: `${out}/intake-calendar-empty.png` });
+await page.locator("#sheet-intake .intake-url").fill("not a link");
+await page.locator("#sheet-intake .intake-paste .btn").tap();
+await page.waitForTimeout(1100);
+ok((await page.locator("#toast").textContent()).includes("לא קישור של יומן"), "a wrong link says so");
+await page.locator("#sheet-intake .intake-url").fill("https://calendar.google.com/calendar/ical/tomer%40gmail.com/private-abc/basic.ics");
+await page.locator("#sheet-intake .intake-paste .btn").tap();
+await page.waitForTimeout(1500);
+ok((await page.locator("#toast").textContent()).includes("היומן מחובר"), "connected");
+ok((await page.locator("#sheet-intake").textContent()).includes("מחובר · Google Calendar"), "the sheet shows it connected");
+const leadSel = page.locator('#sheet-intake select[aria-label="להזכיר"]');
+ok(await leadSel.count() === 1 && await leadSel.inputValue() === "60", "an hour before, by default");
+await page.screenshot({ path: `${out}/intake-calendar-connected.png` });
+const dentist = await title("תור לרופא שיניים");
+ok(dentist?.source === "calendar", "the events are notes from the calendar");
+await page.locator("#sheet-intake #intake-mail").scrollIntoViewIfNeeded();
+await page.locator("#sheet-intake .btn", { hasText: "יצירת סקריפט ל־Gmail" }).tap();
+await page.waitForTimeout(800);
+const script = await page.locator("#sheet-intake .intake-script").textContent();
+ok(/const NUDNIK_CODE = "ndm-demo-/.test(script) && script.includes("/intake/mail") && script.includes("function setup()"), "the Gmail script, with its code");
+await page.screenshot({ path: `${out}/intake-mail-script.png` });
+await page.evaluate(() => document.querySelector("#sheet-intake .sheet-bar .circle-btn").click());
+await page.waitForTimeout(400);
+ok((await page.locator("#view-settings .row", { hasText: "מיילים מ־Gmail" }).textContent()).includes("מחכה לסקריפט"), "Gmail waits for the script");
+// the note: marked on its row, and in it
+await page.evaluate(() => window.nudnikDemo.navigate(() => { window.nudnikDemo.S.tab = "home"; window.nudnikDemo.S.homeDay = null; }));
+await page.waitForTimeout(300);
+await page.evaluate(() => window.nudnikDemo.openDetail(window.nudnikDemo.S.reminders.find((r) => r.title === "תור לרופא שיניים").id));
+await page.waitForTimeout(500);
+ok((await page.locator("#sheet-detail .meta-foot").textContent()).includes("מהיומן"), "the note says it came from the calendar");
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(400);
+// an email's note links back to it
+await page.evaluate(async () => {
+  const { reminders } = await window.nudnikDemo.api.createReminders([{
+    title: "לשלם לחברת החשמל", notes: "412 ₪, עד יום חמישי 10.12", due_at: "2026-12-06T16:00:00.000Z",
+    source: "mail", source_link: "https://mail.google.com/mail/u/0/#all/18c4f2a9b0d1e2f0",
+  }]);
+  window.nudnikDemo.S.reminders.push(...reminders);
+  window.nudnikDemo.render();
+});
+await page.waitForTimeout(300);
+const mailRow = page.locator("#view-home .rrow", { hasText: "לשלם לחברת החשמל" }).first();
+ok(await mailRow.count() === 1 && (await mailRow.textContent()).includes("מהמייל"), "an email's note is marked on its row");
+await page.screenshot({ path: `${out}/intake-home.png` });
+await page.evaluate(() => window.nudnikDemo.openDetail(window.nudnikDemo.S.reminders.find((r) => r.title === "לשלם לחברת החשמל").id));
+await page.waitForTimeout(500);
+ok(await page.locator('#sheet-detail a[href="https://mail.google.com/mail/u/0/#all/18c4f2a9b0d1e2f0"]').count() === 1, "and opens the email in Gmail");
+await page.screenshot({ path: `${out}/intake-mail-note.png` });
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(400);
+
 console.log(errors.length ? `page errors: ${errors.join(" | ")}` : "no page errors");
 console.log(fails ? `${fails} FAILED` : "all passed");
 await browser.close();
