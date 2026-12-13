@@ -85,6 +85,14 @@ class HttpApi {
   saveSettings(settings, tz) { return this.req("/settings", { method: "PUT", body: { settings, tz } }); }
   shareCode() { return this.req("/share-code", { method: "POST", body: {} }); }
   revokeShareCode() { return this.req("/share-code", { method: "DELETE" }); }
+  // Notes that come in by themselves: a calendar's iCal link, and the Gmail script
+  connectCalendar(url) { return this.req("/intake/calendar", { method: "PUT", body: { url } }); }
+  calendarLead(lead) { return this.req("/intake/calendar", { method: "PUT", body: { lead } }); }
+  syncCalendar() { return this.req("/intake/calendar/sync", { method: "POST", body: {} }); }
+  disconnectCalendar() { return this.req("/intake/calendar", { method: "DELETE" }); }
+  mailCode() { return this.req("/intake/mail/code", { method: "POST", body: {} }); }
+  mailWhich(which) { return this.req("/intake/mail", { method: "PUT", body: { which } }); }
+  disconnectMail() { return this.req("/intake/mail", { method: "DELETE" }); }
   // נודניק לשניים
   saveName(name) { return this.req("/settings", { method: "PUT", body: { name } }); }
   invitePartner(name, partnerName) { return this.req("/partner/invite", { method: "POST", body: { name, partner_name: partnerName } }); }
@@ -103,6 +111,8 @@ export const shareUrl = () => new URL(`${CFG.apiBase}/share`, location.href).hre
 /** Where an iPhone Shortcuts automation reports arriving at or leaving a place. */
 export const placeUrl = (event, place) =>
   new URL(`${CFG.apiBase}/place?${place === "car" ? "place=car" : `event=${event}&place=${place}`}`, location.href).href;
+/** Where the Gmail script posts the mail the user flagged. */
+export const mailInUrl = () => new URL(`${CFG.apiBase || "https://example.supabase.co/functions/v1/nudnik"}/intake/mail`, location.href).href;
 /** The no-op target of the "save the personal code in iCloud Keychain" form. */
 export const keychainUrl = () => new URL(`${CFG.apiBase}/keychain`, location.href).href;
 export const api = isDemo ? new MockApi() : new HttpApi(CFG.apiBase);

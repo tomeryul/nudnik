@@ -29,6 +29,11 @@
 //   GET  /search?q=              every reminder whose title, notes or list has the words, done ones too (no Claude)
 //   POST /ask                    a question about the reminders ("מה יש לי מחר?"): an answer, and changes to confirm
 //   POST /plan/undo              "סידור בוקר": everything this morning's plan moved goes back to where it was
+//   PUT/DELETE /intake/calendar  connect a calendar's iCal link (and how early its notes come), or disconnect it
+//   POST /intake/calendar/sync   read the calendar now
+//   POST /intake/mail/code       a new code for the Gmail script; PUT/DELETE /intake/mail: which mail, or disconnect
+//   POST /intake/mail            the Gmail script: emails the user starred or labelled נודניק become notes (Claude)
+//   POST /intake/sync            cron: read the calendars that are due (each event of the next two weeks is a note)
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, sameSecret, type Sql } from "./db.ts";
 import {
@@ -46,6 +51,10 @@ import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./c
 import { asRepeat, latestDue, makeRepeat, nextAfter, nextFromDone, nextLocal, type Repeat } from "./repeat.ts";
 import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
 import { shrinkImage } from "./image.ts";
+import {
+  CalendarError, calendarUrl, CREATE_DAYS, DEFAULT_LEAD, eventDue, eventNotes, fetchCalendar, gmailId, gmailLink, isCalLead,
+  isMailWhich, MAIL_WHICH, mailText, maskedUrl, readCalendar, SEEN_DAYS, senderName, type CalEvent, type MailWhich,
+} from "./intake.ts";
 import {
   addDays, endOfLocalDay, hmToMinutes, isHm, isLocalDateTime, isValidTz, localDateStr,
   localDateTimeStr, localMinutes, partsInTz, quietWindowEnd, zonedToUtc,
@@ -259,7 +268,7 @@ const REMINDER_COLS = (sql: Sql, viewer: string) =>
       case when together then 'both' when coalesce(assignee_id, user_id) = ${viewer} then 'me' else 'partner' end as who,
       case when done_by is null then null when done_by = ${viewer} then 'me' else 'partner' end as done_by,
       repeat, place, place_fired_at, heads_up_at, heads_up_lead, heads_up_note, heads_up_state, progress, progress_at, subtasks,
-      postponed`;
+      postponed, source_link`;
 
 /** Reminders `viewer` sees: the ones they made, and the ones their partner handed them or made for both. */
 const VISIBLE_TO = (sql: Sql, viewer: string) => sql`(user_id = ${viewer} or assignee_id = ${viewer})`;
@@ -513,7 +522,7 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share, pair, [place], daily, weekly, dayPlan] = await Promise.all([
+  const [categories, reminders, share, pair, [place], daily, weekly, dayPlan, intake] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
@@ -526,6 +535,7 @@ async function routeState(sql: Sql, user: User) {
     dailyMessages(sql, user.id),
     lastWeekly(sql, user.id),
     todaysPlan(sql, user),
+    intakeInfo(sql, user.id),
   ]);
   return json({
     categories,
@@ -538,6 +548,7 @@ async function routeState(sql: Sql, user: User) {
     daily,
     weekly,
     day_plan: dayPlan,
+    intake,
     server_time: new Date().toISOString(),
   });
 }
@@ -847,7 +858,8 @@ async function insertReminders(sql: Sql, user: User, items: Record<string, any>[
         subtasks: tx.json((cleanSubtasks(it.subtasks) ?? []) as any),
         next_nag_at: doneAt ? null : due,
         done_at: doneAt,
-        source: ["voice", "share"].includes(it.source) ? it.source : "text",
+        source: ["voice", "share", "calendar", "mail"].includes(it.source) ? it.source : "text",
+        source_link: typeof it.source_link === "string" && /^https:\/\/\S+$/.test(it.source_link) ? str(it.source_link, 500) : null,
         raw_text: str(it.raw_text, 4000),
         ...assignment(user, isAssignee(it.who) ? it.who : "me"),
         repeat: repeat ? tx.json(repeat as any) : null,
@@ -2125,6 +2137,382 @@ async function routeShareCode(sql: Sql, req: Request, user: User) {
   return json({ code, share: await shareInfo(sql, user.id) }, 201);
 }
 
+// ---------------------------------------------------------------- notes that come in by themselves (intake.ts)
+//
+// A calendar's iCal link, read here every 10 minutes: each event of the next two weeks
+// is a note ("מהיומן"), and the note follows its event. Gmail: the user's own Apps Script
+// posts the mail they star or label נודניק, and Claude reads each email like a shared note.
+
+const CAL_EVERY_MIN = 10; // how often a calendar is read
+const CAL_RETRY_MIN = 30; // after it couldn't be read
+const MAIL_PATH = "הגדרות ← מייל ויומן";
+const DAY_MS = 86_400_000;
+
+/** The link as the server reads it. Local tests may use a local server (NUDNIK_ALLOW_ANY_CALENDAR=1). */
+function calendarLink(input: unknown): string | null {
+  if (
+    Deno.env.get("NUDNIK_ALLOW_ANY_CALENDAR") === "1" && typeof input === "string" &&
+    /^http:\/\/(127\.0\.0\.1|localhost):\d+\//.test(input.trim())
+  ) return input.trim();
+  return calendarUrl(input);
+}
+
+const calLead = (settings: any) => isCalLead(settings?.lead) ? Number(settings.lead) : DEFAULT_LEAD;
+const mailWhich = (settings: any): MailWhich => isMailWhich(settings?.which) ? settings.which : "starred";
+
+/** What Settings shows: where each source is connected, how it went last, and how many notes it made. */
+async function intakeInfo(sql: Sql, userId: string) {
+  const [sources, [counts]] = await Promise.all([
+    sql`
+      select kind, url, settings, name, status, last_sync_at, last_ok_at, created_at
+      from nudnik.intake_sources where user_id = ${userId}`,
+    sql`
+      select
+        count(*) filter (where kind = 'calendar' and starts_at > now())::int as upcoming,
+        count(*) filter (where kind = 'mail')::int as mails
+      from nudnik.intake_items where user_id = ${userId} and reminder_id is not null`,
+  ]);
+  const cal = sources.find((x: any) => x.kind === "calendar");
+  const mail = sources.find((x: any) => x.kind === "mail");
+  return {
+    calendar: cal
+      ? {
+        where: maskedUrl(cal.url ?? ""),
+        name: cal.name,
+        lead: calLead(cal.settings),
+        status: cal.status,
+        last_sync_at: cal.last_sync_at,
+        last_ok_at: cal.last_ok_at,
+        since: cal.created_at,
+        upcoming: counts?.upcoming ?? 0,
+      }
+      : null,
+    mail: mail
+      ? {
+        which: mailWhich(mail.settings),
+        status: mail.status,
+        last_seen_at: mail.last_sync_at, // the script's last call
+        last_ok_at: mail.last_ok_at, // the last email it brought
+        since: mail.created_at,
+        count: counts?.mails ?? 0,
+      }
+      : null,
+  };
+}
+
+/** PUT { url?, lead? }: connect (or replace) the calendar, or change how early its notes come. DELETE: disconnect. */
+async function routeCalendar(sql: Sql, req: Request, user: User) {
+  if (req.method === "DELETE") {
+    // The notes it already made stay; nothing new comes in.
+    await sql`delete from nudnik.intake_sources where user_id = ${user.id} and kind = 'calendar'`;
+    return json({ intake: await intakeInfo(sql, user.id) });
+  }
+  const b = await body(req);
+  const [cur] = await sql`select url, settings from nudnik.intake_sources where user_id = ${user.id} and kind = 'calendar'`;
+  const settings = { ...(cur?.settings ?? {}) };
+  if (b.lead !== undefined) {
+    if (!isCalLead(b.lead)) throw new HttpError(400, "bad_request", "lead is one of 0, 10, 30, 60, 120");
+    settings.lead = Number(b.lead);
+  }
+  let url: string | null = cur?.url ?? null;
+  let text: string | undefined;
+  if (b.url !== undefined) {
+    url = calendarLink(b.url);
+    if (!url) throw new HttpError(400, "calendar_bad_url", "This isn't a calendar link");
+    try {
+      text = await fetchCalendar(url); // a link that doesn't work is said now, not later
+      readCalendar(text, new Date(), new Date(Date.now() + DAY_MS), user.tz);
+    } catch (e) {
+      if (e instanceof CalendarError) throw new HttpError(400, `calendar_${e.code}`, e.message);
+      throw new HttpError(400, "calendar_not_calendar", e instanceof Error ? e.message : String(e));
+    }
+  }
+  if (!url) throw new HttpError(400, "bad_request", "url is required");
+  const row = { user_id: user.id, kind: "calendar", url, settings: sql.json(settings), next_sync_at: new Date() };
+  await sql`
+    insert into nudnik.intake_sources ${sql(row as any)}
+    on conflict (user_id, kind) do update set url = excluded.url, settings = excluded.settings, next_sync_at = excluded.next_sync_at,
+      status = case when nudnik.intake_sources.url is distinct from excluded.url then null else nudnik.intake_sources.status end`;
+  const result = await syncCalendar(sql, user, { url, settings }, text);
+  return json({ ...result, intake: await intakeInfo(sql, user.id) });
+}
+
+/** "לבדוק עכשיו": read the calendar now. */
+async function routeCalendarSync(sql: Sql, user: User) {
+  const [src] = await sql`select url, settings from nudnik.intake_sources where user_id = ${user.id} and kind = 'calendar'`;
+  if (!src?.url) throw new HttpError(404, "not_connected");
+  const result = await syncCalendar(sql, user, src as any);
+  return json({ ...result, intake: await intakeInfo(sql, user.id) });
+}
+
+/** Cron: every calendar whose time came (a few at a time; the rest at the next run). */
+async function syncDueCalendars(sql: Sql) {
+  const due = await sql`
+    update nudnik.intake_sources s set next_sync_at = now() + make_interval(mins => ${CAL_EVERY_MIN})
+    where (s.user_id, s.kind) in (
+      select user_id, kind from nudnik.intake_sources
+      where kind = 'calendar' and url is not null and (next_sync_at is null or next_sync_at <= now())
+      order by next_sync_at nulls first limit 5
+      for update skip locked)
+    returning s.user_id, s.url, s.settings`;
+  const out = [];
+  for (const src of due) {
+    const [u] = await sql`select ${USER_COLS(sql)} from nudnik.users where id = ${src.user_id}`;
+    if (!u) continue;
+    const user = { ...(u as any), settings: mergeSettings(u.settings) } as User;
+    out.push(await syncCalendar(sql, user, src as any));
+  }
+  return { synced: out.length, results: out };
+}
+
+interface CalendarSync {
+  ok: boolean;
+  error?: string;
+  events?: number;
+  created?: number;
+  updated?: number;
+  removed?: number;
+  closed?: number;
+}
+
+/** Reads the calendar (or the text already fetched) and brings its notes up to date. Never throws. */
+async function syncCalendar(sql: Sql, user: User, src: { url: string; settings: any }, text?: string): Promise<CalendarSync> {
+  const now = new Date();
+  try {
+    text ??= await fetchCalendar(src.url);
+    const { name, events } = readCalendar(text, now, new Date(now.getTime() + SEEN_DAYS * DAY_MS), user.tz);
+    const counts = await applyCalendar(sql, user, events, calLead(src.settings), now);
+    await sql`
+      update nudnik.intake_sources
+      set status = 'ok', name = ${name}, last_sync_at = now(), last_ok_at = now(),
+          next_sync_at = now() + make_interval(mins => ${CAL_EVERY_MIN})
+      where user_id = ${user.id} and kind = 'calendar'`;
+    return { ok: true, events: events.length, ...counts };
+  } catch (e) {
+    const code = e instanceof CalendarError ? e.code : "unreadable";
+    console.error("calendar: sync failed", user.id.slice(0, 8), code, e instanceof Error ? e.message : e);
+    await sql`
+      update nudnik.intake_sources
+      set status = ${code}, last_sync_at = now(), next_sync_at = now() + make_interval(mins => ${CAL_RETRY_MIN})
+      where user_id = ${user.id} and kind = 'calendar'`;
+    return { ok: false, error: code };
+  }
+}
+
+const sameMoment = (a: unknown, b: unknown) =>
+  (a === null || a === undefined) ? (b === null || b === undefined) : b !== null && b !== undefined &&
+    new Date(a as string).getTime() === new Date(b as string).getTime();
+
+/**
+ * The notes of the calendar's events: new events of the next two weeks get one, a moved,
+ * renamed or cancelled event changes or removes its note (only what the user didn't change
+ * by hand), and a timed event's note closes itself when the event is over.
+ */
+async function applyCalendar(sql: Sql, user: User, events: CalEvent[], lead: number, now: Date) {
+  const tz = user.tz;
+  const createUntil = new Date(now.getTime() + CREATE_DAYS * DAY_MS);
+  const lastDay = addDays(localDateStr(now, tz), CREATE_DAYS);
+  const items = await sql`
+    select i.*, r.title as r_title, r.notes as r_notes, r.due_at as r_due, r.done_at as r_done
+    from nudnik.intake_items i left join nudnik.reminders r on r.id = i.reminder_id
+    where i.user_id = ${user.id} and i.kind = 'calendar'
+      and (i.starts_at > ${new Date(now.getTime() - 2 * DAY_MS)} or i.ends_at > ${new Date(now.getTime() - 2 * DAY_MS)})`;
+  const byKey = new Map<string, any>(items.map((i: any) => [i.ext_id, i]));
+  const seen = new Set<string>();
+  let created = 0, updated = 0, removed = 0, closed = 0;
+
+  for (const ev of events) {
+    const item = byKey.get(ev.key);
+    const notes = eventNotes(ev, tz);
+    if (!item) {
+      if (ev.allDay ? ev.date! > lastDay : ev.start > createUntil) continue; // its note comes when it's two weeks away
+      const due = eventDue(ev, lead, now, tz);
+      if (!due) continue;
+      // Claimed first, so two syncs at once don't make it twice.
+      const [claim] = await sql`
+        insert into nudnik.intake_items ${sql({
+          user_id: user.id, kind: "calendar", ext_id: ev.key, starts_at: ev.start, ends_at: ev.end, all_day: ev.allDay,
+          lead_min: lead, title: ev.title, notes, due_at: due,
+        } as any)}
+        on conflict do nothing returning ext_id`;
+      if (!claim) continue;
+      const [r] = await insertReminders(sql, user, [{
+        title: ev.title, notes, due_at: due.toISOString(), priority: "normal", source: "calendar",
+      }]);
+      await sql`
+        update nudnik.intake_items set reminder_id = ${r?.id ?? null}
+        where user_id = ${user.id} and kind = 'calendar' and ext_id = ${ev.key}`;
+      created++;
+      continue;
+    }
+    seen.add(ev.key);
+    const moved = !sameMoment(item.starts_at, ev.start) || item.all_day !== ev.allDay || item.lead_min !== lead;
+    let due: Date | null = moved ? eventDue(ev, lead, now, tz) : null;
+    if (item.reminder_id && !item.r_done) {
+      const patch: Record<string, unknown> = {};
+      // Only what the user didn't change: their own time, title or notes stay.
+      if (due && sameMoment(item.r_due, item.due_at) && !sameMoment(due, item.due_at)) patch.due_at = due.toISOString();
+      if (ev.title !== item.title && item.r_title === item.title) patch.title = ev.title;
+      if (notes !== item.notes && (item.r_notes ?? null) === (item.notes ?? null)) patch.notes = notes;
+      if (Object.keys(patch).length) {
+        await updateReminder(sql, user, item.reminder_id, patch, { putOff: false });
+        updated++;
+      }
+    }
+    if (moved || ev.title !== item.title || notes !== item.notes || !sameMoment(item.ends_at, ev.end)) {
+      if (!due) due = item.due_at;
+      await sql`
+        update nudnik.intake_items
+        set starts_at = ${ev.start}, ends_at = ${ev.end}, all_day = ${ev.allDay}, lead_min = ${lead},
+            title = ${ev.title}, notes = ${notes}, due_at = ${due}, updated_at = now()
+        where user_id = ${user.id} and kind = 'calendar' and ext_id = ${ev.key}`;
+    }
+  }
+
+  // Gone from the calendar (cancelled, deleted, or moved far away): its note goes too, if the
+  // user didn't change it. Many at once from an empty calendar looks like a bad read: wait.
+  const gone = items.filter((i: any) => !seen.has(i.ext_id) && new Date(i.starts_at) > now);
+  if (gone.length && !(events.length === 0 && gone.length >= 3)) {
+    for (const i of gone) {
+      if (i.reminder_id && !i.r_done && i.r_title === i.title && sameMoment(i.r_due, i.due_at)) {
+        const del = await sql`
+          delete from nudnik.reminders where id = ${i.reminder_id} and user_id = ${user.id} and done_at is null returning id`;
+        removed += del.length;
+      }
+      await sql`delete from nudnik.intake_items where user_id = ${user.id} and kind = 'calendar' and ext_id = ${i.ext_id}`;
+    }
+  }
+
+  // Over: a timed event's note that is still open closes itself (unless the user moved it).
+  for (const i of items) {
+    if (i.all_day || !i.reminder_id || i.r_done || !i.ends_at || new Date(i.ends_at) > now) continue;
+    if (!sameMoment(i.r_due, i.due_at)) continue;
+    const done = await sql`
+      update nudnik.reminders set done_at = ${new Date(i.ends_at)}, next_nag_at = null, updated_at = now()
+      where id = ${i.reminder_id} and done_at is null returning id`;
+    closed += done.length;
+  }
+  await sql`
+    delete from nudnik.intake_items
+    where user_id = ${user.id} and kind = 'calendar' and starts_at < ${new Date(now.getTime() - 30 * DAY_MS)}`;
+  return { created, updated, removed, closed };
+}
+
+/** A new code for the Gmail script (shown once; the script made with an earlier one stops). */
+async function routeMailCode(sql: Sql, user: User) {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  const code = "ndm-" + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const row = { user_id: user.id, kind: "mail", token_hash: await sha256hex(code), settings: sql.json({ which: "starred" }) };
+  await sql`
+    insert into nudnik.intake_sources ${sql(row as any)}
+    on conflict (user_id, kind) do update set token_hash = excluded.token_hash, status = null, last_sync_at = null`;
+  return json({ code, intake: await intakeInfo(sql, user.id) }, 201);
+}
+
+/** PUT { which }: which mail the script takes. DELETE: the script stops working. */
+async function routeMail(sql: Sql, req: Request, user: User) {
+  if (req.method === "DELETE") {
+    await sql`delete from nudnik.intake_sources where user_id = ${user.id} and kind = 'mail'`;
+    return json({ intake: await intakeInfo(sql, user.id) });
+  }
+  const b = await body(req);
+  if (!isMailWhich(b.which)) throw new HttpError(400, "bad_request", "which is starred or label");
+  const done = await sql`
+    update nudnik.intake_sources set settings = settings || ${sql.json({ which: b.which })}
+    where user_id = ${user.id} and kind = 'mail' returning user_id`;
+  if (!done.length) throw new HttpError(404, "not_connected");
+  return json({ intake: await intakeInfo(sql, user.id) });
+}
+
+const MAX_MAILS = 3; // emails in one call from the script (each is a call to Claude)
+
+/**
+ * The Gmail script, every 5 minutes: { code, items: [{ id, thread, from, subject, date, body }] }.
+ * Each new email is read by Claude and saved at once. The answer says which ones were taken
+ * (the script labels those "נודניק/נקלט") and which mail to look for next time.
+ */
+async function routeMailIn(sql: Sql, req: Request) {
+  const b = await body(req);
+  const code = typeof b.code === "string" ? b.code.trim() : "";
+  if (code.length < 20 || code.length > 200) {
+    return json({ error: "no_code", message: `חסר קוד חיבור. יוצרים סקריפט חדש בנודניק: ${MAIL_PATH}.` }, 401);
+  }
+  const [src] = await sql`
+    update nudnik.intake_sources set last_sync_at = now(), status = 'ok'
+    where kind = 'mail' and token_hash = ${await sha256hex(code)}
+    returning user_id, settings`;
+  if (!src) return json({ error: "bad_code", message: `קוד החיבור לא תקף. יוצרים סקריפט חדש בנודניק: ${MAIL_PATH}.` }, 401);
+  const [u] = await sql`update nudnik.users set last_seen_at = now() where id = ${src.user_id} returning ${USER_COLS(sql)}`;
+  if (!u) return json({ error: "bad_code", message: "החשבון לא קיים יותר." }, 401);
+  const user = { ...(u as any), settings: mergeSettings(u.settings) } as User;
+
+  const accepted: string[] = [];
+  const saved: string[] = [];
+  for (const m of (Array.isArray(b.items) ? b.items : []).slice(0, MAX_MAILS)) {
+    const id = gmailId(m?.id);
+    if (!id) continue;
+    // Claimed first: the same email never becomes notes twice, even from two runs at once.
+    const [claim] = await sql`
+      insert into nudnik.intake_items (user_id, kind, ext_id, title)
+      values (${user.id}, 'mail', ${id}, ${str(m.subject, 300)})
+      on conflict do nothing returning ext_id`;
+    if (!claim) {
+      accepted.push(m.id);
+      continue;
+    }
+    try {
+      const rows = await saveMail(sql, user, m);
+      await sql`
+        update nudnik.intake_items set reminder_id = ${rows[0]?.id ?? null}, updated_at = now()
+        where user_id = ${user.id} and kind = 'mail' and ext_id = ${id}`;
+      accepted.push(m.id);
+      saved.push(...rows.map((r: any) => r.title));
+    } catch (e) {
+      // Not taken: the script sends it again next time.
+      console.error("mail: couldn't save", e);
+      await sql`delete from nudnik.intake_items where user_id = ${user.id} and kind = 'mail' and ext_id = ${id}`;
+    }
+  }
+  if (saved.length) await sql`update nudnik.intake_sources set last_ok_at = now() where user_id = ${user.id} and kind = 'mail'`;
+  return json({ ok: true, query: MAIL_WHICH[mailWhich(src.settings)], accepted, saved });
+}
+
+/** One email: Claude finds what to do and when (like a shared note), saved with a link back to Gmail. */
+async function saveMail(sql: Sql, user: User, m: Record<string, any>): Promise<any[]> {
+  const from = str(m.from, 300) ?? "";
+  const subject = str(m.subject, 300) ?? "";
+  const sent = typeof m.date === "string" && !Number.isNaN(Date.parse(m.date)) ? new Date(m.date) : null;
+  const text = mailText({ from, subject, date: sent, body: typeof m.body === "string" ? m.body.slice(0, 200_000) : "" }, user.tz);
+  const thread = gmailId(m.thread);
+  let items: Record<string, any>[] = [];
+  try {
+    if (!aiConfigured()) throw new AiError("ai_unavailable");
+    await countAiCall(sql, user);
+    const categories = await userCategories(sql, user.id);
+    const { reminders } = await parseNote(
+      text,
+      nowInfo(user.tz),
+      categories.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji })),
+      { mail: true, meter: meter(sql, user.id, "note") },
+    );
+    items = cleanParsed(reminders, new Set(categories.map((c) => c.id)), user.tz, user, 10);
+  } catch (e) {
+    if (!(e instanceof AiError) && !(e instanceof HttpError)) throw e;
+    console.error("mail: claude failed", e.code, e.message);
+  }
+  // Claude away (or nothing came back): the email itself is the note, without a time.
+  if (!items.length) {
+    const who = from ? senderName(from) : "";
+    items = [{
+      ...rawShareItem(subject ? `לטפל במייל: ${subject}` : "לטפל במייל"),
+      notes: who ? `מ${/^[֐-׿]/.test(who) ? "" : "־"}${who}` : null,
+    }];
+  }
+  return await insertReminders(sql, user, items.map((it) => ({
+    ...it, source: "mail", source_link: thread ? gmailLink(thread) : null, raw_text: text,
+  })));
+}
+
 // ---------------------------------------------------------------- tick
 
 // The nags after the first notification are fixed lines, not Claude's: no tokens for
@@ -3298,6 +3686,11 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/ai-check" && m === "POST") return await routeAiCheck(sql, req);
     if (path === "/share" && m === "POST") return await routeShare(sql, req);
     if (path === "/place" && m === "POST") return await routePlace(sql, req);
+    if (path === "/intake/mail" && m === "POST") return await routeMailIn(sql, req);
+    if (path === "/intake/sync" && m === "POST") {
+      await requireCronSecret(sql, req);
+      return json(await syncDueCalendars(sql));
+    }
     if (path === "/keychain" && m === "POST") {
       // The "save the personal code" form posts here so iOS offers to keep it in iCloud Keychain. Nothing is read.
       return new Response("<!doctype html><title>נודניק</title>", {
@@ -3339,6 +3732,10 @@ export async function handle(req: Request): Promise<Response> {
     if (path === "/push/test" && m === "POST") return await routePushTest(sql, user);
     if (path === "/settings" && m === "PUT") return await routeSettings(sql, req, user);
     if (path === "/share-code" && (m === "POST" || m === "DELETE")) return await routeShareCode(sql, req, user);
+    if (path === "/intake/calendar" && (m === "PUT" || m === "DELETE")) return await routeCalendar(sql, req, user);
+    if (path === "/intake/calendar/sync" && m === "POST") return await routeCalendarSync(sql, user);
+    if (path === "/intake/mail/code" && m === "POST") return await routeMailCode(sql, user);
+    if (path === "/intake/mail" && (m === "PUT" || m === "DELETE")) return await routeMail(sql, req, user);
     if (path === "/partner/invite" && (m === "POST" || m === "DELETE")) return await routeInvite(sql, req, user);
     if (path === "/partner" && m === "DELETE") return await routeUnlink(sql, user);
     if (path === "/transcribe" && m === "POST") return await routeTranscribe(req);

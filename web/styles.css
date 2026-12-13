@@ -1658,3 +1658,17 @@ button.stuck-row:active, label.stuck-row:active { background: var(--fill); }
 .ask-card .btn-gray, .ask-card .btn-tinted { color: var(--note-ink); background: rgba(255, 255, 255, .55); box-shadow: none; }
 .ask-done { display: flex; align-items: center; gap: 6px; margin: 12px 0 0; font-weight: 700; color: #2E7D4F; }
 .ask-refs { margin-block-start: -2px; }
+
+/* ------------------------------------------------------------ mail and calendar (notes that come in by themselves) */
+.row-value.warn { color: var(--c-orange); font-weight: 700; }
+.meta.source { color: var(--ink-2); }
+.intake-paste { display: grid; gap: 10px; margin-block-start: 12px; }
+.intake-url { text-align: start; font-size: 16px; }
+.intake-cancel { margin-block-start: 4px; }
+.intake-script-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-block-start: 8px; }
+.intake-script-actions .btn svg { font-size: 15px; }
+.intake-script {
+  max-block-size: 168px; overflow: auto; margin: 10px 0 2px; padding: 10px 12px; border-radius: 10px;
+  background: var(--fill); color: var(--ink-2); font-size: 0.7rem; line-height: 1.45;
+  white-space: pre; overflow-wrap: normal; text-align: left; -webkit-user-select: all; user-select: all;
+}

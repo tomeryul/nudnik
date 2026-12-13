@@ -53,8 +53,8 @@ web/                      האפליקציה (HTML/CSS/JS בלי build)
   mock-api.js             מצב הדגמה מקומי (?demo); בהדגמה window.nudnikDemo פותח כל מסך וגיליון (לצילומים ולבדיקות)
   parse-heuristic.js      פענוח בסיסי בלי Claude (למצב הדגמה ולפיתוח)
 supabase/
-  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם (הוסרה), 0008 ספירת טוקנים, 0009 מה התקדם, 0010 תקציב שיחות (הוסר), 0011 הודעות בוקר וערב, 0012 רשימות, 0013 הסרת טלגרם, 0014 תקוע וחיפוש, 0015 סיכום שבועי, 0016 סידור בוקר
-  functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), push.ts, time.ts, db.ts, dayplan.ts (סידור בוקר)
+  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם (הוסרה), 0008 ספירת טוקנים, 0009 מה התקדם, 0010 תקציב שיחות (הוסר), 0011 הודעות בוקר וערב, 0012 רשימות, 0013 הסרת טלגרם, 0014 תקוע וחיפוש, 0015 סיכום שבועי, 0016 סידור בוקר, 0017 מייל ויומן
+  functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), push.ts, time.ts, db.ts, dayplan.ts (סידור בוקר), intake.ts (יומן ומייל)
 dev/                      שרת פיתוח מקומי (Deno + Postgres); ui-check.mjs מקיש באפליקציה כמו באייפון (Playwright, מצב הדגמה);
                           offline-check.mjs בודק עבודה בלי חיבור מול השרת המקומי
 tests/                    בדיקות זמן ובדיקת Web Push מקצה לקצה
@@ -286,6 +286,21 @@ tools/make-icons.mjs      יצירת האייקונים
   והכפתור פותחים את `?week=1`: למחוק / בוצע / להשאיר, ולמה שנדחה: בוצע / לפרק לצעדים / מחר. `GET /weekly` מחשב אותו עכשיו
   (בהגדרות: "לראות את סיכום השבוע עכשיו"), בלי לשלוח ובלי לשמור.
 
+## מייל ויומן (קליטה לבד)
+
+בהגדרות ← מייל ויומן. שניהם חינם: בלי חשבון חדש, בלי מפתח חדש ובלי אישור אפליקציה מגוגל.
+
+- **יומן Google (או iCloud/Outlook)**: מדביקים את "הכתובת הסודית בפורמט iCal" של היומן. השרת שומר אותה (לא מחזיר אותה לאפליקציה),
+  ו-cron נפרד (`nudnik_intake`, כל 5 דקות, `POST /intake/sync` עם `x-cron-secret`) קורא כל יומן פעם ב-10 דקות (`intake.ts`, ical.js).
+  כל אירוע ב-14 הימים הקרובים נהיה פתק עם תגית "מהיומן": תזכורת שעה לפני (אפשר לשנות), אירוע של כל היום ב-09:00. בלי Claude.
+  אירוע שזז או שונה מעדכן את הפתק, אירוע שבוטל מוחק אותו, ופתק של אירוע שנגמר נסגר לבד; מה שהמשתמש שינה או מחק לא נוגעים בו.
+  `nudnik.intake_items` זוכר כל אירוע כדי שלא ייווצר פעמיים.
+- **Gmail**: סקריפט Apps Script קטן בחשבון של המשתמש (נוצר בהגדרות עם "קוד מייל" `ndm-…`, נשמר רק ה-SHA-256 שלו)
+  רץ כל 5 דקות, שולח ל-`POST /intake/mail` מיילים שסומנו בכוכב או בתווית "נודניק" (עד 3 בכל ריצה) ומסמן אותם "נודניק/נקלט".
+  בריצה הראשונה הוא רק מסמן את מה שכבר מסומן. כל מייל עובר ב-Claude (`parseNote` עם `mail: true`) ונהיה פתק עם "מהמייל"
+  וקישור חזרה ל-Gmail (`source_link`).
+- **פיתוח**: `NUDNIK_ALLOW_ANY_CALENDAR=1` מתיר קישור יומן ל-127.0.0.1/localhost (לבדיקות בלבד).
+
 ## גיבוי הקוד האישי
 
 בהגדרות ← המכשירים שלי ← גיבוי הקוד: טופס עם שם משתמש וסיסמה (הקוד) נשלח ל-`POST /keychain` (שלא קורא כלום),
@@ -313,7 +328,8 @@ createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema
   -f supabase/migrations/0008_nudnik_ai_usage.sql -f supabase/migrations/0009_nudnik_progress.sql \
   -f supabase/migrations/0010_nudnik_call_budget.sql -f supabase/migrations/0011_nudnik_daily_messages.sql \
   -f supabase/migrations/0012_nudnik_subtasks.sql -f supabase/migrations/0013_nudnik_no_telegram.sql \
-  -f supabase/migrations/0014_nudnik_stuck_ask.sql -f supabase/migrations/0015_nudnik_weekly.sql
+  -f supabase/migrations/0014_nudnik_stuck_ask.sql -f supabase/migrations/0015_nudnik_weekly.sql \
+  -f supabase/migrations/0016_nudnik_day_plan.sql -f supabase/migrations/0017_nudnik_intake.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 ./dev/test.sh          # כל הבדיקות, מול שרת מקומי (./dev/test.sh repeat_test לבדיקה אחת)
 deno check tests/*.ts   # בדיקת טיפוסים
