@@ -53,7 +53,7 @@ web/                      האפליקציה (HTML/CSS/JS בלי build)
   mock-api.js             מצב הדגמה מקומי (?demo); בהדגמה window.nudnikDemo פותח כל מסך וגיליון (לצילומים ולבדיקות)
   parse-heuristic.js      פענוח בסיסי בלי Claude (למצב הדגמה ולפיתוח)
 supabase/
-  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם (הוסרה), 0008 ספירת טוקנים, 0009 מה התקדם, 0010 תקציב שיחות (הוסר), 0011 הודעות בוקר וערב, 0012 רשימות, 0013 הסרת טלגרם, 0014 תקוע וחיפוש, 0015 סיכום שבועי, 0016 מייל ויומן
+  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם (הוסרה), 0008 ספירת טוקנים, 0009 מה התקדם, 0010 תקציב שיחות (הוסר), 0011 הודעות בוקר וערב, 0012 רשימות, 0013 הסרת טלגרם, 0014 תקוע וחיפוש, 0015 סיכום שבועי, 0017 מייל ויומן
   functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), push.ts, time.ts, db.ts, intake.ts (יומן ומייל)
 dev/                      שרת פיתוח מקומי (Deno + Postgres); ui-check.mjs מקיש באפליקציה כמו באייפון (Playwright, מצב הדגמה);
                           offline-check.mjs בודק עבודה בלי חיבור מול השרת המקומי
@@ -321,7 +321,7 @@ createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema
   -f supabase/migrations/0010_nudnik_call_budget.sql -f supabase/migrations/0011_nudnik_daily_messages.sql \
   -f supabase/migrations/0012_nudnik_subtasks.sql -f supabase/migrations/0013_nudnik_no_telegram.sql \
   -f supabase/migrations/0014_nudnik_stuck_ask.sql -f supabase/migrations/0015_nudnik_weekly.sql \
-  -f supabase/migrations/0016_nudnik_intake.sql
+  -f supabase/migrations/0017_nudnik_intake.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 ./dev/test.sh          # כל הבדיקות, מול שרת מקומי (./dev/test.sh repeat_test לבדיקה אחת)
 deno check tests/*.ts   # בדיקת טיפוסים
