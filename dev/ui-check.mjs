@@ -511,8 +511,86 @@ ok(!(await page.evaluate((id) => window.nudnikDemo.S.reminders.some((r) => r.id 
 await page.locator("#toast button").tap();
 await page.waitForTimeout(700);
 ok(await page.evaluate(() => window.nudnikDemo.S.reminders.some((r) => r.title === "לסדר את המחסן")), "…and the undo brings it back");
+// 16. the morning plan (tomer, Dec 13): what was left from yesterday moved to today, on the note, with "ביטול"
+const BANK = "a0000000-0000-4000-8000-000000000101", BILL = "a0000000-0000-4000-8000-000000000102";
+const PASSPORT = "a0000000-0000-4000-8000-000000000103";
+const seedPlan = (withMessage) => page.evaluate(([withMessage, ids]) => {
+  const db = JSON.parse(localStorage.getItem("nudnik.demo"));
+  const mk = (id, title, due, more = {}) => ({
+    id, title, notes: null, category_id: null, due_at: due, priority: "normal", nag_every_min: 60, nag_count: 0,
+    last_nagged_at: null, next_nag_at: due, done_at: null, source: "text", created_at: "2026-11-30T07:00:00.000Z",
+    nag_lines: [], subtasks: [], postponed: 0, ...more,
+  });
+  db.reminders.push(
+    mk(ids[0], "להתקשר לבנק לגבי ההלוואה", "2026-12-06T10:00:00.000Z", { postponed: 1, priority: "high" }),
+    mk(ids[1], "לשלם חשבון חשמל", "2026-12-06T16:00:00.000Z", { postponed: 1 }),
+    mk(ids[2], "לחדש דרכון", "2026-12-06T11:00:00.000Z"),
+  );
+  db.daily = withMessage ? [{
+    kind: "summary", title: "☀️ בוקר טוב", url: "./", sent_at: "2026-12-06T06:00:00.000Z",
+    body: "↪️ 2 משימות שנשארו פתוחות עברו להיום: להתקשר לבנק לגבי ההלוואה (12:00), לשלם חשבון חשמל (18:00). ומצאתי זמן היום לפתק בלי תאריך: לחדש דרכון (13:00).\nועוד 3 תזכורות להיום: להתקשר לאמא, לקנות חלב וביצים, לשלוח הצעת מחיר ללקוח",
+  }] : [];
+  db.dayPlan = {
+    day: "2026-12-06", at: "2026-12-06T06:00:00.000Z", undone: false,
+    moves: [
+      { id: ids[0], title: "להתקשר לבנק לגבי ההלוואה", kind: "left", from: "2026-12-05T07:00:00.000Z", to: "2026-12-06T10:00:00.000Z", was: { nag_count: 6 } },
+      { id: ids[1], title: "לשלם חשבון חשמל", kind: "left", from: "2026-12-04T16:00:00.000Z", to: "2026-12-06T16:00:00.000Z", was: { nag_count: 9 } },
+      { id: ids[2], title: "לחדש דרכון", kind: "undated", from: null, to: "2026-12-06T11:00:00.000Z", was: { nag_count: 0 } },
+    ],
+  };
+  localStorage.setItem("nudnik.demo", JSON.stringify(db));
+}, [withMessage, [BANK, BILL, PASSPORT]]);
+await fresh();
+await seedPlan(true);
+await page.reload(); await page.waitForTimeout(800);
+const planRows = () => page.$$eval(".daily .plan-row", (rs) => rs.map((r) => r.textContent.trim()));
+let rowsText = await planRows();
+ok(rowsText.length === 3 && rowsText[0].includes("להתקשר לבנק") && rowsText[0].includes("מאתמול") && rowsText[0].includes("12:00")
+  && rowsText[1].includes("בלי תאריך") && rowsText[1].includes("13:00") && rowsText[2].includes("משלשום") && rowsText[2].includes("18:00"),
+  `the note lists what moved, by hour, from where: ${rowsText.join(" | ")}`);
+const bodyText = await page.locator(".daily .daily-body").textContent();
+ok(!bodyText.includes("↪️") && bodyText.startsWith("ועוד 3 תזכורות"), "the message's line about it gives way to the list; the rest of the day stays");
+await page.locator(".daily").screenshot({ path: `${out}/day-plan-note.png` });
+const passRow = page.locator(".daily .plan-row", { hasText: "לחדש דרכון" });
+await passRow.evaluate((el) => el.scrollIntoView({ block: "center" }));
+await page.waitForTimeout(300);
+const prBox = await passRow.boundingBox();
+await page.touchscreen.tap(prBox.x + prBox.width / 2, prBox.y + prBox.height / 2);
+await page.waitForTimeout(500);
+ok(await page.locator("#sheet-detail[open]").count() === 1
+  && await page.locator('#sheet-detail textarea[aria-label="כותרת"]').inputValue() === "לחדש דרכון", "a tap on a row opens that note");
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(500);
+await page.locator(".daily .plan-undo").tap();
+await page.waitForTimeout(700);
+const bank = await page.evaluate((id) => window.nudnikDemo.S.reminders.find((r) => r.id === id), BANK);
+const passport = await page.evaluate((id) => window.nudnikDemo.S.reminders.find((r) => r.id === id), PASSPORT);
+ok(bank.due_at === "2026-12-05T07:00:00.000Z" && passport.due_at === null, `ביטול: back to yesterday, and no date again (${bank.due_at}, ${passport.due_at})`);
+ok((await page.locator("#toast").textContent()).includes("הכל חזר כמו שהיה"), "the toast says so");
+ok(!(await page.locator(".daily .plan-row").count()) && (await page.locator(".daily .plan-undone").count()) === 1
+  && !(await page.locator(".daily .daily-body").textContent()).includes("↪️"), "the note says it was undone, not what had moved");
+await page.screenshot({ path: `${out}/day-plan-undone.png` });
+// the morning message switched off: the plan gets the note on its own
+await fresh();
+await seedPlan(false);
+await page.reload(); await page.waitForTimeout(800);
+ok((await page.locator(".daily .daily-title").textContent()).includes("סידרתי לך את היום") && (await planRows()).length === 3,
+  "with no morning message, the plan has the note on its own");
+// Settings: its switch, and the one for notes with no date under it
+await page.locator('[aria-label="הגדרות"]').first().tap();
+await page.waitForTimeout(400);
+const planSwitch = page.locator('#view-settings input[aria-label="לסדר לי את היום"]');
+const undatedSwitch = () => page.locator('#view-settings input[aria-label="גם פתקים בלי תאריך"]');
+ok(await planSwitch.isChecked() && await undatedSwitch().count() === 1 && await undatedSwitch().isChecked(), "Settings: the morning plan is on, notes with no date too");
+await undatedSwitch().evaluate((el) => el.click());
+await page.waitForTimeout(900);
+ok(await page.evaluate(() => window.nudnikDemo.S.settings.plan.undated) === false, "notes with no date: off on their own");
+await planSwitch.evaluate((el) => el.click());
+await page.waitForTimeout(900);
+ok(await page.evaluate(() => window.nudnikDemo.S.settings.plan.enabled) === false && await undatedSwitch().count() === 0,
+  "the morning plan off: its second switch hides");
 
-// 16. mail and calendar: connect the calendar (its events become notes marked "מהיומן"), make the Gmail script
+// 17. mail and calendar: connect the calendar (its events become notes marked "מהיומן"), make the Gmail script
 await fresh();
 await page.locator('[aria-label="הגדרות"]').first().tap();
 await page.waitForTimeout(400);

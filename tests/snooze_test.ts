@@ -50,7 +50,7 @@ check(s.status === 200, "the account is made", s.data);
 // As on tomer's phone: quiet hours 22:30–07:30. No morning summary, wrap-up or heads-ups.
 await api("/settings", "PUT", {
   settings: {
-    quiet: { enabled: true, from: "22:30", to: "07:30" }, summary: { enabled: false }, wrap: { enabled: false },
+    quiet: { enabled: true, from: "22:30", to: "07:30" }, summary: { enabled: false }, wrap: { enabled: false }, plan: { enabled: false },
     heads_up: { enabled: false },
   },
 });
