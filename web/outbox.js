@@ -153,13 +153,16 @@ export function applyOp(reminders, op, now = new Date()) {
     r.next_nag_at = new Date(p.unskip) > now ? p.unskip : new Date(now.getTime() + 60_000).toISOString();
     r.nag_count = 0;
   }
+  // "תקוע?" → a time to keep: this time's time, and the count of put-offs starts over.
+  const real = p.real_time && !r.done_at && p.due_at === undefined && p.skip !== true;
+  if (real) Object.assign(r, { due_at: p.real_time, next_nag_at: p.real_time, nag_count: 0, place: null, postponed: 0 });
   if (p.snooze_min !== undefined || p.snooze_until !== undefined) {
     const until = p.snooze_until ?? new Date(now.getTime() + Math.max(1, Number(p.snooze_min) || 10) * 60_000).toISOString();
     r.next_nag_at = until;
     if (!r.due_at || new Date(until) > new Date(r.due_at)) Object.assign(r, { due_at: until, nag_count: 0 });
   }
   // Put off once more ("תקוע?"), like the server counts it.
-  if (!r.done_at && r.due_at && was && new Date(r.due_at) > new Date(was) && (p.due_at !== undefined || p.snooze_min !== undefined || p.snooze_until !== undefined)) {
+  if (!real && !r.done_at && r.due_at && was && new Date(r.due_at) > new Date(was) && (p.due_at !== undefined || p.snooze_min !== undefined || p.snooze_until !== undefined)) {
     r.postponed = (r.postponed || 0) + 1;
   }
   return list;

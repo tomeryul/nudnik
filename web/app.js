@@ -531,6 +531,7 @@ function reminderRow(r, now, { showCategory = true, when = null, showWho = true 
   else if (r.due_at && !r.done_at && !when) meta.push(h("span", { class: "meta" }, icon("clock"), formatDue(r.due_at, now)));
   const waiting = waitingMark(r);
   if (waiting) meta.push(h("span", { class: "meta waiting" }, icon("cloudOff"), waiting));
+  if (isStuck(r)) meta.push(h("span", { class: "meta stuck" }, putOffText(r.postponed)));
   if (r.progress && !r.done_at) meta.push(h("span", { class: "meta progress" }, icon("pencil"), h("span", {}, r.progress)));
   if (waitsForPlace(r)) meta.push(h("span", { class: "meta place" }, icon("pin"), placeText(r.place)));
   if (r.repeat && !r.done_at) meta.push(h("span", { class: "meta" }, icon("repeat"), repeatText(r.repeat)));
@@ -713,24 +714,31 @@ async function snooze(id, patch, label) {
     upsertReminder(res.reminder);
     saveCache();
     render();
-    // The third time (and the sixth…) it was put off: maybe it's too big to start.
+    toast(`נודניק ${label}`);
+    // The third time (and the sixth…) it was put off: "לוותר, לפרק או לקבוע שעה אמיתית?"
     const n = res.reminder.postponed || 0;
-    if (n >= STUCK_AFTER && n % STUCK_AFTER === 0 && toDo(res.reminder)) {
-      toast(`נודניק ${label}. כבר ${n} פעמים… תקוע?`, { label: "לפרק לצעדים", run: () => breakIntoSteps(id) });
-    } else toast(`נודניק ${label}`);
+    if (isStuck(res.reminder) && n % STUCK_AFTER === 0) openStuck(id, { fresh: true });
   } catch (e) {
     toast(errorText(e));
   }
 }
 
 // ------------------------------------------------------------ "תקוע?"
-/** From the third time a reminder is put off, the app offers to break it into small steps. */
+/**
+ * From the third time a reminder is put off (״אחר כך״, or its time moved later), the app
+ * asks "לוותר, לפרק או לקבוע שעה אמיתית?": give it up (delete it, or hand it back), break
+ * it into small steps (Claude, one tap), or pick a time to keep (`real_time`: the count
+ * starts over). It asks by itself the third time (and the sixth…), when its notification
+ * is tapped, and on the note. Rules only: asking costs nothing.
+ */
 const STUCK_AFTER = 3;
+const STUCK_QUESTION = "לוותר, לפרק או לקבוע שעה אמיתית?";
 const isStuck = (r) => !r.done_at && (r.postponed || 0) >= STUCK_AFTER && toDo(r);
+const putOffText = (n) => `נדחה כבר ${n} פעמים`;
 
-/** One small call to Claude: the steps go into the reminder's list, and the first one comes up soon. */
+/** One small call to Claude: the steps go into the reminder's list, and the first one comes up soon. True when it worked. */
 async function breakIntoSteps(id, btn) {
-  if (S.config?.ai === false) { toast("Claude עוד לא מחובר"); return; }
+  if (S.config?.ai === false) { toast("Claude עוד לא מחובר"); return false; }
   if (btn) { btn.disabled = true; btn.replaceChildren(h("span", { class: "spinner" }), "מפרק…"); }
   try {
     const res = await api.steps(id);
@@ -745,21 +753,172 @@ async function breakIntoSteps(id, btn) {
     updateBadge();
     const when = res.next_at && new Date(res.next_at) > new Date() ? `, ואזכיר על הראשון ${formatDue(res.next_at)}` : "";
     toast(`${res.steps.length} צעדים קטנים${when}`);
+    return true;
   } catch (e) {
     toast(errorText(e));
     if (btn && D?.id === id) renderDetail();
+    return false;
   }
 }
 
+/** "לוותר": deleted (a repeating one asks: only this time, or all of them), or handed back to the partner who sent it. */
+function giveUp(r) {
+  if (isMine(r)) removeReminder(r.id);
+  else handOver(r.id, "partner");
+}
+
+/** "לקבוע שעה אמיתית": this time's time, picked to be kept. Not putting it off: the count starts over. */
+async function keepRealTime(id, iso) {
+  const r = S.reminders.find((x) => x.id === id);
+  if (!r || !iso) return;
+  const prev = { ...r };
+  Object.assign(r, { due_at: iso, next_nag_at: iso, nag_count: 0, place: null, postponed: 0 });
+  render();
+  try {
+    const res = await net.updateReminder(id, { real_time: iso });
+    upsertReminder(res.reminder);
+    saveCache();
+    render();
+    updateBadge();
+    toast(`נקבע ל${formatDue(iso)}. הפעם בלי ״אחר כך״ 💪`);
+  } catch (e) {
+    Object.assign(r, prev);
+    render();
+    toast(errorText(e));
+  }
+}
+
+/** The time a real time starts from on the wheels: the note's own time when it's ahead, else the next round hour. */
+function realTimeStart(r, now = new Date()) {
+  if (r.due_at && new Date(r.due_at) > now) return new Date(r.due_at);
+  const d = new Date(now);
+  d.setMinutes(0, 0, 0);
+  d.setHours(d.getHours() + 1);
+  return d;
+}
+/** A native date and time field over `target` (a row or a button): a tap opens the wheels; `onKeep` runs when they close. */
+function realTimeInput(r, onPick, onKeep) {
+  let picked = null;
+  return pickerInput({
+    type: "datetime-local", "aria-label": "לקבוע שעה אמיתית",
+    value: toLocalInput(realTimeStart(r)), min: toLocalInput(new Date()),
+  }, {
+    onPick: (v) => {
+      if (!v) return false;
+      picked = new Date(v).toISOString();
+      onPick?.(picked);
+    },
+    onDone: () => { if (picked) onKeep(picked); },
+  });
+}
+
+// The question in a sheet of its own: by itself the third time, and from a tapped notification.
+let SK = null; // { id, busy: "steps" | null, fresh }
+function openStuck(id, { fresh = false } = {}) {
+  const r = S.reminders.find((x) => x.id === id);
+  if (!r) { toast("התזכורת לא נמצאה"); return; }
+  if (!isStuck(r)) { openDetail(id); return; } // already answered (or done): the note itself
+  SK = { id, busy: null, fresh };
+  renderStuck();
+  openSheet($("#sheet-stuck"));
+}
+function closeStuck() {
+  closeSheet($("#sheet-stuck"));
+  SK = null;
+}
+
+function renderStuck() {
+  const d = $("#sheet-stuck");
+  if (!SK) return;
+  const r = S.reminders.find((x) => x.id === SK.id);
+  if (!r || r.done_at) { closeStuck(); return; }
+  const now = new Date();
+  const busy = Boolean(SK.busy);
+  const head = h("div", { class: "sheet-head" },
+    h("div", { class: "sheet-grabber" }),
+    h("div", { class: "sheet-bar" },
+      h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeStuck }, icon("xmark")),
+      h("h2", { id: "stuck-title" }, "תקוע?"),
+      h("span", {})));
+
+  const rc = catById(r.category_id);
+  const overdue = isOverdue(r, now);
+  const when = overdue ? `באיחור של ${formatAgo(r.due_at, now)}` : r.due_at ? formatDue(r.due_at, now) : "בלי מועד";
+  const note = h("div", { class: `hero stuck-note tone-${overdue ? "yellow" : toneOf(rc)}` },
+    rc ? h("div", { class: "hero-cat" }, catTag(rc)) : null,
+    h("div", { class: "progress-title hand" }, r.title),
+    h("div", { class: "stuck-times hand" }, putOffText(r.postponed)),
+    h("div", { class: `hero-status hand ${overdue ? "" : "ok"}` }, SK.fresh && !overdue ? `עכשיו: ${when}` : when));
+
+  const timeText = h("span", {}, formatDue(realTimeStart(r, now).toISOString(), now));
+  const choice = (iconName, color, title, sub, extra = null) => [
+    settingIcon(iconName, color),
+    h("span", { class: "row-title stuck-choice" }, h("strong", {}, title), h("span", { class: "stuck-sub" }, sub)),
+    extra,
+  ];
+  const theirs = !isMine(r);
+  const giveUpRow = h("button", {
+    class: "row stuck-row", disabled: busy,
+    onclick: () => { closeStuck(); giveUp(r); },
+  }, choice("trash", "var(--c-red)", "לוותר",
+    theirs ? `להחזיר ${toP()}`
+      : r.repeat ? "על הפעם הזו, או על כל הפעמים"
+      : "זה כבר לא חשוב: למחוק את הפתק"));
+  const stepsRow = h("button", {
+    class: "row stuck-row", disabled: busy,
+    onclick: async () => {
+      const id = r.id;
+      SK.busy = "steps";
+      renderStuck();
+      const done = await breakIntoSteps(id);
+      if (SK?.id !== id) return;
+      closeStuck();
+      if (done) openDetail(id); // the steps, in its list
+    },
+  }, choice("sparkles", "var(--c-blue)", SK.busy === "steps" ? "מפרק…" : "לפרק לצעדים",
+    "Claude יפרק לצעדים קטנים, ואזכיר על הראשון",
+    SK.busy === "steps" ? h("span", { class: "spinner" }) : null));
+  const timeRow = h("label", { class: `row stuck-row${busy ? " is-busy" : ""}` },
+    ...choice("clock", "var(--c-orange)", "לקבוע שעה אמיתית", "שעה שבאמת מתאימה, בלי עוד ״אחר כך״",
+      h("span", { class: "time-pill" }, timeText)),
+    busy ? null : realTimeInput(r, (iso) => { timeText.textContent = formatDue(iso); },
+      (iso) => { const id = r.id; closeStuck(); keepRealTime(id, iso); }));
+
+  const body = h("div", { class: "sheet-body" },
+    note,
+    h("p", { class: "stuck-question hand", id: "stuck-question" }, STUCK_QUESTION),
+    h("section", { class: "section" },
+      h("div", { class: "list", role: "group", "aria-labelledby": "stuck-question" }, giveUpRow, stepsRow, timeRow)),
+    h("button", { class: "btn btn-plain btn-block stuck-keep", disabled: busy, onclick: closeStuck },
+      SK.fresh && r.due_at ? `להשאיר ל${formatDue(r.due_at, now)}` : "לא עכשיו"));
+  fillSheet(d, `${SK.id}:${SK.busy || ""}`, head, body);
+}
+
+/** On the note: a slip with the question and its three answers. */
 function stuckCard(r) {
-  const btn = h("button", { class: "btn btn-small btn-prominent" }, icon("sparkles"), "לפרק לצעדים");
-  btn.addEventListener("click", () => breakIntoSteps(r.id, btn));
+  const steps = h("button", { class: "stuck-act steps" }, icon("sparkles"), h("span", {}, "לפרק"));
+  steps.addEventListener("click", () => breakIntoSteps(r.id, steps));
+  const giveUpBtn = h("button", {
+    class: "stuck-act give-up",
+    onclick: async () => {
+      if (isMine(r)) { deleteFromDetail(r); return; }
+      const id = r.id;
+      await saveDetail({ quiet: true });
+      handOver(id, "partner");
+    },
+  }, icon(isMine(r) ? "trash" : "handBack"), h("span", {}, "לוותר"));
+  const time = h("label", { class: "stuck-act real-time" }, icon("clock"), h("span", {}, "שעה אמיתית"),
+    realTimeInput(r, null, async (iso) => {
+      const id = r.id;
+      await saveDetail({ quiet: true }); // the note's own edits first
+      keepRealTime(id, iso);
+    }));
   return h("div", { class: "stuck-card" },
     h("div", { class: "stuck-head" },
       h("strong", { class: "hand" }, "תקוע?"),
-      h("span", { class: "stuck-count" }, `נדחה כבר ${r.postponed} פעמים`)),
-    h("p", { class: "stuck-text" }, "Claude יפרק את זה לצעדים קטנים, ואזכיר על הראשון."),
-    btn);
+      h("span", { class: "stuck-count" }, putOffText(r.postponed))),
+    h("p", { class: "stuck-text" }, STUCK_QUESTION),
+    h("div", { class: "stuck-acts" }, giveUpBtn, steps, time));
 }
 
 /** Hands a reminder over: to the partner, back to me, or to both of us. */
@@ -994,7 +1153,7 @@ function stickyNote(r, now, i) {
     icon("bell"), String(r.nag_count)) : null;
   const open = h("button", { class: "sticky-open", onclick: () => openDetail(r.id) },
     h("span", { class: "sticky-top" },
-      h("span", { class: "stamp" }, overdue ? "באיחור" : "חשוב"),
+      h("span", { class: "stamp" }, isStuck(r) ? "תקוע?" : overdue ? "באיחור" : "חשוב"),
       label ? h("span", { class: "sticky-cat" }, label) : null),
     h("span", { class: "sticky-title hand" }, r.title),
     h("span", { class: "sticky-when hand" },
@@ -4462,6 +4621,7 @@ function handleDeepLink(href = location.href) {
   history.replaceState(null, "", location.pathname);
   if (action === "done") setDone(id, true);
   else if (action === "snooze") snooze(id, { snooze_min: 10 }, "בעוד 10 דקות");
+  else if (u.searchParams.has("stuck")) openStuck(id); // put off again and again: "לוותר, לפרק או לקבוע שעה אמיתית?"
   else if (u.searchParams.has("update")) openProgress(id); // a reminder's notification: "מה התקדם?"
   else openDetail(id);
 }
@@ -4603,6 +4763,7 @@ async function boot() {
   makeSheet($("#sheet-compose"), { onRequestClose: closeCompose });
   makeSheet($("#sheet-detail"), { onRequestClose: () => saveDetail() });
   makeSheet($("#sheet-progress"), { onRequestClose: closeProgress });
+  makeSheet($("#sheet-stuck"), { onRequestClose: closeStuck });
   makeSheet($("#sheet-organize"), { onRequestClose: () => { O = null; closeSheet($("#sheet-organize")); } });
   makeSheet($("#sheet-category"));
   makeSheet($("#sheet-join"));
@@ -4667,6 +4828,6 @@ if (isDemo) {
   window.nudnikDemo = {
     S, render, showView, navigate, openDetail, openProgress, openTriage, startOrganize, openCategoryEditor,
     openPartnerSheet, openShareSheet, openKeySheet, openJoinSheet, openUsageSheet, openCompose, openSearch, askNudnik,
-    breakIntoSteps,
+    breakIntoSteps, openStuck,
   };
 }
