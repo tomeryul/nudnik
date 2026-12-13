@@ -1,7 +1,8 @@
 // HTTP API for נודניק. One edge function, many routes:
 //   GET  /config                 public: VAPID key + which features are on
 //   POST /session                create/load the account for this device key
-//   GET  /state                  categories + reminders + settings + the last morning/evening messages
+//   GET  /state                  categories + reminders + settings + the last morning/evening messages + the weekly summary
+//   GET  /weekly                 the weekly summary as it stands now (no Claude, nothing sent or kept)
 //   POST /parse                  Claude: note or pasted chat -> proposed reminders (not saved)
 //   POST /reminders              save reminders (creates categories as needed)
 //   PATCH/DELETE /reminders/:id  edit, complete, snooze, skip, delete; tick one item of its list (`check`);
@@ -37,6 +38,7 @@ import {
   STEPS_EFFORT, ASK_EFFORT,
 } from "./ai.ts";
 import { type HeadsUpItem, planHeadsUps } from "./headsup.ts";
+import { type WeekDone, type WeekOpen, weeklyMessage, weeklySummary } from "./weekly.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
 import { asRepeat, latestDue, makeRepeat, nextAfter, nextFromDone, nextLocal, type Repeat } from "./repeat.ts";
 import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
@@ -124,6 +126,7 @@ interface Settings {
   quiet: { enabled: boolean; from: string; to: string };
   summary: { enabled: boolean; at: string };
   wrap: { enabled: boolean; at: string }; // evening wrap-up: what's left of today
+  weekly: { enabled: boolean; at: string }; // Friday: what was done, what keeps being put off, what to clear
   shabbat: { enabled: boolean; city: string }; // hold notifications from candle lighting to havdalah
   heads_up: { enabled: boolean }; // early heads-ups (rules in headsup.ts)
   voice: string; // how the nags sound (VOICES): classic, gentle, friend, savta, coach
@@ -135,6 +138,7 @@ const DEFAULT_SETTINGS: Settings = {
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
   wrap: { enabled: true, at: "21:00" },
+  weekly: { enabled: true, at: "10:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
   voice: "classic",
@@ -157,6 +161,10 @@ function mergeSettings(raw: unknown): Settings {
     wrap: {
       enabled: typeof s.wrap?.enabled === "boolean" ? s.wrap.enabled : DEFAULT_SETTINGS.wrap.enabled,
       at: isHm(s.wrap?.at) ? s.wrap.at : DEFAULT_SETTINGS.wrap.at,
+    },
+    weekly: {
+      enabled: typeof s.weekly?.enabled === "boolean" ? s.weekly.enabled : DEFAULT_SETTINGS.weekly.enabled,
+      at: isHm(s.weekly?.at) ? s.weekly.at : DEFAULT_SETTINGS.weekly.at,
     },
     shabbat: {
       enabled: typeof s.shabbat?.enabled === "boolean" ? s.shabbat.enabled : DEFAULT_SETTINGS.shabbat.enabled,
@@ -496,7 +504,7 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share, pair, [place], daily] = await Promise.all([
+  const [categories, reminders, share, pair, [place], daily, weekly] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
@@ -507,6 +515,7 @@ async function routeState(sql: Sql, user: User) {
     pairInfo(sql, user),
     sql`select last_place_event from nudnik.users where id = ${user.id}`,
     dailyMessages(sql, user.id),
+    lastWeekly(sql, user.id),
   ]);
   return json({
     categories,
@@ -517,6 +526,7 @@ async function routeState(sql: Sql, user: User) {
     ...pair,
     place_event: place?.last_place_event ?? null,
     daily,
+    weekly,
     server_time: new Date().toISOString(),
   });
 }
@@ -531,6 +541,27 @@ async function dailyMessages(sql: Sql, userId: string) {
     where user_id = ${userId} and sent_at > now() - interval '36 hours'
     order by sent_at asc`;
   return rows.map((r) => ({ kind: r.kind, title: r.title, body: r.body, url: r.url, sent_at: new Date(r.sent_at).toISOString() }));
+}
+
+/**
+ * The last weekly summary, for the note on home over the weekend: from Friday until the
+ * week starts again (the app shows it on the day it came and the day after).
+ */
+async function lastWeekly(sql: Sql, userId: string) {
+  const [r] = await sql`
+    select week_of::text, title, body, url, data, sent_at from nudnik.weekly_summaries
+    where user_id = ${userId} and sent_at > now() - interval '4 days'
+    order by week_of desc limit 1`;
+  return r
+    ? { week_of: r.week_of, title: r.title, body: r.body, url: r.url, data: r.data, sent_at: new Date(r.sent_at).toISOString() }
+    : null;
+}
+
+/** The weekly summary as it stands right now, for "לראות עכשיו" in Settings. Nothing is sent or kept. */
+async function routeWeekly(sql: Sql, user: User) {
+  const summary = await weeklyFor(sql, user.id, new Date());
+  const msg = weeklyMessage(summary);
+  return json({ data: summary, title: msg?.title ?? "🗓️ סיכום השבוע", body: msg?.body ?? "", url: msg?.url ?? "./" });
 }
 
 async function routeParse(sql: Sql, req: Request, user: User) {
@@ -1492,6 +1523,7 @@ async function routeSettings(sql: Sql, req: Request, user: User) {
     quiet: { ...user.settings.quiet, ...(incoming.quiet ?? {}) },
     summary: { ...user.settings.summary, ...(incoming.summary ?? {}) },
     wrap: { ...user.settings.wrap, ...(incoming.wrap ?? {}) },
+    weekly: { ...user.settings.weekly, ...(incoming.weekly ?? {}) },
     shabbat: { ...user.settings.shabbat, ...(incoming.shabbat ?? {}) },
     heads_up: { ...user.settings.heads_up, ...(incoming.heads_up ?? {}) },
   });
@@ -2340,7 +2372,8 @@ export async function runTick(sql: Sql) {
   const headsUps = await sendHeadsUps(sql, now, rest);
   const summaries = await sendSummaries(sql, now, rest);
   const wraps = await sendWraps(sql, now, rest);
-  return { nags: due.length, pushes: sent, heads_ups: headsUps, summaries, wraps, rolled, heads_up_check: check };
+  const weeklies = await sendWeeklies(sql, now, rest);
+  return { nags: due.length, pushes: sent, heads_ups: headsUps, summaries, wraps, weeklies, rolled, heads_up_check: check };
 }
 
 // ---------------------------------------------------------------- early heads-ups
@@ -2555,6 +2588,82 @@ async function sendWraps(sql: Sql, now: Date, rest: Map<string, Date | null>) {
       tag: "wrap",
       url: "./?wrap=1",
       badge: rows.length,
+    });
+    count++;
+  }
+  return count;
+}
+
+// ---------------------------------------------------------------- the weekly summary (Fridays)
+
+/**
+ * This week for one person, by the rules in weekly.ts: what they closed (on their own
+ * notes or the partner's), what of theirs to do keeps being put off, and what of their
+ * own is maybe not needed anymore.
+ */
+async function weeklyFor(sql: Sql, userId: string, now: Date) {
+  const from = new Date(now.getTime() - 7 * 86_400_000);
+  const before = new Date(now.getTime() - 14 * 86_400_000);
+  const closedBy = sql`(done_by = ${userId} or (done_by is null and user_id = ${userId}))`;
+  const [done, [last], open] = await Promise.all([
+    sql`
+      select id, title, done_at, priority, repeat is not null as repeat from nudnik.reminders
+      where ${closedBy} and done_at > ${from} and done_at <= ${now}
+      order by done_at desc limit 300`,
+    sql`
+      select count(*)::int as n from nudnik.reminders
+      where ${closedBy} and done_at > ${before} and done_at <= ${from}`,
+    sql`
+      select id, title, due_at, created_at, updated_at, postponed, priority, repeat is not null as repeat, place,
+             user_id = ${userId} as mine, progress_at
+      from nudnik.reminders
+      where ${TO_DO_BY(sql, userId)} and done_at is null
+      order by created_at asc limit 500`,
+  ]);
+  return weeklySummary(done as unknown as WeekDone[], last.n, open as unknown as WeekOpen[], now);
+}
+
+/**
+ * Fridays at the hour in Settings (10:00 unless changed): the weekly summary, kept for the
+ * home screen and sent as one notification. Not during the quiet hours (it waits for them
+ * to end, within three hours of its time) or Shabbat mode's holidays. Also kept for someone
+ * without notifications, who sees it on home. Nothing to say, nothing sent.
+ */
+export async function sendWeeklies(sql: Sql, now: Date, rest = new Map<string, Date | null>()) {
+  const users = await sql`
+    select id, tz, settings, weekly_sent_on::text as weekly_on from nudnik.users
+    where last_seen_at > now() - interval '30 days'`;
+  let count = 0;
+  for (const u of users) {
+    const s = mergeSettings(u.settings);
+    if (!s.weekly.enabled || partsInTz(now, u.tz).weekday !== 5) continue;
+    const today = localDateStr(now, u.tz);
+    if (u.weekly_on === today) continue;
+    const mins = localMinutes(now, u.tz);
+    const at = hmToMinutes(s.weekly.at);
+    if (mins < at || mins > at + 180) continue;
+    if (restEnd(s, now, rest)) continue; // Shabbat mode: a holiday on Friday
+    if (s.quiet.enabled && quietWindowEnd(now, u.tz, s.quiet.from, s.quiet.to)) continue; // waits for the quiet hours to end
+    const claimed = await sql`
+      update nudnik.users set weekly_sent_on = ${today}
+      where id = ${u.id} and weekly_sent_on is distinct from ${today}::date returning id`;
+    if (!claimed.length) continue;
+    const summary = await weeklyFor(sql, u.id, now);
+    const msg = weeklyMessage(summary);
+    if (!msg) continue;
+    // Kept first: a push that fails still leaves the note on home.
+    await sql`
+      insert into nudnik.weekly_summaries (user_id, week_of, title, body, url, data, sent_at)
+      values (${u.id}, ${today}, ${msg.title}, ${msg.body.slice(0, 2000)}, ${msg.url}, ${sql.json(summary as any)}, ${now})
+      on conflict (user_id, week_of) do update
+      set title = excluded.title, body = excluded.body, url = excluded.url, data = excluded.data, sent_at = excluded.sent_at`;
+    await pushToUser(sql, u.id, {
+      kind: "summary",
+      title: msg.title,
+      body: msg.body,
+      tag: "weekly",
+      url: msg.url,
+      badge: await badgeCount(sql, u.id),
     });
     count++;
   }
@@ -3007,6 +3116,7 @@ export async function handle(req: Request): Promise<Response> {
     }
     if (path === "/organize" && m === "POST") return await routeOrganize(sql, user);
     if (path === "/usage" && m === "GET") return await routeUsage(sql, user);
+    if (path === "/weekly" && m === "GET") return await routeWeekly(sql, user);
     if (path === "/organize/apply" && m === "POST") return await routeOrganizeApply(sql, req, user);
     if (path === "/push/subscribe" && m === "POST") return await routeSubscribe(sql, req, user);
     if (path === "/push/unsubscribe" && m === "POST") return await routeUnsubscribe(sql, req, user);

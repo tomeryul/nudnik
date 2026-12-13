@@ -17,11 +17,12 @@ const DEFAULT_SETTINGS = {
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
   wrap: { enabled: true, at: "21:00" },
+  weekly: { enabled: true, at: "10:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
   voice: "classic",
 };
-const NESTED = ["quiet", "summary", "wrap", "shabbat", "heads_up"];
+const NESTED = ["quiet", "summary", "wrap", "weekly", "shabbat", "heads_up"];
 const NEXT_STEP = "הצעד הבא: ";
 
 // Repeating reminders, roughly: the server keeps the real rule (repeat.ts).
@@ -138,7 +139,35 @@ export class MockApi {
       categories: this.cats(), reminders: this.db.reminders, settings: this.db.settings, tz: "Asia/Jerusalem",
       me: { name: this.db.name || null }, partner: null, invite: this.db.invite || null,
       daily: this.db.daily || [], // the server's last morning/evening messages (seeded for previews)
+      weekly: this.db.weekly || null, // the last Friday summary (seeded for previews)
     });
+  }
+  /** Roughly the server's rules (weekly.ts): done this week, put off again and again, maybe not needed. */
+  async weekly() {
+    await wait(200);
+    const now = Date.now(), DAY = 864e5;
+    const days = (t) => Math.floor((now - new Date(t).getTime()) / DAY);
+    const done = this.db.reminders.filter((r) => r.done_at && days(r.done_at) < 7).sort((a, b) => new Date(b.done_at) - new Date(a.done_at));
+    const lastWeek = this.db.reminders.filter((r) => r.done_at && days(r.done_at) >= 7 && days(r.done_at) < 14).length;
+    const stale = [], postponed = [];
+    const order = { postponed: 0, overdue: 1, forgotten: 2 };
+    const byWeight = (a, b) => order[a.why] - order[b.why] || b.n - a.n;
+    for (const r of this.db.reminders.filter((x) => !x.done_at)) {
+      const late = r.due_at && new Date(r.due_at) < now ? days(r.due_at) : 0;
+      const touched = days(r.updated_at || r.created_at) < 7;
+      const candidate = r.priority !== "high" && !r.repeat;
+      if (candidate && (r.postponed || 0) >= 5) stale.push({ id: r.id, title: r.title, why: "postponed", n: r.postponed });
+      else if (candidate && !touched && late >= 14) stale.push({ id: r.id, title: r.title, why: "overdue", n: late });
+      else if (candidate && !touched && !r.due_at && !r.place && days(r.created_at) >= 21) stale.push({ id: r.id, title: r.title, why: "forgotten", n: days(r.created_at) });
+      else if ((r.postponed || 0) >= 2) postponed.push({ id: r.id, title: r.title, why: "postponed", n: r.postponed });
+      else if (late >= 3) postponed.push({ id: r.id, title: r.title, why: "overdue", n: late });
+    }
+    const data = {
+      from: new Date(now - 7 * DAY).toISOString(), to: new Date(now).toISOString(),
+      done: { count: done.length, titles: [...new Set(done.map((r) => r.title))].slice(0, 8), last_week: lastWeek },
+      postponed: postponed.sort(byWeight).slice(0, 6), stale: stale.sort(byWeight).slice(0, 6),
+    };
+    return copy({ data, title: "🗓️ סיכום השבוע", body: "", url: "./?week=1" });
   }
   async parse(text) {
     await wait(900);
