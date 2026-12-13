@@ -21,9 +21,10 @@ const DEFAULT_SETTINGS = {
   weekly: { enabled: true, at: "10:00" }, // Fridays
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
+  plan: { enabled: true, undated: true }, // the morning plan: leftovers move to today; undated: a few notes with no date too
   voice: "classic",
 };
-const NESTED = ["quiet", "summary", "wrap", "weekly", "shabbat", "heads_up"];
+const NESTED = ["quiet", "summary", "wrap", "weekly", "shabbat", "heads_up", "plan"];
 /** How the nudnik nags (the server's VOICES): a name, and one line of each to hear it. */
 const VOICES = [
   ["classic", "נודניק קלאסי", "אני לא מוותר. רק לסמן בוצע ונשתוק"],
@@ -71,6 +72,7 @@ const S = {
   placeEvent: null, // the last place automation that reached the server: { place, at }
   usage: null, // Claude tokens used (GET /usage), loaded when Settings opens
   daily: [], // the last morning and evening messages: [{ kind: "summary" | "wrap", title, body, url, sent_at }]
+  dayPlan: null, // what this morning's plan moved: { day, at, undone, moves: [{ id, title, kind, from, to }] } or null
   weekly: null, // the last Friday summary: { week_of, title, body, url, data: { done, postponed, stale }, sent_at }
 };
 const scrollPos = {};
@@ -219,6 +221,7 @@ function errorText(e) {
     name_required: "חסר שם",
     not_owner: "רק מי שכתב את הפתק יכול למחוק אותו. אפשר להחזיר אותו",
     no_partner: "נודניק לשניים לא מחובר",
+    no_plan: "אין מה לבטל. הסידור של היום כבר לא פעיל",
   })[code] || "משהו השתבש. אפשר לנסות שוב";
 }
 
@@ -227,7 +230,7 @@ function saveCache() {
   try {
     localStorage.setItem(CACHE, JSON.stringify({
       categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share,
-      me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent, daily: S.daily, weekly: S.weekly,
+      me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent, daily: S.daily, weekly: S.weekly, dayPlan: S.dayPlan,
     }));
   } catch { /* storage full or blocked */ }
 }
@@ -944,7 +947,7 @@ const looksBig = (r) => !r.done_at && !r.repeat && !(r.subtasks || []).length &&
 async function planSteps(id, btn) {
   if (S.config?.ai === false) { toast("Claude עוד לא מחובר"); return; }
   if (navigator.onLine === false) { toast("אין חיבור. Claude צריך אינטרנט כדי לפרק לצעדים"); return; }
-  if (btn) { btn.disabled = true; btn.querySelector(".plan-title")?.replaceChildren(h("span", { class: "spinner" }), "מפרק לצעדים…"); }
+  if (btn) { btn.disabled = true; btn.querySelector(".steps-title")?.replaceChildren(h("span", { class: "spinner" }), "מפרק לצעדים…"); }
   try {
     if (D?.id === id) {
       const patch = detailDirty();
@@ -964,7 +967,7 @@ async function planSteps(id, btn) {
     const first = (res.plan || []).find((x) => x.at);
     const n = res.steps.length;
     toast(first ? `${n} צעדים · הראשון ${formatDue(first.at)}` : `${n} צעדים ברשימה`,
-      prev ? { label: "ביטול", run: () => undoPlan(id, prev) } : undefined);
+      prev ? { label: "ביטול", run: () => undoSteps(id, prev) } : undefined);
   } catch (e) {
     toast(errorText(e));
     if (btn && D?.id === id) renderDetail();
@@ -979,7 +982,7 @@ function syncDetail(r) {
   renderDetail();
 }
 
-async function undoPlan(id, prev) {
+async function undoSteps(id, prev) {
   try {
     const res = await net.updateReminder(id, { subtasks: prev.subtasks, due_at: prev.due_at, progress: prev.progress, restore: true });
     upsertReminder(res.reminder);
@@ -994,10 +997,10 @@ async function undoPlan(id, prev) {
 /** The row that offers it in a note without an open list: Claude suggests steps (with times, when the note can have them). */
 function planRow(r) {
   const timed = !r.repeat && !waitsForPlace(r);
-  const btn = h("button", { class: "row plan-row", type: "button" },
-    h("span", { class: "plan-icon", "aria-hidden": "true" }, icon("sparkles")),
-    h("span", { class: "plan-text" },
-      h("span", { class: "plan-title" }, "לפרק לצעדים"),
+  const btn = h("button", { class: "row steps-row", type: "button" },
+    h("span", { class: "steps-icon", "aria-hidden": "true" }, icon("sparkles")),
+    h("span", { class: "steps-text" },
+      h("span", { class: "steps-title" }, "לפרק לצעדים"),
       h("small", {}, timed ? "Claude יציע צעדים וזמן לכל אחד" : "Claude יציע צעדים קטנים")));
   btn.addEventListener("click", () => planSteps(r.id, btn));
   return btn;
@@ -1632,30 +1635,42 @@ const dailyOpen = new Set(); // earlier messages of today unfolded on the note (
  * What נודניק sent today, word for word: the morning message and, later, the evening one,
  * on a little note at the top of home. The latest is open, an earlier one folds to a line
  * (a tap opens it). The button does what tapping the latest notification did, while there
- * is still something to plan or close.
+ * is still something to plan or close. Under the morning one, what the morning plan moved,
+ * with "ביטול"; with the morning message off, the plan gets the note on its own.
  */
 function dailyNote(now) {
-  const today = (S.daily || []).filter((d) => DAILY[d.kind] && dayDiff(new Date(d.sent_at), now) === 0)
-    .sort((a, b) => new Date(a.sent_at) - new Date(b.sent_at));
+  const plan = todaysPlan(now);
+  const today = (S.daily || []).filter((d) => DAILY[d.kind] && dayDiff(new Date(d.sent_at), now) === 0);
+  if (plan && !today.some((d) => d.kind === "summary")) {
+    today.push({ kind: "summary", title: "☀️ סידרתי לך את היום", body: "", url: null, sent_at: plan.at });
+  }
   if (!today.length) return null;
+  today.sort((a, b) => new Date(a.sent_at) - new Date(b.sent_at));
   const latest = today[today.length - 1];
   const k = DAILY[latest.kind];
   const open = latest.url?.includes(`${k.mode}=1`) ? triageItems(k.mode, now).length : 0;
   return h("section", { class: `daily tone-${latest.kind === "wrap" ? "night" : "day"}`, "aria-label": "מה נודניק שלח היום" },
-    today.map((d) => dailyMessage(d, d === latest)),
+    today.map((d) => dailyMessage(d, d === latest, d.kind === "summary" ? plan ?? planUndone(now) : null, now)),
     h("div", { class: "daily-foot" },
       open ? h("button", { class: "daily-go", onclick: () => openTriage(k.mode) },
         k.action, h("span", { class: "daily-count" }, String(open)), icon("chevron")) : h("span"),
       h("span", { class: "daily-sign hand", "aria-hidden": "true" }, "נודניק", icon("bell"))));
 }
 
-function dailyMessage(d, latest) {
+function dailyMessage(d, latest, plan, now) {
   const head = [
     h("span", { class: "daily-icon", "aria-hidden": "true" }, icon(DAILY[d.kind].icon)),
     h(latest ? "h2" : "span", { class: "daily-title hand" }, d.title.replace(/^\p{Extended_Pictographic}\uFE0F?\s*/u, "")),
     h("time", { class: "daily-time", datetime: d.sent_at }, formatTime(new Date(d.sent_at))),
   ];
-  const body = h("p", { class: "daily-body" }, d.body);
+  // The message's line about the plan ("↪️ …") gives way to the moves themselves, first,
+  // where the message told them; then the rest of the day ("ועוד…"). Once undone, a word that it was.
+  const text = plan ? d.body.split("\n").filter((l) => !l.startsWith(PLAN_MARK)).join("\n") : d.body;
+  const body = [
+    plan?.undone ? h("p", { class: "plan-undone" }, icon("handBack"), "ביטלת את הסידור של הבוקר. הכל נשאר איפה שהיה.") : null,
+    plan && !plan.undone ? planList(plan, now) : null,
+    text ? h("p", { class: "daily-body" }, text) : null,
+  ];
   if (latest) return h("article", { class: `daily-msg ${d.kind}` }, h("div", { class: "daily-head" }, head), body);
   // Folded and unfolded in place: a re-render would move the page under the finger.
   const msg = h("article", { class: `daily-msg ${d.kind}` });
@@ -1666,9 +1681,72 @@ function dailyMessage(d, latest) {
     toggle.setAttribute("aria-expanded", String(!folded));
     if (folded) dailyOpen.delete(d.sent_at); else dailyOpen.add(d.sent_at);
   };
-  msg.append(toggle, body);
+  msg.append(toggle, ...body.filter(Boolean));
   setFolded(!dailyOpen.has(d.sent_at));
   return msg;
+}
+
+// ============================================================ the morning plan ("סידור בוקר")
+// Each morning the server moves what was left undone to a time today, and gives a note or
+// two with no date a time when the day has room (dayplan.ts). The note on home lists what
+// moved, from where to when; a tap opens the note, "ביטול" puts everything back.
+const PLAN_MARK = "↪️";
+
+/** This morning's plan while it has something to show: today's, not undone. */
+function todaysPlan(now) {
+  const p = S.dayPlan;
+  if (!p || p.undone || !p.moves?.length || dayDiff(new Date(p.at), now) !== 0) return null;
+  return p;
+}
+
+/** This morning's plan, taken back with "ביטול": the note says so instead of the moves. */
+function planUndone(now) {
+  const p = S.dayPlan;
+  return p?.undone && p.moves?.length && dayDiff(new Date(p.at), now) === 0 ? p : null;
+}
+
+/** Where a moved note came from: yesterday, earlier, or no date at all. */
+function planFrom(m, now) {
+  if (!m.from) return "בלי תאריך";
+  const d = -dayDiff(new Date(m.from), now);
+  return d <= 1 ? "מאתמול" : d === 2 ? "משלשום" : `מלפני ${d} ימים`;
+}
+
+function planList(plan, now) {
+  const rows = [...plan.moves].sort((a, b) => a.to.localeCompare(b.to)).map((m) => {
+    const r = S.reminders.find((x) => x.id === m.id);
+    if (!r) return null; // deleted since
+    // Its time now: moved again by hand since, it shows where it is.
+    const at = r.due_at ? new Date(r.due_at) : null;
+    const when = !at ? "בלי מועד" : dayDiff(at, now) === 0 ? formatTime(at) : formatDue(r.due_at, now);
+    return h("button", { class: `plan-row${r.done_at ? " done" : ""}`, onclick: () => openDetail(m.id) },
+      h("span", { class: "plan-title" }, r.title),
+      h("span", { class: "plan-from" }, planFrom(m, now)),
+      h("span", { class: "plan-to" }, when));
+  }).filter(Boolean);
+  if (!rows.length) return null;
+  const label = plan.moves.some((m) => m.from) ? "הזזתי להיום" : "מצאתי להם זמן היום";
+  return h("div", { class: "plan", role: "group", "aria-label": "מה הבוקר סידר" },
+    h("div", { class: "plan-bar" },
+      h("span", { class: "plan-label" }, label),
+      h("button", { class: "plan-undo", onclick: undoPlan, "aria-label": "ביטול: להחזיר הכל כמו שהיה" }, icon("handBack"), "ביטול")),
+    rows);
+}
+
+/** "ביטול": everything the morning plan moved goes back (what was changed since stays). */
+async function undoPlan() {
+  try {
+    const res = await api.undoPlan();
+    for (const r of res.reminders || []) upsertReminder(r);
+    S.dayPlan = res.day_plan ?? (S.dayPlan && { ...S.dayPlan, undone: true });
+    saveCache();
+    render();
+    updateBadge();
+    toast(res.kept ? `חזר כמו שהיה. ${res.kept === 1 ? "פתק אחד שכבר שינית נשאר" : `${res.kept} פתקים שכבר שינית נשארו`}` : "הכל חזר כמו שהיה");
+  } catch (e) {
+    if (e?.code === "no_plan" && S.dayPlan) { S.dayPlan = { ...S.dayPlan, undone: true }; saveCache(); render(); }
+    toast(errorText(e));
+  }
 }
 
 // ============================================================ the weekly summary (Fridays)
@@ -2551,6 +2629,11 @@ function renderSettings() {
       h("div", { class: "list" },
         switchTimeRow("תוכנית בוקר", s.summary.enabled, s.summary.at, settingIcon("sun", "var(--c-yellow)"),
           (on) => changeSettings({ summary: { enabled: on } }), (val) => ({ summary: { at: val } })),
+        switchRow("לסדר לי את היום", s.plan.enabled, (on) => changeSettings({ plan: { enabled: on } }),
+          settingIcon("clock", "var(--c-teal)")),
+        s.plan.enabled
+          ? switchRow("גם פתקים בלי תאריך", s.plan.undated, (on) => changeSettings({ plan: { undated: on } }))
+          : null,
         switchTimeRow("סיכום ערב", s.wrap.enabled, s.wrap.at, settingIcon("moon", "var(--c-purple)"),
           (on) => changeSettings({ wrap: { enabled: on } }), (val) => ({ wrap: { at: val } })),
         switchTimeRow("סיכום שבועי בשישי", s.weekly?.enabled !== false, s.weekly?.at || "10:00", settingIcon("calendar", "var(--c-green)"),
@@ -2558,6 +2641,9 @@ function renderSettings() {
         h("button", { class: "row action week-now", onclick: (e) => showWeekNow(e.currentTarget) }, "לראות את סיכום השבוע עכשיו")),
       h("p", { class: "list-footer" },
         "בבוקר: מה שמחכה היום, וזמן למה שעוד בלי מועד. בערב: לסמן מה נעשה ולהעביר את השאר הלאה. ",
+        s.plan.enabled
+          ? `לסדר לי את היום: בשעת הבוקר, מה שנשאר פתוח מאתמול עובר לבד לשעה פנויה היום${s.plan.undated ? ", ועד שני פתקים בלי תאריך מקבלים זמן כשיש מקום ביום" : ""}. אפשר לבטל בפתק שבראש המסך. `
+          : "",
         "בשישי: מה נעשה השבוע, מה נדחה שוב ושוב, ומה אולי כבר אפשר למחוק.")),
 
     h("section", { class: "section" },
@@ -4937,6 +5023,7 @@ async function refresh() {
     S.invite = st.invite ?? null;
     S.placeEvent = st.place_event ?? null;
     S.daily = Array.isArray(st.daily) ? st.daily : [];
+    S.dayPlan = st.day_plan ?? null;
     S.weekly = st.weekly?.data ? st.weekly : null;
     S.loaded = true;
     saveCache();

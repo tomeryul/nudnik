@@ -29,6 +29,7 @@
 //                                {plan: true} ("לפרק לצעדים"): a big goal into steps, each with its time
 //   GET  /search?q=              every reminder whose title, notes or list has the words, done ones too (no Claude)
 //   POST /ask                    a question about the reminders ("מה יש לי מחר?"): an answer, and changes to confirm
+//   POST /plan/undo              "סידור בוקר": everything this morning's plan moved goes back to where it was
 import { unzipSync } from "npm:fflate@0.8.2";
 import { db, sameSecret, type Sql } from "./db.ts";
 import {
@@ -40,6 +41,7 @@ import {
   STEPS_EFFORT, ASK_EFFORT, planSteps, PLAN_EFFORT,
 } from "./ai.ts";
 import { type HeadsUpItem, planHeadsUps } from "./headsup.ts";
+import { type PlanItem, planDay, planLine } from "./dayplan.ts";
 import { type WeekDone, type WeekOpen, weeklyMessage, weeklySummary } from "./weekly.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
 import { asRepeat, latestDue, makeRepeat, nextAfter, nextFromDone, nextLocal, type Repeat } from "./repeat.ts";
@@ -131,6 +133,7 @@ interface Settings {
   weekly: { enabled: boolean; at: string }; // Friday: what was done, what keeps being put off, what to clear
   shabbat: { enabled: boolean; city: string }; // hold notifications from candle lighting to havdalah
   heads_up: { enabled: boolean }; // early heads-ups (rules in headsup.ts)
+  plan: { enabled: boolean; undated: boolean }; // the morning plan (dayplan.ts): leftovers move to today; undated: a few notes with no date too
   voice: string; // how the nags sound (VOICES): classic, gentle, friend, savta, coach
 }
 
@@ -143,6 +146,7 @@ const DEFAULT_SETTINGS: Settings = {
   weekly: { enabled: true, at: "10:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
+  plan: { enabled: true, undated: true },
   voice: "classic",
 };
 
@@ -174,6 +178,10 @@ function mergeSettings(raw: unknown): Settings {
     },
     heads_up: {
       enabled: typeof s.heads_up?.enabled === "boolean" ? s.heads_up.enabled : DEFAULT_SETTINGS.heads_up.enabled,
+    },
+    plan: {
+      enabled: typeof s.plan?.enabled === "boolean" ? s.plan.enabled : DEFAULT_SETTINGS.plan.enabled,
+      undated: typeof s.plan?.undated === "boolean" ? s.plan.undated : DEFAULT_SETTINGS.plan.undated,
     },
     voice: typeof s.voice === "string" && Object.hasOwn(VOICES, s.voice) ? s.voice : DEFAULT_SETTINGS.voice,
   };
@@ -506,7 +514,7 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share, pair, [place], daily, weekly] = await Promise.all([
+  const [categories, reminders, share, pair, [place], daily, weekly, dayPlan] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
@@ -518,6 +526,7 @@ async function routeState(sql: Sql, user: User) {
     sql`select last_place_event from nudnik.users where id = ${user.id}`,
     dailyMessages(sql, user.id),
     lastWeekly(sql, user.id),
+    todaysPlan(sql, user),
   ]);
   return json({
     categories,
@@ -529,6 +538,7 @@ async function routeState(sql: Sql, user: User) {
     place_event: place?.last_place_event ?? null,
     daily,
     weekly,
+    day_plan: dayPlan,
     server_time: new Date().toISOString(),
   });
 }
@@ -543,6 +553,63 @@ async function dailyMessages(sql: Sql, userId: string) {
     where user_id = ${userId} and sent_at > now() - interval '36 hours'
     order by sent_at asc`;
   return rows.map((r) => ({ kind: r.kind, title: r.title, body: r.body, url: r.url, sent_at: new Date(r.sent_at).toISOString() }));
+}
+
+/**
+ * What this morning's plan moved (dayplan.ts), for the note on home: each one's title, why
+ * it moved (left from an earlier day, a series' own time, or no date) and from when to when.
+ * Null when nothing moved today. `undone`: the user took it all back.
+ */
+async function todaysPlan(sql: Sql, user: User) {
+  const today = localDateStr(new Date(), user.tz);
+  const [p] = await sql`
+    select day::text, moves, created_at, undone_at from nudnik.day_plans
+    where user_id = ${user.id} and day = ${today}::date`;
+  const moves = Array.isArray(p?.moves) ? p.moves : [];
+  if (!moves.length) return null;
+  return {
+    day: p.day,
+    at: new Date(p.created_at).toISOString(),
+    undone: !!p.undone_at,
+    moves: moves.map((m: any) => ({ id: m.id, title: m.title, kind: m.kind, from: m.from ?? null, to: m.to })),
+  };
+}
+
+/**
+ * "ביטול" on the morning plan: everything it moved today goes back to where it was, with
+ * its notifications as they were. One that was changed since (done, or its time moved by
+ * hand) stays as it is now. Once a day: the plan doesn't run again after an undo.
+ */
+async function routePlanUndo(sql: Sql, user: User) {
+  const today = localDateStr(new Date(), user.tz);
+  const now = new Date();
+  const [p] = await sql`
+    update nudnik.day_plans set undone_at = ${now}
+    where user_id = ${user.id} and day = ${today}::date and undone_at is null
+    returning moves`;
+  if (!p) throw new HttpError(404, "no_plan");
+  const back: any[] = [];
+  for (const m of (Array.isArray(p.moves) ? p.moves : []) as any[]) {
+    const was = m.was ?? {};
+    // A nag that was already due before the plan comes at the next regular time, not this minute.
+    const [r] = await sql`
+      update nudnik.reminders set
+        due_at = ${m.from ? new Date(m.from) : null},
+        next_nag_at = case
+          when ${was.next_nag_at ?? null}::timestamptz is null then null
+          when ${was.next_nag_at ?? null}::timestamptz > ${now} then ${was.next_nag_at ?? null}::timestamptz
+          else ${now}::timestamptz + make_interval(mins => greatest(nag_every_min, 10)) end,
+        nag_count = ${Number.isInteger(was.nag_count) ? was.nag_count : 0},
+        last_nagged_at = ${was.last_nagged_at ? new Date(was.last_nagged_at) : null},
+        heads_up_state = ${was.heads_up_state ?? null},
+        heads_up_at = ${was.heads_up_at ? new Date(was.heads_up_at) : null},
+        postponed = ${Number.isInteger(was.postponed) ? was.postponed : sql`postponed`},
+        updated_at = now()
+      where id = ${m.id} and ${TO_DO_BY(sql, user.id)} and done_at is null and due_at = ${new Date(m.to)}
+      returning ${REMINDER_COLS(sql, user.id)}`;
+    if (r) back.push(r);
+  }
+  return json({ reminders: back, kept: (p.moves?.length ?? 0) - back.length, day_plan: await todaysPlan(sql, user) });
 }
 
 /**
@@ -1609,6 +1676,7 @@ async function routeSettings(sql: Sql, req: Request, user: User) {
     weekly: { ...user.settings.weekly, ...(incoming.weekly ?? {}) },
     shabbat: { ...user.settings.shabbat, ...(incoming.shabbat ?? {}) },
     heads_up: { ...user.settings.heads_up, ...(incoming.heads_up ?? {}) },
+    plan: { ...user.settings.plan, ...(incoming.plan ?? {}) },
   });
   const tz = isValidTz(b.tz) ? b.tz : user.tz;
   const name = b.name !== undefined ? personName(b.name) ?? user.name : user.name;
@@ -2383,10 +2451,15 @@ async function rollMissedRepeats(sql: Sql, now: Date) {
   return rolled;
 }
 
-export async function runTick(sql: Sql) {
-  const now = new Date();
+/** `now`: tests pass a morning; the notifications that are due are always those due by the clock. */
+export async function runTick(sql: Sql, now = new Date()) {
   const rolled = await rollMissedRepeats(sql, now);
   const rest = new Map<string, Date | null>();
+  // The morning plan, before the nags: a task it moves to later today doesn't nag now.
+  const planned = await runDayPlans(sql, now, rest).catch((e) => {
+    console.error("day plan failed:", e);
+    return -1;
+  });
   const due: any[] = await sql.begin(async (tx: any) => {
     // The quiet hours and time zone are those of whoever does it (for "both", the partner it was handed to).
     const rows = await tx`
@@ -2474,7 +2547,93 @@ export async function runTick(sql: Sql) {
   const summaries = await sendSummaries(sql, now, rest);
   const wraps = await sendWraps(sql, now, rest);
   const weeklies = await sendWeeklies(sql, now, rest);
-  return { nags: due.length, pushes: sent, heads_ups: headsUps, summaries, wraps, weeklies, rolled, heads_up_check: check };
+  return { nags: due.length, pushes: sent, heads_ups: headsUps, summaries, wraps, weeklies, rolled, planned, heads_up_check: check };
+}
+
+// ---------------------------------------------------------------- the morning plan
+
+/**
+ * "סידור בוקר": at the morning message's hour, whatever was left undone on an earlier day
+ * moves by itself to a sensible time today, and when the day has room a note or two with
+ * no date gets a time too (rules in dayplan.ts, no Claude). Once a day per person, also
+ * with the morning message or notifications off. Each move keeps what it changed, for the
+ * note on home and its "ביטול". Returns how many reminders moved.
+ */
+export async function runDayPlans(sql: Sql, now: Date, rest = new Map<string, Date | null>()) {
+  const users = await sql`
+    select u.id, u.tz, u.settings,
+      (select max(day)::text from nudnik.day_plans p where p.user_id = u.id) as last_day
+    from nudnik.users u`;
+  let moved = 0;
+  for (const u of users) {
+    const s = mergeSettings(u.settings);
+    if (!s.plan.enabled) continue;
+    const today = localDateStr(now, u.tz);
+    if (u.last_day === today) continue;
+    const mins = localMinutes(now, u.tz);
+    const at = hmToMinutes(s.summary.at);
+    if (mins < at || mins > at + 180) continue;
+    if (restEnd(s, now, rest)) continue; // Shabbat mode: it waits for a weekday morning
+    const claimed = await sql`
+      insert into nudnik.day_plans (user_id, day) values (${u.id}, ${today}::date)
+      on conflict (user_id, day) do nothing returning user_id`;
+    if (!claimed.length) continue;
+    await sql`delete from nudnik.day_plans where user_id = ${u.id} and day < ${addDays(today, -14)}::date`;
+    moved += await planFor(sql, u.id, u.tz, s, now, today);
+  }
+  return moved;
+}
+
+async function planFor(sql: Sql, userId: string, tz: string, s: Settings, now: Date, today: string) {
+  const rows = await sql`
+    select id, title, due_at, repeat, place, priority, created_at, next_nag_at, nag_count, last_nagged_at,
+           heads_up_state, heads_up_at, postponed
+    from nudnik.reminders
+    where ${TO_DO_BY(sql, userId)} and done_at is null and (due_at is null or due_at < ${endOfLocalDay(now, tz)})
+    order by due_at asc nulls last, created_at asc
+    limit 400`;
+  const items: PlanItem[] = rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    due_local: r.due_at ? localOf(r.due_at, tz) : null,
+    repeat: asRepeat(r.repeat),
+    place: r.place,
+    priority: r.priority,
+    created_at: new Date(r.created_at).toISOString(),
+  }));
+  const plan = planDay(items, localDateTimeStr(now, tz), { undated: s.plan.undated, quiet: s.quiet });
+  const moves = [];
+  for (const m of plan) {
+    const r = rows.find((x) => x.id === m.id)!;
+    const to = zonedToUtc(m.to_local, tz);
+    // A series' own time today is what it rolls to anyway: its list starts over, as then.
+    // A task left undone counts as put off ("תקוע?" after a few mornings); one with no date doesn't.
+    const [ok] = await sql`
+      update nudnik.reminders set
+        due_at = ${to}, next_nag_at = ${to}, nag_count = 0, last_nagged_at = null, updated_at = now(),
+        heads_up_state = case when heads_up_state = 'off' then 'off' end, heads_up_at = null,
+        postponed = postponed + ${m.kind === "left" ? 1 : 0},
+        subtasks = case when ${m.kind === "series"} then (
+          select coalesce(jsonb_agg(case when jsonb_typeof(x) = 'object' then x || '{"done": false}' else x end order by i), '[]')
+          from jsonb_array_elements(subtasks) with ordinality as t(x, i)) else subtasks end
+      where id = ${m.id} and done_at is null and due_at is not distinct from ${r.due_at}
+      returning id`;
+    if (!ok) continue; // changed meanwhile: left as it is
+    moves.push({
+      id: m.id, title: r.title, kind: m.kind,
+      from: r.due_at ? new Date(r.due_at).toISOString() : null, to: to.toISOString(),
+      was: {
+        next_nag_at: r.next_nag_at ? new Date(r.next_nag_at).toISOString() : null,
+        nag_count: r.nag_count, last_nagged_at: r.last_nagged_at ? new Date(r.last_nagged_at).toISOString() : null,
+        heads_up_state: r.heads_up_state, heads_up_at: r.heads_up_at ? new Date(r.heads_up_at).toISOString() : null,
+        postponed: r.postponed,
+      },
+    });
+  }
+  if (moves.length) {
+    await sql`update nudnik.day_plans set moves = ${sql.json(moves as any)} where user_id = ${userId} and day = ${today}::date`;
+  }
+  return moves.length;
 }
 
 // ---------------------------------------------------------------- early heads-ups
@@ -2640,29 +2799,48 @@ async function sendDaily(sql: Sql, userId: string, kind: "summary" | "wrap", pay
   return await pushToUser(sql, userId, payload, kind);
 }
 
-/** The morning: what's on today, and the notes with no time, to plan. Tapping opens the planning sheet. */
+/**
+ * The morning: what this morning's plan moved (dayplan.ts), what else is on today, and the
+ * notes with no time, to plan. Tapping opens the planning sheet.
+ */
 async function sendSummaries(sql: Sql, now: Date, rest: Map<string, Date | null>) {
   let count = 0;
   for (const u of await dueDaily(sql, now, rest, "summary")) {
     const endToday = endOfLocalDay(now, u.tz);
     const rows = await sql`
-      select title, due_at, place from nudnik.reminders
+      select id, title, due_at, place from nudnik.reminders
       where ${TO_DO_BY(sql, u.id)} and done_at is null and (due_at is null or due_at < ${endToday})
       order by due_at asc nulls last, priority = 'high' desc, created_at asc limit 60`;
+    const [p] = await sql`
+      select moves from nudnik.day_plans
+      where user_id = ${u.id} and day = ${localDateStr(now, u.tz)}::date and undone_at is null`;
+    const moves: any[] = Array.isArray(p?.moves) ? p.moves : [];
+    const movedIds = new Set(moves.map((m) => m.id));
     const timed = rows.filter((r) => r.due_at);
     const undated = rows.filter((r) => !r.due_at && !r.place);
     if (!timed.length && !undated.length) continue;
     const overdue = timed.filter((r) => r.due_at <= now).length;
-    const head = !timed.length
+    // The plan's line comes first (the app shows the moves themselves in its place); the
+    // rest of today is then told as "ועוד", without naming the moved ones again.
+    const moved = moves.length
+      ? planLine(moves.map((m) => ({ title: m.title, kind: m.kind, to_local: localOf(m.to, u.tz) })))
+      : "";
+    const other = moves.length ? timed.filter((r) => !movedIds.has(r.id)) : timed;
+    const late = overdue ? ` (${overdue} באיחור)` : "";
+    const head = moves.length
+      ? other.length
+        ? `${other.length === 1 ? "ועוד תזכורת אחת להיום" : `ועוד ${other.length} תזכורות להיום`}${late}: ${names(other)}`
+        : ""
+      : !timed.length
       ? "אין שום דבר מתוזמן להיום"
-      : `${timed.length === 1 ? "תזכורת אחת להיום" : `${timed.length} תזכורות להיום`}${overdue ? ` (${overdue} באיחור)` : ""}: ${names(timed)}`;
+      : `${timed.length === 1 ? "תזכורת אחת להיום" : `${timed.length} תזכורות להיום`}${late}: ${names(timed)}`;
     const plan = undated.length
-      ? `\n${undated.length === 1 ? "פתק אחד בלי מועד" : `${undated.length} פתקים בלי מועד`} (${names(undated, 2)}). לתכנן אותם להיום?`
+      ? `${undated.length === 1 ? "פתק אחד בלי מועד" : `${undated.length} פתקים בלי מועד`} (${names(undated, 2)}). לתכנן אותם להיום?`
       : "";
     await sendDaily(sql, u.id, "summary", {
       kind: "summary",
       title: "☀️ בוקר טוב",
-      body: head + plan,
+      body: [moved, head, plan].filter(Boolean).join("\n"),
       tag: "summary",
       url: undated.length ? "./?plan=1" : "./",
       badge: overdue,
@@ -3222,6 +3400,7 @@ export async function handle(req: Request): Promise<Response> {
     }
     if (path === "/search" && m === "GET") return await routeSearch(sql, req, user);
     if (path === "/ask" && m === "POST") return await routeAsk(sql, req, user);
+    if (path === "/plan/undo" && m === "POST") return await routePlanUndo(sql, user);
     if (parts[0] === "reminders" && parts.length === 2 && isUuid(parts[1])) {
       if (m === "PATCH") return await routeUpdateReminder(sql, req, user, parts[1]);
       if (m === "DELETE") return await routeDeleteReminder(sql, req, user, parts[1]);

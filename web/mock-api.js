@@ -20,9 +20,10 @@ const DEFAULT_SETTINGS = {
   weekly: { enabled: true, at: "10:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
+  plan: { enabled: true, undated: true },
   voice: "classic",
 };
-const NESTED = ["quiet", "summary", "wrap", "weekly", "shabbat", "heads_up"];
+const NESTED = ["quiet", "summary", "wrap", "weekly", "shabbat", "heads_up", "plan"];
 const NEXT_STEP = "הצעד הבא: ";
 
 // Repeating reminders, roughly: the server keeps the real rule (repeat.ts).
@@ -141,7 +142,28 @@ export class MockApi {
       me: { name: this.db.name || null }, partner: null, invite: this.db.invite || null,
       daily: this.db.daily || [], // the server's last morning/evening messages (seeded for previews)
       weekly: this.db.weekly || null, // the last Friday summary (seeded for previews)
+      day_plan: this.dayPlan(),
     });
+  }
+  /** This morning's plan (seeded for previews), as /state hands it: without what the undo keeps. */
+  dayPlan() {
+    const p = this.db.dayPlan;
+    return p ? { ...p, moves: p.moves.map(({ was, ...m }) => m) } : null;
+  }
+  async undoPlan() {
+    await wait(150);
+    const p = this.db.dayPlan;
+    if (!p || p.undone) throw Object.assign(new Error("no_plan"), { status: 404, code: "no_plan" });
+    p.undone = true;
+    const back = [];
+    for (const m of p.moves) {
+      const r = this.db.reminders.find((x) => x.id === m.id);
+      if (!r || r.done_at || r.due_at !== m.to) continue;
+      Object.assign(r, { due_at: m.from, next_nag_at: m.from, nag_count: m.was?.nag_count ?? 0 });
+      back.push(r);
+    }
+    this.save();
+    return copy({ reminders: back, kept: p.moves.length - back.length, day_plan: this.dayPlan() });
   }
   /** Roughly the server's rules (weekly.ts): done this week, put off again and again, maybe not needed. */
   async weekly() {

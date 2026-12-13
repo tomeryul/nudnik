@@ -71,6 +71,8 @@ class HttpApi {
   search(q) { return this.req(`/search?q=${encodeURIComponent(q)}`); }
   /** A question about the reminders: an answer, the reminders it's about, and changes to confirm. */
   ask(text) { return this.req("/ask", { method: "POST", body: { text } }); }
+  /** "ביטול" on the morning plan: what it moved today goes back to where it was. */
+  undoPlan() { return this.req("/plan/undo", { method: "POST", body: {} }); }
   createCategory(c) { return this.req("/categories", { method: "POST", body: c }); }
   updateCategory(id, c) { return this.req(`/categories/${id}`, { method: "PATCH", body: c }); }
   deleteCategory(id) { return this.req(`/categories/${id}`, { method: "DELETE" }); }
