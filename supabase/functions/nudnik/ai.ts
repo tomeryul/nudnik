@@ -1321,12 +1321,177 @@ export async function breakSteps(
   const seen = new Set<string>();
   const steps = (Array.isArray(raw) ? raw : [])
     .filter((s): s is string => typeof s === "string")
-    // "1. ", "2) ", "- ", "• " go; a number that belongs to the step ("10 דקות רק להתחיל") stays.
-    .map((s) => clip(s.replace(/\s+/g, " ").trim().replace(/^(?:[-–•*]\s*|\d{1,2}\s*[.)]\s*|\d{1,2}\s+[-–]\s+)/u, "").replace(/[.。]+$/u, "").trim(), 80))
+    .map(stepText)
     .filter((s) => s && !seen.has(s) && seen.add(s))
     .slice(0, 6);
   if (steps.length < 2) throw new AiError("ai_bad_output", "too few steps");
   return { steps, usage };
+}
+
+/** One step as a list item: "1. ", "2) ", "- ", "• " go; a number that belongs to the step ("10 דקות רק להתחיל") stays. */
+function stepText(s: string): string {
+  return clip(s.replace(/\s+/g, " ").trim().replace(/^(?:[-–•*]\s*|\d{1,2}\s*[.)]\s*|\d{1,2}\s+[-–]\s+)/u, "").replace(/[.。]+$/u, "").trim(), 80);
+}
+
+// ---------------------------------------------------------------- "לפרק לצעדים": a plan for a big goal
+//
+// "לסדר את הדירה", "לארגן יום הולדת לנועה": a goal too big to do in one go. On the
+// user's tap (never by itself), one small call breaks it into steps for its list, each
+// with the time to do it; the app then reminds about one step at a time. About 1,100
+// tokens in, 250 out. The times are checked in code (timeSteps): later than NOW, in
+// order, before the task's own time, and out of the quiet hours.
+
+export const PLAN_EFFORT = effortFromEnv("CLAUDE_PLAN_EFFORT", "low");
+const PLAN_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["steps"],
+  properties: {
+    steps: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text", "when"],
+        properties: {
+          text: { type: "string" },
+          when: nullable({ type: "string", description: "YYYY-MM-DDTHH:MM, local" }),
+        },
+      },
+    },
+  },
+};
+export const PLAN_SYSTEM = `You plan one big task for "נודניק" (Nudnik), a Hebrew reminders app that nags with notifications until a task is marked done. The user wrote a big or vague goal ("לסדר את הדירה", "לארגן יום הולדת לנועה") and tapped "לפרק לצעדים". Break it into concrete steps in the order to do them, and give each step the time to do it: the app reminds about one step at a time, at that step's time.
+
+# Steps
+- 3 to 7 steps, in Hebrew: as few as the task really needs.
+- Each step is one concrete action in the infinitive ("להזמין…", "לשלוח…", "לבחור…"), up to 50 characters, no period, no numbering.
+- The first step is small and easy to start: 5 to 15 minutes, nothing to prepare first.
+- Only what this task needs. Use its notes and where it stands, when given, and leave out what is already done.
+- When the task has open list items, they are its plan already: break down only the first of them.
+
+# Times
+"when" is a local time "YYYY-MM-DDTHH:MM" read from the calendar, later than NOW.
+- The first step soon: within the next few hours today, or tomorrow morning when today is almost over.
+- Then the way a person would really do it: what needs others to answer or deliver (booking a place, ordering, invitations, appointments) early; what must be fresh or last-minute (food, flowers, picking something up) close to the end. At most two steps on one day, unless the whole task is due today or tomorrow.
+- Due given: every step before it, with a little time to spare; the last one may be on its day, before its hour.
+- No Due: all done within about a week, a few days for a smaller task.
+- Waking hours, outside the quiet hours. Chores at home on weekday evenings (18:00–21:00) or weekend mornings; calls, errands and anything that needs a business open on Sunday to Thursday 09:00–17:00 or Friday morning. Friday afternoon and Saturday are the weekend in Israel.
+- Round times: :00 or :30.
+
+# Examples
+NOW: 2026-12-13 20:10, Sunday. Task "לארגן יום הולדת לנועה", Due 2026-12-24 17:00 (Thursday) →
+"לבחור מקום ולבדוק שהוא פנוי" 2026-12-13T20:30, "לשלוח הזמנות להורים בקבוצה" 2026-12-14T19:00, "להזמין עוגה" 2026-12-16T10:00, "לקנות כיבוד וקישוטים" 2026-12-21T18:30, "להכין שקיות הפתעה" 2026-12-22T19:00, "לאסוף את העוגה" 2026-12-24T12:00
+NOW: 2026-12-11 09:15, Friday. Task "לסדר את הדירה", no Due →
+"לפנות את השולחן בסלון" 2026-12-11T09:30, "לעבור על הארון בחדר השינה" 2026-12-12T10:00, "לסדר את המטבח והמקרר" 2026-12-13T19:00, "להוציא לפח ולמסירה מה שלא צריך" 2026-12-14T19:00, "לשטוף רצפות" 2026-12-15T19:00`;
+
+export interface PlanTask {
+  title: string;
+  notes: string | null;
+  progress: string | null; // where it stands
+  open_items: string[]; // its list's open items, if any
+  due_local: string | null; // its own time when still ahead, YYYY-MM-DDTHH:mm: every step comes before it
+  timed: boolean; // false: steps without times (a repeating reminder, or one that waits for a place)
+}
+export interface PlanStep {
+  text: string;
+  at_local: string | null; // when to do it, YYYY-MM-DDTHH:mm in the user's zone; null: right after the one before
+}
+
+const weekdayOfDate = (date: string) => new Date(`${date}T12:00:00Z`).getUTCDay();
+/** A local "YYYY-MM-DDTHH:mm" plus some minutes, as a wall clock (no time zone). */
+function plusMinutes(local: string, min: number): string {
+  return new Date(Date.parse(`${local}:00Z`) + min * 60_000).toISOString().slice(0, 16);
+}
+
+/**
+ * The steps' times, as the app can use them: later than NOW (by 10 minutes), in order,
+ * not after the task's own time, and out of the quiet hours. A time that breaks a rule
+ * goes (that step just follows the one before). The first step always has one: when
+ * Claude gave none that fits, in half an hour (as "תקוע?" does).
+ */
+export function timeSteps(
+  steps: { text: string; when: unknown }[],
+  nowLocal: string,
+  opts: { due_local?: string | null; quiet?: { from: string; to: string } | null; timed?: boolean } = {},
+): PlanStep[] {
+  if (opts.timed === false) return steps.map((s) => ({ text: s.text, at_local: null }));
+  const soonest = plusMinutes(nowLocal, 10);
+  const due = opts.due_local && opts.due_local > soonest ? opts.due_local : null;
+  const fits = (t: string | null) => (t && t >= soonest && (!due || t <= due) ? t : null);
+  const times = steps.map((s) => {
+    if (typeof s.when !== "string" || !LOCAL_RE.test(s.when)) return null;
+    const t = fits(s.when > (due ?? "9999") ? due : s.when);
+    return t ? fits(outOfQuiet(t, opts.quiet)) : null;
+  });
+  if (steps.length && !times[0]) {
+    // half an hour from now, on a quarter hour, out of the quiet hours (and never after its own time)
+    const half = plusMinutes(nowLocal, 30);
+    const m = Number(half.slice(14, 16));
+    const t = outOfQuiet(plusMinutes(half, (15 - (m % 15)) % 15), opts.quiet);
+    times[0] = due && t > due ? due : t;
+  }
+  let last = "";
+  return steps.map((s, i) => {
+    const t = times[i] && times[i]! >= last ? times[i] : null;
+    if (t) last = t;
+    return { text: s.text, at_local: t };
+  });
+}
+
+/** Steps with times for a big goal: 2 to 7 short lines, the first one small and soon. */
+export async function planSteps(
+  t: PlanTask,
+  now: NowInfo,
+  opts: { quiet?: { from: string; to: string } | null; effort?: Effort; system?: string; meter?: Meter } = {},
+): Promise<{ steps: PlanStep[]; usage: AiUsage | null }> {
+  let raw: unknown;
+  let usage: AiUsage | null = null;
+  const timed = t.timed !== false;
+  if (Deno.env.get("NUDNIK_FAKE_AI") === "1") {
+    const m = await fakeModule();
+    raw = m.heuristicPlan ? m.heuristicPlan(t, now.local) : [];
+  } else {
+    // The calendar reaches the task's own day (up to six weeks), or a week and a half without one.
+    const today = now.local.slice(0, 10);
+    const until = t.due_local && timed ? t.due_local.slice(0, 10) : addDays(today, 10);
+    const span = Math.min(42, Math.max(10, Math.round((Date.parse(until) - Date.parse(today)) / 864e5)));
+    const upcoming = Array.from({ length: span }, (_, i) => {
+      const date = addDays(today, i + 1);
+      return { date, weekday: weekdayOfDate(date) };
+    });
+    const due = t.due_local && timed
+      ? `Due: ${t.due_local.replace("T", " ")} (${EN_WEEKDAYS[weekdayOfDate(t.due_local.slice(0, 10))]})`
+      : "No Due";
+    const lines = [
+      timed ? describeNow({ ...now, upcoming }) : null,
+      `Task: "${t.title}"`,
+      timed ? due : null,
+      t.notes ? `Notes: ${clip(t.notes.replace(/\s+/g, " ").trim(), 300)}` : null,
+      t.progress ? `Where it stands: ${t.progress}` : null,
+      t.open_items.length ? `Open list items, in order:\n${t.open_items.slice(0, 12).map((x) => `- ${clip(x, 80)}`).join("\n")}` : null,
+      timed ? `Quiet hours (no notifications): ${opts.quiet ? `${opts.quiet.from}–${opts.quiet.to}` : "none"}` : null,
+      timed ? null : `This task has no time of its own (it repeats, or waits for a place): give "when" null for every step.`,
+    ];
+    const out = await callJson<{ steps: { text: string; when: string | null }[] }>({
+      system: opts.system ?? PLAN_SYSTEM,
+      user: lines.filter(Boolean).join("\n"),
+      schema: PLAN_SCHEMA,
+      effort: opts.effort ?? PLAN_EFFORT,
+      maxTokens: 3000,
+      meter: opts.meter,
+    });
+    raw = out.data.steps;
+    usage = out.usage;
+  }
+  const seen = new Set<string>();
+  const cleaned = (Array.isArray(raw) ? raw : [])
+    .filter((s): s is { text: string; when: unknown } => typeof s?.text === "string")
+    .map((s) => ({ text: stepText(s.text), when: s.when }))
+    .filter((s) => s.text && !seen.has(s.text) && seen.add(s.text))
+    .slice(0, 8);
+  if (cleaned.length < 2) throw new AiError("ai_bad_output", "too few steps");
+  return { steps: timeSteps(cleaned, now.local, { due_local: t.due_local, quiet: opts.quiet, timed }), usage };
 }
 
 // ---------------------------------------------------------------- asking נודניק

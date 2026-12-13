@@ -589,6 +589,73 @@ await planSwitch.evaluate((el) => el.click());
 await page.waitForTimeout(900);
 ok(await page.evaluate(() => window.nudnikDemo.S.settings.plan.enabled) === false && await undatedSwitch().count() === 0,
   "the morning plan off: its second switch hides");
+// 17. "לפרק לצעדים": a big goal is offered steps when saved; each step has its time, and the note follows them
+await fresh();
+await page.locator("#write-btn").tap();
+await page.waitForTimeout(300);
+await page.keyboard.type("לארגן יום הולדת לנועה ביום חמישי");
+await page.locator(".compose-go-btn").tap();
+await page.waitForTimeout(1600);
+await page.locator("#compose-save").tap();
+await page.waitForTimeout(700);
+const offer = page.locator("#toast button", { hasText: "לפרק לצעדים" });
+ok(await offer.count() === 1, "saving a big goal offers to break it into steps");
+await page.screenshot({ path: `${out}/plan-offer.png` });
+await offer.tap();
+await page.waitForTimeout(1700);
+const bdayOf = () => page.evaluate(() => window.nudnikDemo.S.reminders.find((r) => r.title.startsWith("לארגן יום הולדת")));
+let bday = await bdayOf();
+ok(bday.subtasks.length >= 3 && bday.subtasks.every((x) => x.at), `the steps have times: ${bday.subtasks.map((x) => x.at).join(", ")}`);
+ok(bday.due_at === bday.subtasks[0].at, "the note comes up at the first step");
+ok((await page.locator("#toast").textContent()).includes("צעדים · הראשון"), "the toast says when the first step is");
+await page.evaluate((id) => window.nudnikDemo.openDetail(id), bday.id);
+await page.waitForTimeout(600);
+ok(await page.locator("#sheet-detail .sub-when").count() === bday.subtasks.length, "each step shows its time");
+ok(await page.locator("#sheet-detail .sub-when.next").count() === 1, "the next one stands out");
+ok(await page.locator("#sheet-detail .steps-row").count() === 0, "no offer to break it down again while steps are left");
+await page.screenshot({ path: `${out}/plan-steps.png` });
+await page.locator("#sheet-detail .sub-row .check").first().evaluate((el) => el.click());
+await page.waitForTimeout(700);
+bday = await bdayOf();
+ok(bday.due_at === bday.subtasks[1].at && !bday.done_at, "a tick moves the note to the next step's time");
+ok((await page.locator("#toast").textContent()).includes("הצעד הבא"), "and the toast names it");
+ok(await page.locator("#sheet-detail .sub-row").nth(1).locator(".sub-when.next").count() === 1, "the second step is next now");
+await page.screenshot({ path: `${out}/plan-tick.png` });
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(500);
+bday = await bdayOf();
+ok(bday.due_at === bday.subtasks[1].at, "closing the note keeps the step's time (no stale time sent back)");
+// a plain note offers it in the note itself, and "ביטול" puts it back
+const milkNote = await title("לקנות חלב וביצים");
+await page.evaluate((id) => window.nudnikDemo.openDetail(id), milkNote.id);
+await page.waitForTimeout(500);
+ok(await page.locator("#sheet-detail .steps-row").count() === 1, "a note without a list has a 'לפרק לצעדים' row");
+await page.screenshot({ path: `${out}/plan-row.png` });
+await page.locator("#sheet-detail .steps-row").evaluate((el) => el.click());
+await page.waitForTimeout(1700);
+let m2 = await title("לקנות חלב וביצים");
+ok(m2.subtasks.length >= 3 && m2.due_at === m2.subtasks[0].at, "planned from the note: steps, and the first one's time");
+ok(await page.locator("#sheet-detail .sub-row").count() === m2.subtasks.length
+  && await page.locator("#sheet-detail .sub-when").count() === m2.subtasks.filter((x) => x.at).length, "the open note shows the steps right away");
+ok(m2.subtasks.every((x) => !x.at || x.at <= milkNote.due_at), "no step after the note's own time");
+const undo = page.locator("#sheet-detail #toast button", { hasText: "ביטול" });
+ok(await undo.isVisible(), "the undo shows over the open note");
+await page.screenshot({ path: `${out}/plan-undo.png` });
+await undo.tap(); // a real tap: it must be on top, not under the sheet
+await page.waitForTimeout(700);
+m2 = await title("לקנות חלב וביצים");
+ok(m2.subtasks.length === 0 && m2.due_at === milkNote.due_at && (m2.progress ?? null) === (milkNote.progress ?? null), "ביטול: the note is back as it was");
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(400);
+// a small note is not offered it when saved
+await page.locator("#write-btn").tap();
+await page.waitForTimeout(300);
+await page.keyboard.type("לקנות סוללות מחר ב-10");
+await page.locator(".compose-go-btn").tap();
+await page.waitForTimeout(1600);
+await page.locator("#compose-save").tap();
+await page.waitForTimeout(700);
+ok(await page.locator("#toast button").count() === 0, "a small note: just saved, no offer");
 
 // 17. mail and calendar: connect the calendar (its events become notes marked "מהיומן"), make the Gmail script
 await fresh();

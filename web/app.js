@@ -936,6 +936,86 @@ function stuckCard(r) {
     h("div", { class: "stuck-acts" }, giveUpBtn, steps, time));
 }
 
+// ------------------------------------------------------------ "לפרק לצעדים"
+/**
+ * A big or vague goal, worth breaking into steps: "לסדר את הדירה", "לארגן יום הולדת",
+ * "לתכנן טיול לצפון". Rough words only: they decide when the app offers it after saving
+ * a note, never call Claude by themselves.
+ */
+const BIG_GOAL = new RegExp([
+  "(?:^|\\s)ו?ל(?:ארגן|תכנן|שפץ|התארגן ל|סדר את ה|פנות את ה|מיין את ה)",
+  "(?:^|\\s)ו?לנקות את ה(?:בית|דירה|מחסן|חצר|מרפסת|ארונות)",
+  "מעבר דירה|לעבור דירה|יום הולדת|יומולדת|חתונה|ב[רת] ?מצו?וה|מסיבה|אירוע|טיול|חופשה|שיפוץ|פרויקט|ניקיון ל?פסח|עבודת (?:גמר|סמינר)|מצגת",
+].join("|"));
+const looksBig = (r) => !r.done_at && !r.repeat && !(r.subtasks || []).length && BIG_GOAL.test(r.title || "");
+
+/**
+ * One small call to Claude: the note's goal becomes steps in its list, each with the time
+ * to do it, and the note comes up at the first one. What was typed in the open note is
+ * saved first, so Claude reads it. "ביטול" puts back the list, the time and where it stood.
+ */
+async function planSteps(id, btn) {
+  if (S.config?.ai === false) { toast("Claude עוד לא מחובר"); return; }
+  if (navigator.onLine === false) { toast("אין חיבור. Claude צריך אינטרנט כדי לפרק לצעדים"); return; }
+  if (btn) { btn.disabled = true; btn.querySelector(".steps-title")?.replaceChildren(h("span", { class: "spinner" }), "מפרק לצעדים…"); }
+  try {
+    if (D?.id === id) {
+      const patch = detailDirty();
+      if (Object.keys(patch).length) {
+        const saved = await net.updateReminder(id, patch);
+        upsertReminder(saved.reminder);
+      }
+    }
+    const r0 = S.reminders.find((x) => x.id === id);
+    const prev = r0 && { subtasks: (r0.subtasks || []).map((x) => ({ ...x })), due_at: r0.due_at || null, progress: r0.progress ?? null };
+    const res = await api.steps(id, { plan: true });
+    upsertReminder(res.reminder);
+    saveCache();
+    if (D?.id === id) syncDetail(res.reminder);
+    render();
+    updateBadge();
+    const first = (res.plan || []).find((x) => x.at);
+    const n = res.steps.length;
+    toast(first ? `${n} צעדים · הראשון ${formatDue(first.at)}` : `${n} צעדים ברשימה`,
+      prev ? { label: "ביטול", run: () => undoSteps(id, prev) } : undefined);
+  } catch (e) {
+    toast(errorText(e));
+    if (btn && D?.id === id) renderDetail();
+  }
+}
+
+/** The open note takes the server's list and time (after a plan, a tick or an undo), keeping the rest of its edits. */
+function syncDetail(r) {
+  if (!D || D.id !== r.id) return;
+  D.subtasks = (r.subtasks || []).map((x) => ({ ...x }));
+  D.due_at = r.due_at;
+  renderDetail();
+}
+
+async function undoSteps(id, prev) {
+  try {
+    const res = await net.updateReminder(id, { subtasks: prev.subtasks, due_at: prev.due_at, progress: prev.progress, restore: true });
+    upsertReminder(res.reminder);
+    saveCache();
+    if (D?.id === id) syncDetail(res.reminder);
+    render();
+    updateBadge();
+    toast("הפתק חזר כמו שהיה");
+  } catch (e) { toast(errorText(e)); }
+}
+
+/** The row that offers it in a note without an open list: Claude suggests steps (with times, when the note can have them). */
+function planRow(r) {
+  const timed = !r.repeat && !waitsForPlace(r);
+  const btn = h("button", { class: "row steps-row", type: "button" },
+    h("span", { class: "steps-icon", "aria-hidden": "true" }, icon("sparkles")),
+    h("span", { class: "steps-text" },
+      h("span", { class: "steps-title" }, "לפרק לצעדים"),
+      h("small", {}, timed ? "Claude יציע צעדים וזמן לכל אחד" : "Claude יציע צעדים קטנים")));
+  btn.addEventListener("click", () => planSteps(r.id, btn));
+  return btn;
+}
+
 /** Hands a reminder over: to the partner, back to me, or to both of us. */
 async function handOver(id, who, rowEl) {
   const r = S.reminders.find((x) => x.id === id);
@@ -3092,6 +3172,7 @@ async function submitCompose() {
     if (!(await askDeletes(actions)) || C?.phase !== "review") return;
     C.phase = "saving";
     renderCompose();
+    let createdId = null;
     try {
       const parts = [];
       if (actions.length) {
@@ -3104,6 +3185,7 @@ async function submitCompose() {
       if (items.length) {
         const res = await net.createReminders(items);
         res.reminders.forEach(upsertReminder);
+        createdId = res.reminders.length === 1 ? res.reminders[0].id : null;
         S.categories = res.categories;
         const first = res.reminders[0];
         const handed = res.reminders.filter((r) => r.who !== "me").length;
@@ -3113,12 +3195,15 @@ async function submitCompose() {
       }
       saveCache();
       const msg = parts.join(" · ") || "נשמר";
+      // One big goal ("לארגן יום הולדת"): offer to break it into steps. Claude only on the tap.
+      const made = parts.length === 1 && items.length === 1 ? S.reminders.find((r) => r.id === createdId) : null;
+      const offer = made && (made.who || "me") === "me" && !waitsForPlace(made) && S.config?.ai !== false && looksBig(made);
       C = null;
       keepDraft(); // saved: no draft left
       closeSheet($("#sheet-compose"));
       render();
       updateBadge();
-      toast(msg);
+      toast(msg, offer ? { label: "לפרק לצעדים", run: () => planSteps(made.id) } : undefined);
     } catch (e) {
       C.phase = "review";
       renderCompose();
@@ -3529,8 +3614,8 @@ const newSubId = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
 
 /** Whether the note's list changed other than ticks: an item added, removed, reworded or moved. */
 function listEdited(r) {
-  const a = (r.subtasks || []).map((x) => `${x.id}\u0001${x.text}`);
-  const b = D.subtasks.filter((x) => x.text.trim()).map((x) => `${x.id}\u0001${x.text.trim()}`);
+  const a = (r.subtasks || []).map((x) => `${x.id}\u0001${x.text}\u0001${x.at || ""}`);
+  const b = D.subtasks.filter((x) => x.text.trim()).map((x) => `${x.id}\u0001${x.text.trim()}\u0001${x.at || ""}`);
   return a.join("\u0002") !== b.join("\u0002");
 }
 
@@ -3548,7 +3633,7 @@ function subtaskRow(r, item) {
     { oneLine: true });
   text.addEventListener("input", () => { item.text = text.value; });
   const x = h("button", { class: "sub-x", "aria-label": `להסיר מהרשימה: ${item.text}` }, icon("xmark"));
-  const row = h("div", { class: "row sub-row" }, check, text, x);
+  const row = h("div", { class: "row sub-row" }, check, item.at ? h("div", { class: "sub-body" }, text, stepWhen(item)) : text, x);
   check.addEventListener("click", () => tickSubtask(r.id, item, row));
   x.addEventListener("click", () => {
     if (!D) return;
@@ -3557,6 +3642,20 @@ function subtaskRow(r, item) {
     syncListHead();
   });
   return row;
+}
+
+/** A step's time ("לפרק לצעדים"), under its text: a tap changes it. The note comes up then, once the steps before it are ticked. */
+function stepWhen(item) {
+  const label = h("span", {}, formatDue(item.at));
+  const input = pickerInput({ type: "datetime-local", "aria-label": `מתי: ${item.text}`, value: toLocalInput(new Date(item.at)) }, {
+    onPick: (v) => {
+      if (!v) return false;
+      item.at = new Date(v).toISOString();
+      label.textContent = formatDue(item.at);
+    },
+  });
+  const next = D?.subtasks.find((x) => !x.done) === item;
+  return h("span", { class: `sub-when${next ? " next" : ""}` }, icon("clock"), label, input);
 }
 
 function subtasksSection(r, lead = []) {
@@ -3581,6 +3680,8 @@ function subtasksSection(r, lead = []) {
   add.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); addIt(); } });
   add.addEventListener("blur", addIt);
   list.append(addRow);
+  // A note with nothing left on its list can be broken into steps (a stuck one has its own card).
+  if (!r.done_at && !D.subtasks.some((x) => !x.done) && !isStuck(r) && S.config?.ai !== false) list.append(planRow(r));
   return h("section", { class: "section sub-section" }, h("h3", { class: "list-header", id: "sub-head" }, listHeadText()), list);
 }
 
@@ -3596,12 +3697,23 @@ async function tickSubtask(id, item, row) {
   if (listEdited(r)) patch.subtasks = D.subtasks.filter((x) => x.text.trim()).map((x) => ({ ...x, text: x.text.trim() }));
   const wasDone = Boolean(r.done_at);
   const prev = r.subtasks;
+  const dueBefore = r.due_at;
   r.subtasks = D.subtasks.map((x) => ({ ...x }));
   try {
     const res = await net.updateReminder(id, patch);
     upsertReminder(res.reminder);
     if (res.next) upsertReminder(res.next);
     saveCache();
+    // A planned list: the note moved on to the next step's time.
+    const moved = !res.reminder.done_at && res.reminder.due_at && res.reminder.due_at !== dueBefore &&
+      new Date(res.reminder.due_at).getTime() !== new Date(dueBefore || 0).getTime();
+    if (moved && D?.id === id) {
+      D.due_at = res.reminder.due_at;
+      renderDetail();
+      render();
+      const step = (res.reminder.subtasks || []).find((x) => !x.done);
+      if (item.done && step) toast(`הצעד הבא: ${step.text} · ${formatDue(res.reminder.due_at)}`);
+    }
     if (res.reminder.done_at && !wasDone) {
       if (D?.id === id) await saveDetail({ quiet: true }); // the rest of the note's edits, and it closes
       render();
@@ -4779,7 +4891,7 @@ const USAGE_KINDS = {
     count: (n) => (n === 1 ? "בדיקה יומית אחת" : `${numFmt.format(n)} בדיקות יומיות`),
   },
   progress: { label: "״מה התקדם?״", icon: "send", color: "var(--c-purple)", count: (n) => (n === 1 ? "עדכון אחד" : `${numFmt.format(n)} עדכונים`) },
-  steps: { label: "״תקוע?״ (צעדים קטנים)", icon: "list", color: "var(--c-red)", count: (n) => (n === 1 ? "פתק אחד" : `${numFmt.format(n)} פתקים`) },
+  steps: { label: "פירוק לצעדים", icon: "list", color: "var(--c-red)", count: (n) => (n === 1 ? "פתק אחד" : `${numFmt.format(n)} פתקים`) },
   ask: { label: "שאלות לנודניק", icon: "search", color: "var(--c-indigo)", count: (n) => (n === 1 ? "שאלה אחת" : `${numFmt.format(n)} שאלות`) },
   check: { label: "בדיקות של ההוראות", icon: "gear", color: "var(--c-gray)", count: (n) => (n === 1 ? "בדיקה אחת" : `${numFmt.format(n)} בדיקות`) },
 };
@@ -5409,6 +5521,6 @@ if (isDemo) {
   window.nudnikDemo = {
     S, render, showView, navigate, openDetail, openProgress, openTriage, startOrganize, openCategoryEditor,
     openPartnerSheet, openShareSheet, openKeySheet, openJoinSheet, openUsageSheet, openCompose, openSearch, askNudnik,
-    breakIntoSteps, openStuck, openWeek, showWeekNow, openIntakeSheet, gmailScript, api,
+    breakIntoSteps, planSteps, openStuck, openWeek, showWeekNow, openIntakeSheet, gmailScript, api,
   };
 }

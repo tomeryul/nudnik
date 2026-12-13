@@ -62,8 +62,11 @@ class HttpApi {
   deleteReminder(id, following = false) { return this.req(`/reminders/${id}${following ? "?following=1" : ""}`, { method: "DELETE" }); }
   /** "מה התקדם?": Claude marks it done, or notes where it stands and when to remind next. */
   progress(id, text) { return this.req(`/reminders/${id}/progress`, { method: "POST", body: { text } }); }
-  /** "תקוע?": Claude breaks a reminder put off again and again into small steps for its list. */
-  steps(id) { return this.req(`/reminders/${id}/steps`, { method: "POST", body: {} }); }
+  /**
+   * "תקוע?": Claude breaks a reminder put off again and again into small steps for its list.
+   * `{ plan: true }` ("לפרק לצעדים"): a big goal into steps, each with its time.
+   */
+  steps(id, body = {}) { return this.req(`/reminders/${id}/steps`, { method: "POST", body }); }
   /** Every reminder with these words, done ones from long ago too. No Claude. */
   search(q) { return this.req(`/search?q=${encodeURIComponent(q)}`); }
   /** A question about the reminders: an answer, the reminders it's about, and changes to confirm. */
