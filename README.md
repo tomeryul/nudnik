@@ -53,7 +53,7 @@ web/                      האפליקציה (HTML/CSS/JS בלי build)
   mock-api.js             מצב הדגמה מקומי (?demo); בהדגמה window.nudnikDemo פותח כל מסך וגיליון (לצילומים ולבדיקות)
   parse-heuristic.js      פענוח בסיסי בלי Claude (למצב הדגמה ולפיתוח)
 supabase/
-  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם (הוסרה), 0008 ספירת טוקנים, 0009 מה התקדם, 0010 תקציב שיחות (הוסר), 0011 הודעות בוקר וערב, 0012 רשימות, 0013 הסרת טלגרם, 0014 תקוע וחיפוש, 0016 סידור בוקר
+  migrations/             0001 סכימה, 0002 cron, 0003 קיצורי דרך, 0004 תזכורת מוקדמת, 0006 נודניק לשניים, 0007 הסלמה לטלגרם (הוסרה), 0008 ספירת טוקנים, 0009 מה התקדם, 0010 תקציב שיחות (הוסר), 0011 הודעות בוקר וערב, 0012 רשימות, 0013 הסרת טלגרם, 0014 תקוע וחיפוש, 0015 סיכום שבועי, 0016 סידור בוקר
   functions/nudnik/       Edge Function: app.ts (נתיבים), ai.ts (Claude), push.ts, time.ts, db.ts, dayplan.ts (סידור בוקר)
 dev/                      שרת פיתוח מקומי (Deno + Postgres); ui-check.mjs מקיש באפליקציה כמו באייפון (Playwright, מצב הדגמה);
                           offline-check.mjs בודק עבודה בלי חיבור מול השרת המקומי
@@ -277,6 +277,14 @@ tools/make-icons.mjs      יצירת האייקונים
   פעם ביום לאדם (`nudnik.day_plans`, שורה ליום, עם מה שזז ומה היה לפני). הודעת הבוקר פותחת בשורה `↪️` עם מה שזז,
   `day_plan` ב-`/state` מחזיר את ההזזות לפתק בעמוד הראשי (שם הן מחליפות את השורה), ו-`POST /plan/undo` מחזיר הכל כמו שהיה
   (חוץ ממה ששונה מאז), וההצקה הבאה לא מגיעה באותה דקה. אחרי ביטול הסידור לא רץ שוב באותו יום.
+- **סיכום שבועי בשישי** (`settings.weekly`, ברירת מחדל 10:00): מה נעשה השבוע, מה נדחה שוב ושוב ומה אולי כבר לא צריך.
+  כללים בקוד ב-`weekly.ts`, בלי Claude: השבוע הוא 7 הימים עד הרגע הזה; "נדחה שוב ושוב" = נדחה פעמיים ומעלה (`postponed`) או באיחור
+  של 3 ימים ומעלה; "אולי למחוק" = רק פתקים שלי, לא חשובים ולא חוזרים, שנדחו 5 פעמים, או באיחור של שבועיים בלי שנגעו בהם,
+  או 3 שבועות בלי תאריך (ולא נגעו בהם שבועיים). פתק שעבדו עליו השבוע לא מוצע למחיקה. שעות השקט מעכבות אותו עד שנגמרות
+  (עד 3 שעות אחרי השעה שלו), חג במצב שבת מדלג. נשמר ב-`nudnik.weekly_summaries` (עם הפתקים, גם בלי התראות בטלפון),
+  `weekly` ב-`/state` מחזיר את האחרון, והבית מראה פתק ירוק ביום שנשלח וביום שאחריו (✕ מסתיר אותו בטלפון הזה). ההתראה
+  והכפתור פותחים את `?week=1`: למחוק / בוצע / להשאיר, ולמה שנדחה: בוצע / לפרק לצעדים / מחר. `GET /weekly` מחשב אותו עכשיו
+  (בהגדרות: "לראות את סיכום השבוע עכשיו"), בלי לשלוח ובלי לשמור.
 
 ## גיבוי הקוד האישי
 
@@ -305,7 +313,7 @@ createdb nudnik_dev && psql nudnik_dev -f supabase/migrations/0001_nudnik_schema
   -f supabase/migrations/0008_nudnik_ai_usage.sql -f supabase/migrations/0009_nudnik_progress.sql \
   -f supabase/migrations/0010_nudnik_call_budget.sql -f supabase/migrations/0011_nudnik_daily_messages.sql \
   -f supabase/migrations/0012_nudnik_subtasks.sql -f supabase/migrations/0013_nudnik_no_telegram.sql \
-  -f supabase/migrations/0014_nudnik_stuck_ask.sql
+  -f supabase/migrations/0014_nudnik_stuck_ask.sql -f supabase/migrations/0015_nudnik_weekly.sql
 ./dev/run.sh            # http://127.0.0.1:8787 ; בלי ANTHROPIC_API_KEY משתמש בפענוח הבסיסי
 ./dev/test.sh          # כל הבדיקות, מול שרת מקומי (./dev/test.sh repeat_test לבדיקה אחת)
 deno check tests/*.ts   # בדיקת טיפוסים

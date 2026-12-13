@@ -126,6 +126,24 @@ await api(`/reminders/${rid}`, "PATCH", { done: true });
 await tick();
 check(received.length === 2, "done reminder is never sent again");
 
+// Put off three times: the notification asks "לוותר, לפרק או לקבוע שעה אמיתית?", and a tap opens the question.
+const stuck = (await api("/reminders", "POST", {
+  items: [{ title: "לסדר את המחסן", due_at: new Date(Date.now() + 3600_000).toISOString() }],
+})).reminders[0].id;
+for (const h of [2, 3, 4]) await api(`/reminders/${stuck}`, "PATCH", { due_at: new Date(Date.now() + h * 3600_000).toISOString() });
+await sql`update nudnik.reminders set next_nag_at = now() - interval '1 second' where id = ${stuck}`;
+await tick();
+const p3 = received[2] ? await decrypt(received[2].body) : {};
+check(p3.body === "⏰ הגיע הזמן!\n🤔 נדחה כבר 3 פעמים. לוותר, לפרק או לקבוע שעה אמיתית?", "a note put off three times asks what to do");
+check(p3.url === `./?r=${stuck}&stuck=1`, "and its tap opens the question");
+// A real time picked: the count starts over, and the notification is the usual one again.
+await api(`/reminders/${stuck}`, "PATCH", { real_time: new Date(Date.now() + 3600_000).toISOString() });
+await sql`update nudnik.reminders set next_nag_at = now() - interval '1 second' where id = ${stuck}`;
+await tick();
+const p4 = received[3] ? await decrypt(received[3].body) : {};
+check(p4.body === "⏰ הגיע הזמן!" && p4.url === `./?r=${stuck}&update=1`, "after a real time: the usual notification");
+await api(`/reminders/${stuck}`, "DELETE");
+
 // Bad secret is rejected.
 const bad = await fetch(API + "/tick", { method: "POST", headers: { "x-cron-secret": "x".repeat(64) } });
 await bad.body?.cancel();

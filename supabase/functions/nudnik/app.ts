@@ -1,10 +1,12 @@
 // HTTP API for נודניק. One edge function, many routes:
 //   GET  /config                 public: VAPID key + which features are on
 //   POST /session                create/load the account for this device key
-//   GET  /state                  categories + reminders + settings + the last morning/evening messages
+//   GET  /state                  categories + reminders + settings + the last morning/evening messages + the weekly summary
+//   GET  /weekly                 the weekly summary as it stands now (no Claude, nothing sent or kept)
 //   POST /parse                  Claude: note or pasted chat -> proposed reminders (not saved)
 //   POST /reminders              save reminders (creates categories as needed)
 //   PATCH/DELETE /reminders/:id  edit, complete, snooze, skip, delete; tick one item of its list (`check`);
+//                                `real_time`: "תקוע?" → a time to keep (starts the count of put-offs over);
 //                                DELETE ?following=1: a repeating one from this time on
 //   POST /reminders/:id/progress Claude: "how is it going" in the user's words -> done, or where it stands + next reminder
 //   POST/PATCH/DELETE /categories[/:id]
@@ -39,6 +41,7 @@ import {
 } from "./ai.ts";
 import { type HeadsUpItem, planHeadsUps } from "./headsup.ts";
 import { type PlanItem, planDay, planLine } from "./dayplan.ts";
+import { type WeekDone, type WeekOpen, weeklyMessage, weeklySummary } from "./weekly.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
 import { asRepeat, latestDue, makeRepeat, nextAfter, nextFromDone, nextLocal, type Repeat } from "./repeat.ts";
 import { isAllowedPushEndpoint, type PushPayload, pushToUser, resetPushCache, vapidPublicKey } from "./push.ts";
@@ -126,6 +129,7 @@ interface Settings {
   quiet: { enabled: boolean; from: string; to: string };
   summary: { enabled: boolean; at: string };
   wrap: { enabled: boolean; at: string }; // evening wrap-up: what's left of today
+  weekly: { enabled: boolean; at: string }; // Friday: what was done, what keeps being put off, what to clear
   shabbat: { enabled: boolean; city: string }; // hold notifications from candle lighting to havdalah
   heads_up: { enabled: boolean }; // early heads-ups (rules in headsup.ts)
   plan: { enabled: boolean; undated: boolean }; // the morning plan (dayplan.ts): leftovers move to today; undated: a few notes with no date too
@@ -138,6 +142,7 @@ const DEFAULT_SETTINGS: Settings = {
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
   wrap: { enabled: true, at: "21:00" },
+  weekly: { enabled: true, at: "10:00" },
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
   plan: { enabled: true, undated: true },
@@ -161,6 +166,10 @@ function mergeSettings(raw: unknown): Settings {
     wrap: {
       enabled: typeof s.wrap?.enabled === "boolean" ? s.wrap.enabled : DEFAULT_SETTINGS.wrap.enabled,
       at: isHm(s.wrap?.at) ? s.wrap.at : DEFAULT_SETTINGS.wrap.at,
+    },
+    weekly: {
+      enabled: typeof s.weekly?.enabled === "boolean" ? s.weekly.enabled : DEFAULT_SETTINGS.weekly.enabled,
+      at: isHm(s.weekly?.at) ? s.weekly.at : DEFAULT_SETTINGS.weekly.at,
     },
     shabbat: {
       enabled: typeof s.shabbat?.enabled === "boolean" ? s.shabbat.enabled : DEFAULT_SETTINGS.shabbat.enabled,
@@ -504,7 +513,7 @@ async function routeSession(sql: Sql, req: Request) {
 }
 
 async function routeState(sql: Sql, user: User) {
-  const [categories, reminders, share, pair, [place], daily, dayPlan] = await Promise.all([
+  const [categories, reminders, share, pair, [place], daily, weekly, dayPlan] = await Promise.all([
     userCategories(sql, user.id),
     sql`
       select ${REMINDER_COLS(sql, user.id)} from nudnik.reminders
@@ -515,6 +524,7 @@ async function routeState(sql: Sql, user: User) {
     pairInfo(sql, user),
     sql`select last_place_event from nudnik.users where id = ${user.id}`,
     dailyMessages(sql, user.id),
+    lastWeekly(sql, user.id),
     todaysPlan(sql, user),
   ]);
   return json({
@@ -526,6 +536,7 @@ async function routeState(sql: Sql, user: User) {
     ...pair,
     place_event: place?.last_place_event ?? null,
     daily,
+    weekly,
     day_plan: dayPlan,
     server_time: new Date().toISOString(),
   });
@@ -598,6 +609,27 @@ async function routePlanUndo(sql: Sql, user: User) {
     if (r) back.push(r);
   }
   return json({ reminders: back, kept: (p.moves?.length ?? 0) - back.length, day_plan: await todaysPlan(sql, user) });
+}
+
+/**
+ * The last weekly summary, for the note on home over the weekend: from Friday until the
+ * week starts again (the app shows it on the day it came and the day after).
+ */
+async function lastWeekly(sql: Sql, userId: string) {
+  const [r] = await sql`
+    select week_of::text, title, body, url, data, sent_at from nudnik.weekly_summaries
+    where user_id = ${userId} and sent_at > now() - interval '4 days'
+    order by week_of desc limit 1`;
+  return r
+    ? { week_of: r.week_of, title: r.title, body: r.body, url: r.url, data: r.data, sent_at: new Date(r.sent_at).toISOString() }
+    : null;
+}
+
+/** The weekly summary as it stands right now, for "לראות עכשיו" in Settings. Nothing is sent or kept. */
+async function routeWeekly(sql: Sql, user: User) {
+  const summary = await weeklyFor(sql, user.id, new Date());
+  const msg = weeklyMessage(summary);
+  return json({ data: summary, title: msg?.title ?? "🗓️ סיכום השבוע", body: msg?.body ?? "", url: msg?.url ?? "./" });
 }
 
 async function routeParse(sql: Sql, req: Request, user: User) {
@@ -970,6 +1002,20 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       });
     }
   }
+  // "תקוע?" → "לקבוע שעה אמיתית": a time picked by hand after putting it off again and again,
+  // one to keep. It is this time's time, earlier or later than the last one (a repeating
+  // reminder keeps its series' days and hour), its notifications start over from it, and
+  // the count of times it was put off starts over too: picking it is not putting it off.
+  let realTime = false;
+  if (b.real_time !== undefined && !cur.done_at && b.due_at === undefined && b.skip !== true) {
+    const at = isoOrNull(b.real_time, "real_time");
+    if (at) {
+      Object.assign(set, {
+        due_at: at, next_nag_at: at, nag_count: 0, last_nagged_at: null, place: null, place_fired_at: null, postponed: 0,
+      });
+      realTime = true;
+    }
+  }
   const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
   if (b.heads_up !== undefined) {
     // The user picks how early, removes it (then the rules leave this reminder
@@ -1048,7 +1094,7 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       }
     }
   }
-  if (movedLater && putOff && !cur.done_at && set.done_at === undefined) set.postponed = (cur.postponed ?? 0) + 1;
+  if (movedLater && putOff && !realTime && !cur.done_at && set.done_at === undefined) set.postponed = (cur.postponed ?? 0) + 1;
   // Handing it over (or back): the new doer starts from the first notification.
   let handedTo: string | null = null;
   if (isAssignee(b.who)) {
@@ -1199,11 +1245,17 @@ async function progressUpdate(sql: Sql, user: User, id: string, text: string) {
 // ---------------------------------------------------------------- "תקוע?"
 //
 // A reminder put off STUCK_AFTER times or more (״אחר כך״, or its time moved later)
-// shows "תקוע?" in the app. One tap, and only then, Claude breaks it into small steps
-// for its list: the notifications say which step is next, and the first one comes up
-// in half an hour. Breaking it down starts the count over.
+// asks what to do with it: "לוותר, לפרק או לקבוע שעה אמיתית?" (its notifications ask
+// too, and a tap opens the question in the app). Giving up deletes it; a real time
+// (`real_time` in updateReminder) starts the count over. Breaking it down: one tap, and
+// only then, Claude breaks it into small steps for its list; the notifications say which
+// step is next, and the first one comes up in half an hour. That starts the count over too.
 
 export const STUCK_AFTER = 3;
+export const STUCK_QUESTION = "לוותר, לפרק או לקבוע שעה אמיתית?";
+/** Put off STUCK_AFTER times or more, and not done yet. */
+export const isStuck = (r: { postponed?: number | null; done_at?: unknown }) =>
+  !r.done_at && (r.postponed ?? 0) >= STUCK_AFTER;
 const NEXT_STEP = "הצעד הבא: ";
 
 async function routeSteps(sql: Sql, user: User, id: string) {
@@ -1559,6 +1611,7 @@ async function routeSettings(sql: Sql, req: Request, user: User) {
     quiet: { ...user.settings.quiet, ...(incoming.quiet ?? {}) },
     summary: { ...user.settings.summary, ...(incoming.summary ?? {}) },
     wrap: { ...user.settings.wrap, ...(incoming.wrap ?? {}) },
+    weekly: { ...user.settings.weekly, ...(incoming.weekly ?? {}) },
     shabbat: { ...user.settings.shabbat, ...(incoming.shabbat ?? {}) },
     heads_up: { ...user.settings.heads_up, ...(incoming.heads_up ?? {}) },
     plan: { ...user.settings.plan, ...(incoming.plan ?? {}) },
@@ -2219,21 +2272,37 @@ export function listLine(subtasks: unknown): string {
  * `voice` is the recipient's choice in the settings (VOICES); none is the classic nudnik.
  */
 export function nagBody(
-  r: { id?: string; nag_count: number; nag_lines?: string[] | null; notes: string | null; progress?: string | null; subtasks?: unknown },
+  r: {
+    id?: string; nag_count: number; nag_lines?: string[] | null; notes: string | null; progress?: string | null;
+    subtasks?: unknown; postponed?: number | null;
+  },
   from: string | null = null,
   voice?: string,
 ): string {
   const where = r.progress ? `\n📝 ${r.progress}` : "";
   const list = listLine(r.subtasks);
+  const stuck = stuckLine(r);
   if (r.nag_count === 0) {
     const v = voiceOf(voice);
-    const parts = [from, where || list ? null : r.notes?.slice(0, 80)].filter(Boolean);
-    return (parts.length ? `⏰ ${v.now} · ${parts.join(" · ")}` : `⏰ ${v.alone}`) + where + list;
+    const parts = [from, where || list || stuck ? null : r.notes?.slice(0, 80)].filter(Boolean);
+    return (parts.length ? `⏰ ${v.now} · ${parts.join(" · ")}` : `⏰ ${v.alone}`) + stuck + where + list;
   }
   const old = r.nag_lines?.length ? r.nag_lines : null;
   const line = old && r.nag_count <= old.length ? old[r.nag_count - 1] : nagLine(r.nag_count, r.id, voice);
-  return line + where + list;
+  return line + stuck + where + list;
 }
+
+/** "🤔 נדחה כבר 3 פעמים. לוותר, לפרק או לקבוע שעה אמיתית?" for a reminder put off again and again. */
+export function stuckLine(r: { postponed?: number | null; done_at?: unknown }): string {
+  return isStuck(r) ? `\n🤔 נדחה כבר ${r.postponed} פעמים. ${STUCK_QUESTION}` : "";
+}
+
+/**
+ * Where a tap on a reminder's notification goes: "מה התקדם?" (iPhone shows no buttons or
+ * reply field), or the question of one put off again and again ("תקוע?").
+ */
+export const nagUrl = (r: { id: string; postponed?: number | null; done_at?: unknown }) =>
+  isStuck(r) ? `./?r=${r.id}&stuck=1` : `./?r=${r.id}&update=1`;
 
 // ---------------------------------------------------------------- subtasks
 
@@ -2331,7 +2400,7 @@ export async function runTick(sql: Sql, now = new Date()) {
     // The quiet hours and time zone are those of whoever does it (for "both", the partner it was handed to).
     const rows = await tx`
       select r.id, r.user_id, r.assignee_id, r.together, r.title, r.notes, r.nag_lines, r.nag_count, r.nag_every_min,
-             r.priority, r.due_at, r.progress, r.subtasks,
+             r.priority, r.due_at, r.progress, r.subtasks, r.postponed,
              c.emoji, u.tz, u.settings, o.name as owner_name, a.name as assignee_name
       from nudnik.reminders r
       join nudnik.users u on u.id = coalesce(r.assignee_id, r.user_id)
@@ -2397,7 +2466,7 @@ export async function runTick(sql: Sql, now = new Date()) {
         title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
         body: nagBody(r, from, await voiceFor(uid, r)),
         tag: `r-${r.id}`,
-        url: `./?r=${r.id}&update=1`, // a tap opens "מה התקדם?" (iPhone shows no buttons or reply field)
+        url: nagUrl(r),
         id: r.id,
         badge: await badgeFor(uid),
       }, r.id.replaceAll("-", ""));
@@ -2413,7 +2482,8 @@ export async function runTick(sql: Sql, now = new Date()) {
   const headsUps = await sendHeadsUps(sql, now, rest);
   const summaries = await sendSummaries(sql, now, rest);
   const wraps = await sendWraps(sql, now, rest);
-  return { nags: due.length, pushes: sent, heads_ups: headsUps, summaries, wraps, rolled, planned, heads_up_check: check };
+  const weeklies = await sendWeeklies(sql, now, rest);
+  return { nags: due.length, pushes: sent, heads_ups: headsUps, summaries, wraps, weeklies, rolled, planned, heads_up_check: check };
 }
 
 // ---------------------------------------------------------------- the morning plan
@@ -2733,6 +2803,82 @@ async function sendWraps(sql: Sql, now: Date, rest: Map<string, Date | null>) {
       tag: "wrap",
       url: "./?wrap=1",
       badge: rows.length,
+    });
+    count++;
+  }
+  return count;
+}
+
+// ---------------------------------------------------------------- the weekly summary (Fridays)
+
+/**
+ * This week for one person, by the rules in weekly.ts: what they closed (on their own
+ * notes or the partner's), what of theirs to do keeps being put off, and what of their
+ * own is maybe not needed anymore.
+ */
+async function weeklyFor(sql: Sql, userId: string, now: Date) {
+  const from = new Date(now.getTime() - 7 * 86_400_000);
+  const before = new Date(now.getTime() - 14 * 86_400_000);
+  const closedBy = sql`(done_by = ${userId} or (done_by is null and user_id = ${userId}))`;
+  const [done, [last], open] = await Promise.all([
+    sql`
+      select id, title, done_at, priority, repeat is not null as repeat from nudnik.reminders
+      where ${closedBy} and done_at > ${from} and done_at <= ${now}
+      order by done_at desc limit 300`,
+    sql`
+      select count(*)::int as n from nudnik.reminders
+      where ${closedBy} and done_at > ${before} and done_at <= ${from}`,
+    sql`
+      select id, title, due_at, created_at, updated_at, postponed, priority, repeat is not null as repeat, place,
+             user_id = ${userId} as mine, progress_at
+      from nudnik.reminders
+      where ${TO_DO_BY(sql, userId)} and done_at is null
+      order by created_at asc limit 500`,
+  ]);
+  return weeklySummary(done as unknown as WeekDone[], last.n, open as unknown as WeekOpen[], now);
+}
+
+/**
+ * Fridays at the hour in Settings (10:00 unless changed): the weekly summary, kept for the
+ * home screen and sent as one notification. Not during the quiet hours (it waits for them
+ * to end, within three hours of its time) or Shabbat mode's holidays. Also kept for someone
+ * without notifications, who sees it on home. Nothing to say, nothing sent.
+ */
+export async function sendWeeklies(sql: Sql, now: Date, rest = new Map<string, Date | null>()) {
+  const users = await sql`
+    select id, tz, settings, weekly_sent_on::text as weekly_on from nudnik.users
+    where last_seen_at > now() - interval '30 days'`;
+  let count = 0;
+  for (const u of users) {
+    const s = mergeSettings(u.settings);
+    if (!s.weekly.enabled || partsInTz(now, u.tz).weekday !== 5) continue;
+    const today = localDateStr(now, u.tz);
+    if (u.weekly_on === today) continue;
+    const mins = localMinutes(now, u.tz);
+    const at = hmToMinutes(s.weekly.at);
+    if (mins < at || mins > at + 180) continue;
+    if (restEnd(s, now, rest)) continue; // Shabbat mode: a holiday on Friday
+    if (s.quiet.enabled && quietWindowEnd(now, u.tz, s.quiet.from, s.quiet.to)) continue; // waits for the quiet hours to end
+    const claimed = await sql`
+      update nudnik.users set weekly_sent_on = ${today}
+      where id = ${u.id} and weekly_sent_on is distinct from ${today}::date returning id`;
+    if (!claimed.length) continue;
+    const summary = await weeklyFor(sql, u.id, now);
+    const msg = weeklyMessage(summary);
+    if (!msg) continue;
+    // Kept first: a push that fails still leaves the note on home.
+    await sql`
+      insert into nudnik.weekly_summaries (user_id, week_of, title, body, url, data, sent_at)
+      values (${u.id}, ${today}, ${msg.title}, ${msg.body.slice(0, 2000)}, ${msg.url}, ${sql.json(summary as any)}, ${now})
+      on conflict (user_id, week_of) do update
+      set title = excluded.title, body = excluded.body, url = excluded.url, data = excluded.data, sent_at = excluded.sent_at`;
+    await pushToUser(sql, u.id, {
+      kind: "summary",
+      title: msg.title,
+      body: msg.body,
+      tag: "weekly",
+      url: msg.url,
+      badge: await badgeCount(sql, u.id),
     });
     count++;
   }
@@ -3186,6 +3332,7 @@ export async function handle(req: Request): Promise<Response> {
     }
     if (path === "/organize" && m === "POST") return await routeOrganize(sql, user);
     if (path === "/usage" && m === "GET") return await routeUsage(sql, user);
+    if (path === "/weekly" && m === "GET") return await routeWeekly(sql, user);
     if (path === "/organize/apply" && m === "POST") return await routeOrganizeApply(sql, req, user);
     if (path === "/push/subscribe" && m === "POST") return await routeSubscribe(sql, req, user);
     if (path === "/push/unsubscribe" && m === "POST") return await routeUnsubscribe(sql, req, user);
