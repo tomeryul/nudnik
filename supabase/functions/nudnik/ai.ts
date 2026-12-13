@@ -393,6 +393,20 @@ This note did not come from the app's compose box but from an iPhone Shortcut. E
 - Ignore what is not for the user to do: ads, signatures, greetings, small talk, and a screenshot's status bar, clock and app buttons.
 - When nothing in it is a clear task, still make one reminder to deal with it, with a short title that says what it is about ("לחזור להודעה של דני", "לקרוא את הכתבה על חיסכון לפנסיה") and due_local null.`;
 
+// Added to the parse instructions for an email the user flagged in Gmail (instead of the Shortcut's).
+export const MAIL_SYSTEM = `
+
+# An email from Gmail
+This note is an email that the user flagged in Gmail (starred it, or gave it the label נודניק), and a small script sent it to נודניק by itself. It starts with who sent it (מאת), the subject (נושא) and when it was sent (נשלח), then the email.
+- The user flagged it to act on it. Find what the user needs to do, and when, and make reminders by all the rules above.
+- Words like "מחר", "ביום חמישי" or "עד סוף השבוע" in the email count from when it was sent, not from NOW.
+- An email is usually written by someone else, to the user. Turn what it asks into the user's own task, and keep who asked in the title or notes ("לענות לדני על ההצעה", "להחזיר לבנק את הטופס החתום"). A question the user owes an answer to is a task: "לענות ל…" with what is asked.
+- An appointment or event at a set time (a doctor, a meeting, a class, a flight, a delivery): the title names the event, due_local is 1 hour before it starts (3 hours before a flight; 5 minutes from NOW if that time already passed), and notes hold the exact time and place.
+- A bill, a payment or a form with a due date is a deadline (see due_local). Keep the amount and the due date in notes.
+- Copy useful details exactly into notes: amounts, order or reference numbers, addresses, phone numbers, codes, links. Never copy the whole email. Write a date in notes as its weekday from the calendar and the date.
+- Ignore what is not for the user to do: signatures, legal footers, unsubscribe text, ads and tracking links.
+- When nothing in it is a clear task, still make one reminder to deal with it, with a short title that says what it is about ("לחזור למייל של דני על הדירה", "לקרוא את המייל מהבנק") and due_local null.`;
+
 // Added to the parse instructions when the text is a whole conversation.
 export const CHAT_SYSTEM = `
 
@@ -722,6 +736,7 @@ export async function parseNote(
     effort?: Effort;
     system?: string;
     shared?: boolean;
+    mail?: boolean; // an email the user flagged in Gmail (MAIL_SYSTEM, not the Shortcut's)
     image?: SharedImage;
     chat?: boolean; // a whole conversation (see noteForModel): find every task in it
     chatSystem?: string; // try a change to the conversation instructions before deploying it
@@ -746,9 +761,11 @@ export async function parseNote(
   // Only the rules and fields this note may need (see noteNeeds).
   const needs = opts.needs ?? noteNeeds(text, Boolean(opts.image));
   const head = `${describeNow(now, { holidays: needs.hebrew })}\n\nThe user's existing categories:\n${cats.text}\n\n`;
-  const shared = opts.shared || Boolean(opts.image);
+  const shared = !opts.mail && (opts.shared || Boolean(opts.image));
   const label = opts.chat
     ? `A conversation ${shared ? "shared through the iPhone Shortcut" : "pasted into the app"}`
+    : opts.mail
+    ? "An email the user flagged in Gmail"
     : shared
     ? `Shared through the iPhone Shortcut${opts.image ? " (the picture is attached above)" : ""}`
     : "Note";
@@ -762,7 +779,7 @@ export async function parseNote(
   const partner = opts.partner?.partner ? opts.partner : null;
   const schema = opts.chat ? chatSchema(needs) : parseSchema(needs);
   const { data, usage } = await callJson<{ reminders: Partial<RawReminder>[]; candidates?: ChatCandidate[] }>({
-    system: (opts.system ?? parseSystem(needs)) + (shared ? SHARED_SYSTEM : "") +
+    system: (opts.system ?? parseSystem(needs)) + (shared ? SHARED_SYSTEM : "") + (opts.mail ? MAIL_SYSTEM : "") +
       (opts.chat ? opts.chatSystem ?? CHAT_SYSTEM : "") +
       (partner ? opts.partnerSystem ?? partnerSystem(partner, Boolean(opts.chat)) : ""),
     user,

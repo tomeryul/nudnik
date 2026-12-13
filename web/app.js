@@ -1,5 +1,5 @@
 // נודניק — main app: state, views, sheets.
-import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, newKey, placeUrl, setKey, shareUrl } from "./api.js";
+import { api, ApiError, deviceTz, getKey, isDemo, keychainUrl, mailInUrl, newKey, placeUrl, setKey, shareUrl } from "./api.js";
 import {
   actionSheet, closeSheet, copyText, dayDiff, fillSheet, formatAgo, formatDue, formatTime, formatToday, h, icon, isEditing, isIOS,
   growing, isStandalone, LEAD_LABELS, LEADS, leadTime, makeSheet, NAG_CHOICES, nagLabel, openMenu, openSheet, pickerInput, presetTime, PRIORITY_LABEL,
@@ -64,6 +64,7 @@ const S = {
   joined: true,
   installGate: false,
   share: null, // the iPhone Shortcut's connection: { since, last_used_at } or null
+  intake: null, // notes that come in by themselves: { calendar, mail } as the server tells (GET /state)
   // נודניק לשניים
   me: { name: null },
   partner: null, // { name, since } once linked
@@ -222,6 +223,13 @@ function errorText(e) {
     not_owner: "רק מי שכתב את הפתק יכול למחוק אותו. אפשר להחזיר אותו",
     no_partner: "נודניק לשניים לא מחובר",
     no_plan: "אין מה לבטל. הסידור של היום כבר לא פעיל",
+    calendar_bad_url: "זה לא קישור של יומן. מעתיקים את ״הכתובת הסודית בפורמט iCal״",
+    calendar_not_found: "הקישור לא נמצא. אולי הכתובת הסודית הוחלפה: מעתיקים אותה שוב",
+    calendar_denied: "אין גישה ליומן בקישור הזה",
+    calendar_unreachable: "לא הצלחתי להגיע ליומן. אפשר לנסות שוב עוד מעט",
+    calendar_not_calendar: "בקישור הזה אין יומן. צריך את ״הכתובת הסודית בפורמט iCal״",
+    calendar_too_big: "היומן גדול מדי",
+    not_connected: "זה כבר לא מחובר",
   })[code] || "משהו השתבש. אפשר לנסות שוב";
 }
 
@@ -230,7 +238,7 @@ function saveCache() {
   try {
     localStorage.setItem(CACHE, JSON.stringify({
       categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share,
-      me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent, daily: S.daily, weekly: S.weekly, dayPlan: S.dayPlan,
+      me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent, daily: S.daily, weekly: S.weekly, dayPlan: S.dayPlan, intake: S.intake,
     }));
   } catch { /* storage full or blocked */ }
 }
@@ -549,6 +557,8 @@ function reminderRow(r, now, { showCategory = true, when = null, showWho = true 
   if (!r.done_at && headsUpOn() && r.heads_up_state === "set" && r.heads_up_at && new Date(r.heads_up_at) > now) {
     meta.push(h("span", { class: "meta heads-up" }, icon("sparkles"), `תזכורת מוקדמת ${formatDue(r.heads_up_at, now)}`));
   }
+  const from = sourceTag(r);
+  if (from && !r.done_at) meta.push(from);
   if (showCategory && cat) meta.push(catTag(cat));
   const check = h("button", {
     class: `check ${r.done_at ? "on" : ""}`,
@@ -2670,6 +2680,7 @@ function renderSettings() {
         ? "Claude עוד לא מחובר: צריך להוסיף את מפתח ה־API בהגדרות השרת."
         : "Claude מפצל כל פתק לתזכורות, מבין מתי, וממיין למגירות.")),
   ];
+  sections.push(intakeSection());
   if (!isDemo) {
     sections.push(h("section", { class: "section" },
       h("h3", { class: "list-header" }, "קיצור דרך באייפון"),
@@ -3517,6 +3528,11 @@ function renderDetail() {
           D.priority = v;
           renderDetail();
         }, settingIcon("bell", "var(--c-pink)")))),
+    r.source_link && /^https:\/\//.test(r.source_link) ? h("section", { class: "section" },
+      h("div", { class: "list" },
+        h("a", { class: "row", href: r.source_link, target: "_blank", rel: "noopener noreferrer" },
+          settingIcon("envelope", "var(--c-red)"), h("span", { class: "row-title" }, "פתיחת המייל ב־Gmail"),
+          h("span", { class: "row-chevron" }, icon("chevron"))))) : null,
     h("section", { class: "section" },
       h("div", { class: "list" },
         theirs
@@ -3524,7 +3540,7 @@ function renderDetail() {
             `להחזיר ${toP()}`)
           : h("button", { class: "row action destructive", onclick: () => deleteFromDetail(r) }, "מחיקת הפתק"))),
     h("p", { class: "meta-foot" }, [created, theirs ? `נכתב ${fromP()}` : null,
-      { voice: "מהקלטה", share: "מקיצור הדרך באייפון" }[r.source]].filter(Boolean).join(" · ")));
+      { voice: "מהקלטה", share: "מקיצור הדרך באייפון", calendar: "מהיומן", mail: "מהמייל" }[r.source]].filter(Boolean).join(" · ")));
   fillSheet(d, D.id, head, body);
 }
 
@@ -4363,6 +4379,297 @@ function renderShareSheet() {
       codeSection, shareSteps, siriSteps, placeSteps));
 }
 
+// ============================================================ mail and calendar (notes that come in by themselves)
+// A calendar: its secret iCal link, which the server reads every 10 minutes. Gmail: a small
+// Apps Script in the user's own Google account, made here with its code (shown once).
+let IN = null; // { code, busy, editUrl, url, focus }
+
+const CAL_LEADS = [[0, "כשהאירוע מתחיל"], [10, "10 דק׳ לפני"], [30, "חצי שעה לפני"], [60, "שעה לפני"], [120, "שעתיים לפני"]];
+const MAIL_WHICH = [["starred", "בכוכב או בתווית נודניק"], ["label", "רק בתווית נודניק"]];
+const CAL_PROBLEM = {
+  not_found: "הקישור כבר לא עובד. אולי הכתובת הסודית הוחלפה ביומן: מעתיקים אותה שוב ומדביקים כאן.",
+  denied: "אין גישה ליומן בקישור הזה. מעתיקים את הכתובת הסודית שוב.",
+  unreachable: "לא הצלחתי להגיע ליומן. אנסה שוב בעוד חצי שעה.",
+  not_calendar: "בקישור הזה אין יומן. צריך את ״הכתובת הסודית בפורמט iCal״.",
+  too_big: "היומן גדול מדי לקריאה.",
+  unreadable: "לא הצלחתי לקרוא את היומן. אנסה שוב בעוד חצי שעה.",
+};
+
+/** A small mark on a row: where the note came from by itself. */
+function sourceTag(r) {
+  if (r.source === "calendar") return h("span", { class: "meta source" }, icon("calendar"), "מהיומן");
+  if (r.source === "mail") return h("span", { class: "meta source" }, icon("envelope"), "מהמייל");
+  return null;
+}
+
+function intakeSection() {
+  const cal = S.intake?.calendar, mail = S.intake?.mail;
+  const calValue = !cal ? "לא מחובר" : cal.status && cal.status !== "ok" ? "לא עובד" : "מחובר";
+  const mailValue = !mail ? "לא מחובר" : mail.last_seen_at ? "מחובר" : "מחכה לסקריפט";
+  return h("section", { class: "section" },
+    h("h3", { class: "list-header" }, "מייל ויומן"),
+    h("div", { class: "list" },
+      h("button", { class: "row", onclick: () => openIntakeSheet("calendar") }, settingIcon("calendar", "var(--c-blue)"),
+        h("span", { class: "row-title" }, "יומן Google"),
+        h("span", { class: `row-value${cal?.status && cal.status !== "ok" ? " warn" : ""}` }, calValue),
+        h("span", { class: "row-chevron" }, icon("chevron"))),
+      h("button", { class: "row", onclick: () => openIntakeSheet("mail") }, settingIcon("envelope", "var(--c-red)"),
+        h("span", { class: "row-title" }, "מיילים מ־Gmail"),
+        h("span", { class: "row-value" }, mailValue),
+        h("span", { class: "row-chevron" }, icon("chevron")))),
+    h("p", { class: "list-footer" },
+      "אירועים מהיומן ומיילים שמסמנים בכוכב נכנסים לנודניק לבד, בלי להעתיק. על הפתק כתוב מאיפה הוא הגיע. בחינם, בלי חשבון חדש."));
+}
+
+function openIntakeSheet(focus = null) {
+  IN = { code: null, busy: false, editUrl: false, url: "", focus };
+  renderIntakeSheet();
+  const d = $("#sheet-intake");
+  openSheet(d);
+  if (focus) requestAnimationFrame(() => d.querySelector(`#intake-${focus}`)?.scrollIntoView({ block: "start" }));
+}
+
+async function intakeCall(work, done) {
+  IN.busy = true;
+  renderIntakeSheet();
+  try {
+    const res = await work();
+    if (res?.intake !== undefined) S.intake = res.intake;
+    saveCache();
+    if (done) done(res);
+  } catch (e) { toast(errorText(e)); }
+  if (!IN) return;
+  IN.busy = false;
+  renderIntakeSheet();
+  render();
+}
+
+function connectCalendar(url) {
+  if (!url.trim()) { toast("מדביקים קודם את הקישור"); return; }
+  intakeCall(() => api.connectCalendar(url.trim()), (res) => {
+    IN.editUrl = false;
+    IN.url = "";
+    toast(res.created ? `היומן מחובר: ${res.created === 1 ? "פתק אחד" : `${res.created} פתקים`} מהשבועיים הקרובים` : "היומן מחובר");
+    refresh();
+  });
+}
+
+/** The script the user pastes into script.google.com: their code inside, everything else fixed. */
+function gmailScript(code) {
+  return `// נודניק ← Gmail
+// מייל שמסמנים בכוכב (או בתווית "נודניק") נכנס לנודניק כפתק, לבד, תוך כמה דקות.
+// התקנה: מדביקים כאן הכל, בוחרים למעלה setup, לוחצים "הפעלה" (Run) ומאשרים גישה.
+// הסקריפט רץ רק בחשבון Google שלך, ושולח לנודניק רק את המיילים המסומנים.
+// הקוד למטה מחבר אותו לפתקים שלך: לא משתפים אותו עם אף אחד.
+
+const NUDNIK_URL = "${mailInUrl()}";
+const NUDNIK_CODE = "${code}";
+const FLAG = "נודניק"; // התווית שאפשר לסמן בה מייל לנודניק
+const DONE = "נודניק/נקלט"; // מיילים שכבר נכנסו לנודניק
+
+function setup() {
+  for (const t of ScriptApp.getProjectTriggers()) ScriptApp.deleteTrigger(t);
+  ScriptApp.newTrigger("checkMail").timeBased().everyMinutes(5).create();
+  if (!GmailApp.getUserLabelByName(FLAG)) GmailApp.createLabel(FLAG);
+  if (!GmailApp.getUserLabelByName(DONE)) GmailApp.createLabel(DONE);
+  PropertiesService.getScriptProperties().deleteAllProperties();
+  checkMail();
+}
+
+function checkMail() {
+  const props = PropertiesService.getScriptProperties();
+  const done = GmailApp.getUserLabelByName(DONE) || GmailApp.createLabel(DONE);
+  const query = "(" + (props.getProperty("query") || "is:starred OR label:" + FLAG) + ") -label:" + DONE.replace(/[\\/\\s]/g, "-");
+  const fresh = (list) => list.filter((t) => !t.getLabels().some((l) => l.getName() === DONE));
+  if (!props.getProperty("ready")) {
+    // The first time: mail that was flagged before stays as it is. Only what is flagged from now on.
+    for (let round = 0; round < 10; round++) {
+      const old = fresh(GmailApp.search(query, 0, 100));
+      if (!old.length) break;
+      done.addToThreads(old);
+    }
+    props.setProperty("ready", "1");
+    const hello = send([]);
+    if (hello && hello.query) props.setProperty("query", hello.query);
+    return;
+  }
+  const threads = fresh(GmailApp.search(query, 0, 30)).slice(0, 3);
+  const items = threads.map((t) => {
+    const all = t.getMessages();
+    const starred = all.filter((m) => m.isStarred());
+    const m = starred.length ? starred[starred.length - 1] : all[all.length - 1];
+    return {
+      id: m.getId(), thread: t.getId(), from: m.getFrom(), subject: m.getSubject(),
+      date: m.getDate().toISOString(), body: m.getPlainBody().slice(0, 20000),
+    };
+  });
+  const res = send(items);
+  if (!res) return;
+  if (res.query) props.setProperty("query", res.query);
+  const taken = res.accepted || [];
+  threads.forEach((t, i) => { if (taken.indexOf(items[i].id) >= 0) t.addLabel(done); });
+}
+
+function send(items) {
+  const r = UrlFetchApp.fetch(NUDNIK_URL, {
+    method: "post", contentType: "application/json", muteHttpExceptions: true,
+    payload: JSON.stringify({ code: NUDNIK_CODE, items: items }),
+  });
+  let data = {};
+  try { data = JSON.parse(r.getContentText()); } catch (e) { /* not JSON: a passing problem */ }
+  if (r.getResponseCode() !== 200) {
+    console.error("נודניק: " + (data.message || r.getResponseCode()));
+    return null;
+  }
+  return data;
+}
+`;
+}
+
+function askNewMailCode(e) {
+  openMenu(e.currentTarget, [{ label: "סקריפט חדש (את הישן מחליפים)", destructive: true, run: makeMailCode }]);
+}
+function makeMailCode() {
+  intakeCall(() => api.mailCode(), (res) => { IN.code = res.code; });
+}
+function askDisconnect(e, kind) {
+  const label = kind === "calendar" ? "לנתק את היומן" : "לנתק את Gmail";
+  openMenu(e.currentTarget, [{
+    label, destructive: true,
+    run: () => intakeCall(() => (kind === "calendar" ? api.disconnectCalendar() : api.disconnectMail()), () => {
+      if (kind === "mail") IN.code = null;
+      toast(kind === "calendar" ? "היומן נותק. הפתקים שכבר נכנסו נשארו." : "Gmail נותק. הסקריפט כבר לא יכול להוסיף פתקים.");
+    }),
+  }]);
+}
+
+function renderIntakeSheet() {
+  const d = $("#sheet-intake");
+  if (!IN) return;
+  const b = (t) => h("b", {}, t);
+  const en = (t) => h("bdi", { class: "en" }, `(${t})`);
+  const step = (n, ...content) => h("li", { class: "install-step share-step" },
+    h("span", { class: "install-num" }, String(n)), h("div", { class: "share-step-text" }, ...content));
+  const cal = S.intake?.calendar, mail = S.intake?.mail;
+
+  // ---- the calendar
+  const calStatus = cal?.status && cal.status !== "ok" ? cal.status : null;
+  const urlInput = h("input", {
+    class: "field intake-url", type: "url", inputmode: "url", autocomplete: "off", autocapitalize: "off", spellcheck: false,
+    placeholder: "https://calendar.google.com/calendar/ical/…", "aria-label": "הקישור של היומן", value: IN.url, dir: "ltr",
+  });
+  urlInput.addEventListener("input", () => { IN.url = urlInput.value; });
+  urlInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); connectCalendar(urlInput.value); } });
+  const pasteBox = h("div", { class: "intake-paste" }, urlInput,
+    h("button", { class: "btn btn-prominent btn-large btn-block", disabled: IN.busy, onclick: () => connectCalendar(urlInput.value) },
+      IN.busy ? "בודק את היומן…" : "חיבור היומן"));
+  const calSteps = h("ol", { class: "install-steps" },
+    step(1, "במחשב פותחים את ", b("Google Calendar"), " ← ⚙️ ", b("הגדרות"), "."),
+    step(2, "בצד, תחת ״הגדרות של היומנים שלי״, בוחרים את היומן ← ", b("שילוב יומן"), " ", en("Integrate calendar"), "."),
+    step(3, "מעתיקים את ", b("הכתובת הסודית בפורמט iCal"), " ", en("Secret address in iCal format"), ", ומדביקים כאן למטה."));
+  let calBody;
+  if (cal && !IN.editUrl) {
+    const synced = cal.last_ok_at ? `נבדק לפני ${formatAgo(cal.last_ok_at)}` : "עוד לא נבדק";
+    calBody = [
+      h("div", { class: "list" },
+        calStatus
+          ? h("div", { class: "row" }, settingIcon("alert", "var(--c-orange)"),
+            h("span", { class: "row-title" }, "היומן לא עובד"), h("span", { class: "row-value" }, cal.where))
+          : h("div", { class: "row" }, settingIcon("check", "var(--c-green)"),
+            h("span", { class: "row-title" }, `מחובר · ${cal.where}`), h("span", { class: "row-value" }, synced)),
+        h("div", { class: "row" }, settingIcon("calendar", "var(--c-blue)"), h("span", { class: "row-title" }, "בשבועיים הקרובים"),
+          h("span", { class: "row-value" }, cal.upcoming === 1 ? "פתק אחד" : `${cal.upcoming || 0} פתקים`)),
+        selectRow("להזכיר", cal.lead, CAL_LEADS,
+          (v) => intakeCall(() => api.calendarLead(Number(v)), () => refresh()), settingIcon("bell", "var(--c-orange)")),
+        h("button", { class: "row action", disabled: IN.busy, onclick: () => intakeCall(() => api.syncCalendar(), (res) => {
+          toast(res.ok === false ? "לא הצלחתי לקרוא את היומן" : res.created ? `נכנסו ${res.created === 1 ? "פתק חדש" : `${res.created} פתקים חדשים`}` : "היומן מעודכן");
+          refresh();
+        }) }, IN.busy ? "בודק…" : "לבדוק עכשיו"),
+        h("button", { class: "row action", disabled: IN.busy, onclick: () => { IN.editUrl = true; renderIntakeSheet(); } }, "קישור אחר"),
+        h("button", { class: "row action destructive", disabled: IN.busy, onclick: (e) => askDisconnect(e, "calendar") }, "ניתוק")),
+      h("p", { class: "list-footer" }, calStatus
+        ? CAL_PROBLEM[calStatus] || CAL_PROBLEM.unreadable
+        : "כל 10 דקות נודניק בודק את היומן: אירוע חדש מהשבועיים הקרובים נכנס כפתק, אירוע שזז או בוטל מעדכן את הפתק שלו, ופתק של אירוע עם שעה נסגר לבד כשהאירוע נגמר. מה ששינית בפתק בעצמך נשאר כמו ששינית. אירוע של כל היום מזכיר ב־09:00."),
+    ];
+  } else {
+    calBody = [
+      calSteps,
+      pasteBox,
+      h("p", { class: "list-footer" },
+        "גם יומן של אייפון (iCloud) עובד: ביומן מקישים ", b("יומנים"), " ← ⓘ ליד היומן ← ", b("יומן ציבורי"), " ← ", b("שיתוף קישור"),
+        ". הקישור הוא כמו מפתח ליומן: רק נודניק קורא אותו, ולא מראים אותו לאף אחד."),
+      cal ? h("button", { class: "btn btn-gray btn-block intake-cancel", onclick: () => { IN.editUrl = false; renderIntakeSheet(); } }, "ביטול") : null,
+    ];
+  }
+  const calSection = h("section", { class: "section", id: "intake-calendar" },
+    h("h3", { class: "list-header" }, "יומן"),
+    h("p", { class: "share-intro" }, "כל אירוע בשבועיים הקרובים נכנס לנודניק כפתק, ומזכיר לפני שהוא מתחיל (״תור לרופא שיניים״ שעה לפני). בלי Claude, בלי טוקנים."),
+    ...calBody);
+
+  // ---- Gmail
+  let mailBody;
+  if (IN.code) {
+    const script = gmailScript(IN.code);
+    const share = navigator.share ? h("button", {
+      class: "btn btn-tinted btn-small", onclick: () => navigator.share({ title: "הסקריפט של נודניק ל־Gmail", text: script }).catch(() => {}),
+    }, icon("share"), "שליחה") : null;
+    mailBody = [
+      h("ol", { class: "install-steps" },
+        step(1, "מעתיקים את הסקריפט (או שולחים אותו למחשב):",
+          h("div", { class: "intake-script-actions" },
+            h("button", { class: "btn btn-prominent btn-small", onclick: () => copyText(script).then(() => toast("הסקריפט הועתק")) }, icon("copy"), "העתקה"),
+            share),
+          h("pre", { class: "intake-script mono", dir: "ltr", tabindex: "0", "aria-label": "הסקריפט" }, script)),
+        step(2, "במחשב פותחים את ", b("script.google.com"), " ← ", b("פרויקט חדש"), " ", en("New project"), ", מוחקים את מה שכתוב ומדביקים."),
+        step(3, "שומרים (💾), בוחרים למעלה את ", b("setup"), " ולוחצים ", b("הפעלה"), " ", en("Run"), "."),
+        step(4, "מאשרים גישה לחשבון. Google מזהירה כי זה סקריפט פרטי שלך: ", b("מתקדם"), " ", en("Advanced"), " ← ",
+          b("מעבר אל הפרויקט (לא בטוח)"), " ← ", b("אישור"), " ", en("Allow"), "."),
+        step(5, "זהו. באפליקציה של Gmail מסמנים מייל בכוכב ⭐, ותוך 5 דקות הוא פתק בנודניק.")),
+      h("p", { class: "list-footer" },
+        "הסקריפט מוצג רק עכשיו, כי יש בו את הקוד שמחבר אותו לפתקים שלך. מייל שסומן לפני החיבור נשאר כמו שהוא: נכנס רק מה שמסמנים מעכשיו."),
+    ];
+  } else if (mail) {
+    const seen = mail.last_seen_at;
+    mailBody = [
+      h("div", { class: "list" },
+        seen
+          ? h("div", { class: "row" }, settingIcon("check", "var(--c-green)"), h("span", { class: "row-title" }, "מחובר"),
+            h("span", { class: "row-value" }, `נבדק לפני ${formatAgo(seen)}`))
+          : h("div", { class: "row" }, settingIcon("clock", "var(--c-gray)"), h("span", { class: "row-title" }, "מחכה לסקריפט"),
+            h("span", { class: "row-value" }, "עוד לא רץ")),
+        selectRow("אילו מיילים", mail.which, MAIL_WHICH,
+          (v) => intakeCall(() => api.mailWhich(v)), settingIcon("star", "var(--c-yellow)")),
+        h("div", { class: "row" }, settingIcon("envelope", "var(--c-red)"), h("span", { class: "row-title" }, "נכנסו עד עכשיו"),
+          h("span", { class: "row-value" }, mail.count === 1 ? "מייל אחד" : `${mail.count || 0} מיילים`)),
+        h("button", { class: "row action", disabled: IN.busy, onclick: askNewMailCode }, "סקריפט חדש"),
+        h("button", { class: "row action destructive", disabled: IN.busy, onclick: (e) => askDisconnect(e, "mail") }, "ניתוק")),
+      h("p", { class: "list-footer" }, seen
+        ? "כל 5 דקות הסקריפט בודק אם סימנת מייל. Claude קורא כל מייל ושומר מה צריך לעשות ומתי, ובפתק יש קישור חזרה למייל. ב־Gmail המייל מקבל את התווית ״נודניק/נקלט״."
+        : "אחרי שמריצים את setup ב־script.google.com, זה מתעדכן לבד. לא מוצאים את הסקריפט? ״סקריפט חדש״ יוצר אותו שוב."),
+    ];
+  } else {
+    mailBody = [
+      h("button", { class: "btn btn-prominent btn-large btn-block", disabled: IN.busy, onclick: makeMailCode },
+        IN.busy ? "רגע…" : "יצירת סקריפט ל־Gmail"),
+      h("p", { class: "list-footer" },
+        "סקריפט קטן שרץ בחינם בחשבון Google שלך (Apps Script) ושולח לנודניק רק את המיילים שסימנת. בלי אפליקציה ובלי חשבון חדש, והגדרה של פעם אחת במחשב."),
+    ];
+  }
+  const mailSection = h("section", { class: "section", id: "intake-mail" },
+    h("h3", { class: "list-header" }, "Gmail"),
+    h("p", { class: "share-intro" }, "מסמנים מייל בכוכב ⭐ (או בתווית ״נודניק״), ו־Claude הופך אותו לפתק עם מה שצריך לעשות ומתי: ״לשלם לחברת החשמל עד יום חמישי״, ״לענות לדני על ההצעה״."),
+    ...mailBody);
+
+  fillSheet(d, "intake",
+    h("div", { class: "sheet-head" },
+      h("div", { class: "sheet-grabber" }),
+      h("div", { class: "sheet-bar" },
+        h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: () => { closeSheet(d); IN = null; } }, icon("xmark")),
+        h("h2", { id: "intake-title" }, "מייל ויומן"),
+        h("span", {}))),
+    h("div", { class: "sheet-body" }, calSection, mailSection));
+}
+
 // ============================================================ morning plan / evening wrap-up
 // The morning push opens ?plan=1: notes without a time, to give each one a slot.
 // The evening push opens ?wrap=1: what is still open from today, to close or move on.
@@ -5025,6 +5332,7 @@ async function refresh() {
     S.daily = Array.isArray(st.daily) ? st.daily : [];
     S.dayPlan = st.day_plan ?? null;
     S.weekly = st.weekly?.data ? st.weekly : null;
+    S.intake = st.intake ?? null;
     S.loaded = true;
     saveCache();
     if (!document.querySelector("dialog.sheet[open]") && !isEditing()) render();
@@ -5152,6 +5460,7 @@ async function boot() {
   makeSheet($("#sheet-category"));
   makeSheet($("#sheet-join"));
   makeSheet($("#sheet-share"), { onRequestClose: () => { closeSheet($("#sheet-share")); SH = null; } });
+  makeSheet($("#sheet-intake"), { onRequestClose: () => { closeSheet($("#sheet-intake")); IN = null; } });
   makeSheet($("#sheet-partner"), { onRequestClose: closePartnerSheet });
   makeSheet($("#sheet-triage"), { onRequestClose: closeTriage });
   makeSheet($("#sheet-key"), { onRequestClose: () => { closeSheet($("#sheet-key")); render(); } });
@@ -5212,6 +5521,6 @@ if (isDemo) {
   window.nudnikDemo = {
     S, render, showView, navigate, openDetail, openProgress, openTriage, startOrganize, openCategoryEditor,
     openPartnerSheet, openShareSheet, openKeySheet, openJoinSheet, openUsageSheet, openCompose, openSearch, askNudnik,
-    breakIntoSteps, planSteps, openStuck, openWeek, showWeekNow,
+    breakIntoSteps, planSteps, openStuck, openWeek, showWeekNow, openIntakeSheet, gmailScript, api,
   };
 }

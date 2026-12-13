@@ -143,6 +143,7 @@ export class MockApi {
       daily: this.db.daily || [], // the server's last morning/evening messages (seeded for previews)
       weekly: this.db.weekly || null, // the last Friday summary (seeded for previews)
       day_plan: this.dayPlan(),
+      intake: this.intakeInfo(),
     });
   }
   /** This morning's plan (seeded for previews), as /state hands it: without what the undo keeps. */
@@ -225,7 +226,7 @@ export class MockApi {
         nag_every_min: it.nag_every_min ?? (this.db.settings.nag_auto === false ? this.db.settings.nag_every_min
           : PRIORITY_NAG[it.priority] ?? PRIORITY_NAG.normal), nag_count: 0, last_nagged_at: null,
         next_nag_at: it.done_at ? null : due, done_at: it.done_at ?? null,
-        source: it.source || "text", created_at: new Date().toISOString(), nag_lines: it.nag_lines || [],
+        source: it.source || "text", source_link: it.source_link || null, created_at: new Date().toISOString(), nag_lines: it.nag_lines || [],
         subtasks: demoList(it.subtasks), postponed: 0,
       };
       this.db.reminders.push(r);
@@ -465,6 +466,61 @@ export class MockApi {
     this.save();
     return this.state();
   }
+  // Calendar and Gmail (the demo pretends: a few events of the coming days, and a code that is never used)
+  intakeInfo() {
+    const i = this.db.intake || {};
+    const upcoming = this.db.reminders.filter((r) => r.source === "calendar" && !r.done_at && new Date(r.due_at) > new Date()).length;
+    return {
+      calendar: i.calendar ? { ...i.calendar, upcoming } : null,
+      mail: i.mail ? { ...i.mail, count: this.db.reminders.filter((r) => r.source === "mail").length } : null,
+    };
+  }
+  async connectCalendar(url) {
+    await wait(700);
+    if (!/^(https|webcals?):\/\/\S+\.\S+/.test(String(url).trim())) throw Object.assign(new Error("calendar_bad_url"), { code: "calendar_bad_url" });
+    const now = new Date().toISOString();
+    this.db.intake = { ...this.db.intake, calendar: { where: /icloud/.test(url) ? "iCloud" : "Google Calendar", name: null, lead: 60, status: "ok", last_sync_at: now, last_ok_at: now, since: now } };
+    const day = (n, hh, mm = 0) => { const d = new Date(); d.setDate(d.getDate() + n); d.setHours(hh, mm, 0, 0); return d; };
+    const days = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
+    const ev = (title, start, mins, where) => {
+      const end = new Date(start.getTime() + mins * 60000);
+      const hm = (d) => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+      return {
+        title, due_at: new Date(start.getTime() - 60 * 60000).toISOString(), source: "calendar",
+        notes: `יום ${days[start.getDay()]} ${start.getDate()}.${start.getMonth() + 1}, ${hm(start)}–${hm(end)}${where ? ` · ${where}` : ""}`,
+      };
+    };
+    const have = new Set(this.db.reminders.filter((r) => r.source === "calendar").map((r) => r.title));
+    const items = [
+      ev("תור לרופא שיניים", day(1, 10), 30, "מכבי, הרצל 5"),
+      ev("פגישה עם רואה החשבון", day(2, 14, 30), 60, "זום"),
+      ev("חוג ציור", day(3, 18), 90, null),
+    ].filter((x) => !have.has(x.title));
+    if (items.length) await this.createReminders(items);
+    this.save();
+    return { ok: true, created: items.length, intake: this.intakeInfo() };
+  }
+  async calendarLead(lead) {
+    this.db.intake.calendar.lead = Number(lead);
+    this.save();
+    return { ok: true, intake: this.intakeInfo() };
+  }
+  async syncCalendar() {
+    await wait(500);
+    this.db.intake.calendar.last_sync_at = this.db.intake.calendar.last_ok_at = new Date().toISOString();
+    this.save();
+    return { ok: true, created: 0, updated: 0, removed: 0, closed: 0, intake: this.intakeInfo() };
+  }
+  async disconnectCalendar() { delete this.db.intake.calendar; this.save(); return { intake: this.intakeInfo() }; }
+  async mailCode() {
+    await wait(300);
+    const now = new Date().toISOString();
+    this.db.intake = { ...this.db.intake, mail: { which: this.db.intake?.mail?.which || "starred", status: null, last_seen_at: null, last_ok_at: null, since: now } };
+    this.save();
+    return { code: "ndm-demo-" + uuid().replace(/-/g, "").slice(0, 24), intake: this.intakeInfo() };
+  }
+  async mailWhich(which) { this.db.intake.mail.which = which; this.save(); return { intake: this.intakeInfo() }; }
+  async disconnectMail() { delete this.db.intake.mail; this.save(); return { intake: this.intakeInfo() }; }
   async subscribe() { return { ok: true }; }
   async unsubscribe() { return { ok: true }; }
   async testPush() { return { sent: 0, failed: 0, removed: 0, errors: ["demo"] }; }

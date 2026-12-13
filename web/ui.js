@@ -62,6 +62,8 @@ const ICONS = {
   share: S(`<path d="M12 3.5v11M8 7.2l4-3.7 4 3.7" stroke-width="2"/><path d="M8.5 10.5H7a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-1.5" stroke-width="2"/>`),
   send: S(`<path d="M21 3.6L2.9 10.7c-.7.3-.7 1.3 0 1.5l4.6 1.6 1.8 5.6c.2.7 1.1.9 1.6.3l2.6-2.7 4.6 3.4c.6.4 1.4.1 1.6-.6L22.4 4.9c.2-.9-.6-1.6-1.4-1.3z" fill="currentColor" stroke="none"/>`),
   repeat: S(`<path d="M17 3.5l3 3-3 3M4 11V9.5a3 3 0 0 1 3-3h13M7 20.5l-3-3 3-3M20 13v1.5a3 3 0 0 1-3 3H4" stroke-width="2"/>`),
+  envelope: S(`<rect x="3" y="5.2" width="18" height="13.6" rx="3" stroke-width="2"/><path d="M4 7.2l8 6 8-6" stroke-width="2"/>`),
+  star: S(`<path d="M12 3.2l2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6-4.5-4.2 6.1-.7z" fill="currentColor" stroke="none"/>`),
   calendar: S(`<rect x="3.6" y="5" width="16.8" height="15.4" rx="3.4" stroke-width="2"/><path d="M3.6 10h16.8M8 3v3.6M16 3v3.6" stroke-width="2"/>`),
   tray: S(`<path d="M3.5 13.5l2.6-7.4c.3-.9 1.1-1.5 2-1.5h7.8c.9 0 1.7.6 2 1.5l2.6 7.4v4.2c0 1.2-.9 2.1-2.1 2.1H5.6c-1.2 0-2.1-.9-2.1-2.1z" stroke-width="2"/><path d="M3.5 13.5h4.6l1.4 2.4h5l1.4-2.4h4.6" stroke-width="2"/>`),
   alert: S(`<path d="M12 4.5v9.5" stroke-width="3.2"/><circle cx="12" cy="19.2" r="1.9" fill="currentColor" stroke="none"/>`),
