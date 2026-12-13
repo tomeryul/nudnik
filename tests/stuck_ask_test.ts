@@ -22,7 +22,7 @@ Deno.env.set("NUDNIK_DB_URL", DB);
 Deno.env.set("NUDNIK_FAKE_AI", "1");
 Deno.env.set("NUDNIK_FAKE_AI_MODULE", new URL("../web/parse-heuristic.js", import.meta.url).href);
 Deno.env.delete("ANTHROPIC_API_KEY");
-const { handle, nagBody, STUCK_AFTER } = await import("../supabase/functions/nudnik/app.ts");
+const { handle, nagBody, nagUrl, stuckLine, isStuck, STUCK_AFTER, STUCK_QUESTION } = await import("../supabase/functions/nudnik/app.ts");
 
 const tz = "Asia/Jerusalem";
 const KEY = "nd-test-stuck-" + "x".repeat(40);
@@ -90,6 +90,44 @@ check(texts[0] === "דרכון" && texts.at(-1) === "מטען" && !texts.include
 const done = (await api("/reminders", "POST", { items: [{ title: "משהו שנגמר", due_at: inHours(-2) }] })).data.reminders[0];
 await api(`/reminders/${done.id}`, "PATCH", { done: true });
 check((await api(`/reminders/${done.id}/steps`, "POST", {})).status === 409, "nothing to break down in a done reminder");
+
+// ---------------------------------------------------------------- "לוותר, לפרק או לקבוע שעה אמיתית?"
+const gym = (await api("/reminders", "POST", { items: [{ title: "להירשם לחדר כושר", due_at: inHours(1) }] })).data.reminders[0];
+for (const n of [3, 5]) await api(`/reminders/${gym.id}`, "PATCH", { due_at: inHours(n) });
+r = (await api("/state")).data.reminders.find((x: any) => x.id === gym.id);
+check(!isStuck(r) && !stuckLine(r) && nagUrl(r) === `./?r=${gym.id}&update=1`,
+  "put off twice: no question yet, a tap still opens \"מה התקדם?\"", [r.postponed, nagUrl(r)]);
+r = (await api(`/reminders/${gym.id}`, "PATCH", { snooze_until: inHours(8) })).data.reminder;
+check(isStuck(r) && r.postponed === STUCK_AFTER, "the third time: stuck", r.postponed);
+let asks = nagBody({ ...r, nag_count: 0 });
+check(asks === `⏰ הגיע הזמן!\n🤔 נדחה כבר 3 פעמים. ${STUCK_QUESTION}`, "its notification asks what to do with it", asks);
+asks = nagBody({ ...r, nag_count: 4, subtasks: [{ id: "aaaa1111", text: "לבחור מכון", done: false }] });
+check(asks.includes(`\n🤔 נדחה כבר 3 פעמים. ${STUCK_QUESTION}\n📋`), "every nag asks, above what's left on its list", asks);
+check(nagUrl(r) === `./?r=${gym.id}&stuck=1`, "a tap on it opens the question in the app", nagUrl(r));
+check(!stuckLine({ ...r, done_at: new Date() }), "a done one asks nothing");
+// A real time, earlier than the last "later": it is its time now, and the count starts over.
+const real = inHours(6);
+r = (await api(`/reminders/${gym.id}`, "PATCH", { real_time: real })).data.reminder;
+check(new Date(r.due_at).toISOString() === real && new Date(r.next_nag_at).toISOString() === real && r.nag_count === 0,
+  "a real time is its time, even before the last one", [r.due_at, r.next_nag_at, r.nag_count]);
+check(r.postponed === 0 && !isStuck(r) && !stuckLine(r), "picking it is not putting it off: the count starts over", r.postponed);
+r = (await api(`/reminders/${gym.id}`, "PATCH", { real_time: inHours(30) })).data.reminder;
+check(r.postponed === 0, "nor is a later real time", r.postponed);
+check((await api(`/reminders/${gym.id}`, "PATCH", { real_time: "מחר" })).status === 400, "a real time must be a time");
+// A repeating one: only this time moves; its series keeps its days and hour.
+const run = (await api("/reminders", "POST", {
+  items: [{ title: "לרוץ", due_at: inHours(2), repeat: { freq: "weekly", every: 1 } }],
+})).data.reminders[0];
+for (const n of [3, 4, 5]) await api(`/reminders/${run.id}`, "PATCH", { snooze_until: inHours(n) });
+const runAt = inHours(7);
+r = (await api(`/reminders/${run.id}`, "PATCH", { real_time: runAt })).data.reminder;
+check(JSON.stringify(r.repeat) === JSON.stringify(run.repeat), "a repeating one keeps its series", [run.repeat, r.repeat]);
+check(new Date(r.due_at).toISOString() === runAt && r.postponed === 0, "…and only this time moves", [r.due_at, r.postponed]);
+// Done already: nothing to keep.
+await api(`/reminders/${gym.id}`, "PATCH", { done: true });
+const doneAt = (await api("/state")).data.reminders.find((x: any) => x.id === gym.id).due_at;
+r = (await api(`/reminders/${gym.id}`, "PATCH", { real_time: inHours(50) })).data.reminder;
+check(r.due_at === doneAt, "a done one keeps its time", [doneAt, r.due_at]);
 
 // ---------------------------------------------------------------- the search
 const arnona = (await api("/reminders", "POST", { items: [{ title: "לשלם ארנונה", notes: "דרך האתר של העירייה", due_at: inHours(-24 * 60) }] })).data.reminders[0];

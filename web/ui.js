@@ -159,14 +159,24 @@ export function presetTime(kind, now = new Date()) {
 
 // ------------------------------------------------------------ toast
 let toastTimer = 0;
-let toastEl = null; // kept: a sheet redrawn (or an action sheet removed) may take it out of the page
+let toastEl = null;
 const toastNode = () => (toastEl ||= document.getElementById("toast"));
+// A sheet redraws by replacing its children, which takes the toast along: it goes back in.
+const toastKeeper = new MutationObserver(() => {
+  const host = toastEl?.dataset.host && document.getElementById(toastEl.dataset.host);
+  if (toastEl && !toastEl.isConnected && host?.open) host.append(toastEl);
+});
 export function toast(text, action) {
   const el = toastNode();
   // An open sheet is a modal dialog: everything outside it is hidden under it and can't be
   // tapped, so a toast shown over a sheet (with its "ביטול") lives inside that sheet.
-  const host = [...document.querySelectorAll("dialog.sheet[open]")].pop() || document.body;
+  const host = [...document.querySelectorAll("dialog.sheet[open][id]")].pop() || document.body;
   if (el.parentElement !== host) host.append(el);
+  toastKeeper.disconnect();
+  if (host !== document.body) {
+    el.dataset.host = host.id;
+    toastKeeper.observe(host, { childList: true });
+  } else delete el.dataset.host;
   el.classList.toggle("in-sheet", host !== document.body);
   el.replaceChildren(h("span", { class: "toast-text", role: "status" }, text));
   if (action) {
