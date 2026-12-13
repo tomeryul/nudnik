@@ -61,6 +61,7 @@ await api("/settings", "PUT", {
   settings: {
     quiet: { enabled: false }, summary: { enabled: true, at: nowHm }, wrap: { enabled: true, at: nowHm },
     heads_up: { enabled: false }, shabbat: { enabled: false },
+    plan: { enabled: false }, // the morning plan has its own test (day_plan_test)
   },
 });
 const sub = await api("/push/subscribe", "POST", {

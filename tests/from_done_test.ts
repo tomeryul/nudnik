@@ -85,7 +85,7 @@ await sql`insert into nudnik.config (key, value) values ('signup_mode', 'open') 
 await sql`delete from nudnik.users`;
 const s = await api("/session", "POST", { tz });
 check(s.status === 200, "the account is made", s.data);
-await api("/settings", "PUT", { settings: { summary: { enabled: false }, wrap: { enabled: false }, heads_up: { enabled: false } } });
+await api("/settings", "PUT", { settings: { summary: { enabled: false }, wrap: { enabled: false }, heads_up: { enabled: false }, plan: { enabled: false } } });
 const res0 = (r: { status: number; data: any }) => { if (r.status !== 200) throw new Error(JSON.stringify(r.data)); return r.data; };
 async function make(item: Record<string, unknown>) {
   const res = await api("/reminders", "POST", { items: [item] });
