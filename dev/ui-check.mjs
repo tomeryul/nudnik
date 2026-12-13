@@ -354,6 +354,97 @@ await page.waitForTimeout(300);
 await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
 await page.waitForTimeout(400);
 
+// 15. the weekly summary (tomer, Dec 13): a note on home over the weekend, a list to act on, a row in Settings
+await fresh();
+const WEEK = await page.evaluate((nowIso) => {
+  const now = new Date(nowIso).getTime(), D = 864e5;
+  const db = JSON.parse(localStorage.getItem("nudnik.demo"));
+  const mk = (title, extra) => ({ id: crypto.randomUUID(), title, notes: null, category_id: null, due_at: null, priority: "normal",
+    nag_every_min: 10, nag_count: 0, last_nagged_at: null, next_nag_at: null, done_at: null, source: "text",
+    created_at: new Date(now - 2 * D).toISOString(), nag_lines: [], subtasks: [], postponed: 0, ...extra });
+  const shelf = mk("לתקן את המדף בסלון", { due_at: new Date(now - 20 * D).toISOString(), created_at: new Date(now - 25 * D).toISOString() });
+  const pottery = mk("לברר על חוג קרמיקה", { created_at: new Date(now - 30 * D).toISOString() });
+  const bank = mk("להתקשר לבנק", { done_at: new Date(now - D).toISOString() });
+  db.reminders.push(shelf, pottery, bank);
+  const shed = db.reminders.find((r) => r.title === "לסדר את המחסן");
+  db.weekly = {
+    week_of: "2026-12-04", title: "🗓️ סיכום השבוע", body: "", url: "./?week=1", sent_at: new Date(now - 30 * 60e3).toISOString(),
+    data: {
+      done: { count: 2, titles: ["להתקשר לבנק", "לאסוף כביסה מהמכבסה"], last_week: 1 },
+      postponed: [{ id: shed.id, title: shed.title, why: "postponed", n: 3 }],
+      stale: [{ id: shelf.id, title: shelf.title, why: "overdue", n: 20 }, { id: pottery.id, title: pottery.title, why: "forgotten", n: 30 }],
+    },
+  };
+  localStorage.setItem("nudnik.demo", JSON.stringify(db));
+  return { shelf: shelf.id, pottery: pottery.id, shed: shed.id };
+}, NOW.toISOString());
+await page.reload(); await page.waitForTimeout(700);
+const weekNote = page.locator("#view-home .daily.weekly");
+ok(await weekNote.count() === 1, "the weekly note is on home");
+ok((await weekNote.locator(".week-stat b").allTextContents()).join(",") === "2,1,2", "three numbers: done, put off, maybe to delete");
+ok((await weekNote.locator(".week-done").textContent()).includes("להתקשר לבנק"), "and what was done");
+await page.screenshot({ path: `${out}/weekly-home.png` });
+await weekNote.locator(".daily-go").evaluate((el) => el.click());
+await page.waitForTimeout(500);
+ok(await page.locator("#sheet-week[open]").count() === 1, "its button opens the weekly list");
+ok(await page.locator("#sheet-week .week-big b").textContent() === "2", "the number on the green note");
+ok((await page.locator("#sheet-week .triage-row .hand").allTextContents()).join("|") === "לתקן את המדף בסלון|לברר על חוג קרמיקה|לסדר את המחסן",
+  "maybe to delete first, then put off again and again");
+ok((await page.locator("#sheet-week .triage-when").allTextContents()).join("|") === "באיחור של 3 שבועות|בלי תאריך כבר חודש|נדחה 3 פעמים",
+  "each says why");
+await page.screenshot({ path: `${out}/weekly-sheet.png` });
+// delete: gone, with an undo
+await page.locator("#sheet-week .triage-row", { hasText: "לתקן את המדף" }).locator(".tri-btn.danger").evaluate((el) => el.click());
+await page.waitForTimeout(700);
+ok(!(await page.evaluate((id) => window.nudnikDemo.S.reminders.some((r) => r.id === id), WEEK.shelf)), "למחוק: the note is deleted");
+ok((await page.locator("#toast").textContent()).includes("ביטול"), "…with an undo");
+// keep: off the list, the note stays
+await page.locator("#sheet-week .triage-row", { hasText: "לברר על חוג" }).locator(".tri-btn", { hasText: "להשאיר" }).evaluate((el) => el.click());
+await page.waitForTimeout(600);
+ok(await page.evaluate((id) => window.nudnikDemo.S.reminders.some((r) => r.id === id && !r.done_at), WEEK.pottery)
+  && await page.locator("#sheet-week .triage-row", { hasText: "לברר על חוג" }).count() === 0, "להשאיר: off the list, the note stays");
+// tomorrow: the one put off moves a day
+await page.locator("#sheet-week .triage-row", { hasText: "לסדר את המחסן" }).locator(".tri-btn", { hasText: "מחר" }).evaluate((el) => el.click());
+await page.waitForTimeout(700);
+const shedDue = await page.evaluate((id) => window.nudnikDemo.S.reminders.find((r) => r.id === id).due_at, WEEK.shed);
+ok(new Date(shedDue).getDate() === 7, `מחר: moved to tomorrow (${shedDue})`);
+ok(await page.locator("#sheet-week .week-clean").count() === 1, "all handled: nothing to clear");
+await page.evaluate(() => document.querySelector("#sheet-week .circle-btn.primary").click());
+await page.waitForTimeout(500);
+// put away with ✕: stays away after a reload (this phone)
+await page.locator("#view-home .daily.weekly .week-close").evaluate((el) => el.click());
+await page.waitForTimeout(500);
+ok(await page.locator("#view-home .daily.weekly").count() === 0, "✕ puts the note away");
+await page.reload(); await page.waitForTimeout(700);
+ok(await page.locator("#view-home .daily.weekly").count() === 0, "…and it stays away");
+// the day after it came it's still there, two days after it isn't
+await page.evaluate(() => { localStorage.removeItem("nudnik.weekSeen"); const db = JSON.parse(localStorage.getItem("nudnik.demo"));
+  db.weekly.sent_at = new Date(Date.now() - 864e5).toISOString(); localStorage.setItem("nudnik.demo", JSON.stringify(db)); });
+await page.reload(); await page.waitForTimeout(700);
+ok(await page.locator("#view-home .daily.weekly").count() === 1, "the day after Friday it's still on home");
+await page.evaluate(() => { const db = JSON.parse(localStorage.getItem("nudnik.demo"));
+  db.weekly.sent_at = new Date(Date.now() - 2 * 864e5).toISOString(); localStorage.setItem("nudnik.demo", JSON.stringify(db)); });
+await page.reload(); await page.waitForTimeout(700);
+ok(await page.locator("#view-home .daily.weekly").count() === 0, "two days after, it's gone");
+// Settings: the switch with its hour, and "see it now"
+await page.locator('[aria-label="הגדרות"]').first().tap();
+await page.waitForTimeout(500);
+const weekSwitch = page.locator('#view-settings input[aria-label="סיכום שבועי בשישי"]');
+ok(await weekSwitch.count() === 1 && await weekSwitch.isChecked(), "Settings: the weekly switch, on");
+ok(await page.locator("#view-settings .row", { hasText: "סיכום שבועי בשישי" }).locator(".time-pill input").inputValue() === "10:00", "…at 10:00");
+await weekSwitch.evaluate((el) => el.click());
+await page.waitForTimeout(400);
+ok(await page.evaluate(() => window.nudnikDemo.S.settings.weekly.enabled) === false, "the switch turns it off");
+await weekSwitch.evaluate((el) => el.click());
+await page.waitForTimeout(400);
+await page.locator("#view-settings .week-now").evaluate((el) => el.click());
+await page.waitForTimeout(900);
+ok(await page.locator("#sheet-week[open]").count() === 1, "\"לראות עכשיו\" opens this week's summary");
+await page.evaluate(() => document.querySelector("#sheet-week .circle-btn.primary").click());
+await page.waitForTimeout(400);
+// the notification's link
+await page.goto(`${base}/index.html?demo&week=1`); await page.waitForTimeout(1200);
+ok(await page.locator("#sheet-week[open]").count() === 1, "the notification's link (?week=1) opens it");
 // "תקוע?": a note put off three times asks "לוותר, לפרק או לקבוע שעה אמיתית?"
 await fresh();
 const SHED = await page.evaluate(() => window.nudnikDemo.S.reminders.find((r) => r.title === "לסדר את המחסן").id);
