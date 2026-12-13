@@ -252,6 +252,10 @@ export class MockApi {
     if (patch.unskip && r.repeat && !r.done_at && patch.due_at === undefined && patch.skip === undefined) {
       r.due_at = patch.unskip; r.next_nag_at = patch.unskip; r.nag_count = 0;
     }
+    // Like the server: "תקוע?" → a time to keep. This time's time, and the count starts over.
+    if (patch.real_time && !r.done_at && patch.due_at === undefined && !patch.skip) {
+      Object.assign(r, { due_at: patch.real_time, next_nag_at: patch.real_time, nag_count: 0, place: null, postponed: 0 });
+    }
     if (patch.snooze_min || patch.snooze_until) {
       // Like the server: "later" puts it off to that time (never earlier than its own time).
       const until = patch.snooze_until || new Date(now.getTime() + patch.snooze_min * 60000).toISOString();
@@ -259,7 +263,7 @@ export class MockApi {
       if (!r.due_at || new Date(until) > new Date(r.due_at)) Object.assign(r, { due_at: until, nag_count: 0 });
     }
     // Like the server: put off once more when its time moved later.
-    if (putOff && !wasDone && !r.done_at && r.due_at && (!wasDue || new Date(r.due_at) > new Date(wasDue))
+    if (putOff && !patch.real_time && !wasDone && !r.done_at && r.due_at && (!wasDue || new Date(r.due_at) > new Date(wasDue))
       && (patch.due_at !== undefined || patch.snooze_min || patch.snooze_until)) r.postponed = (r.postponed || 0) + 1;
     this.save();
     return copy({ reminder: r, next, removed, categories: this.cats() });

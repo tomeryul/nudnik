@@ -5,6 +5,7 @@
 //   POST /parse                  Claude: note or pasted chat -> proposed reminders (not saved)
 //   POST /reminders              save reminders (creates categories as needed)
 //   PATCH/DELETE /reminders/:id  edit, complete, snooze, skip, delete; tick one item of its list (`check`);
+//                                `real_time`: "תקוע?" → a time to keep (starts the count of put-offs over);
 //                                DELETE ?following=1: a repeating one from this time on
 //   POST /reminders/:id/progress Claude: "how is it going" in the user's words -> done, or where it stands + next reminder
 //   POST/PATCH/DELETE /categories[/:id]
@@ -903,6 +904,20 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       });
     }
   }
+  // "תקוע?" → "לקבוע שעה אמיתית": a time picked by hand after putting it off again and again,
+  // one to keep. It is this time's time, earlier or later than the last one (a repeating
+  // reminder keeps its series' days and hour), its notifications start over from it, and
+  // the count of times it was put off starts over too: picking it is not putting it off.
+  let realTime = false;
+  if (b.real_time !== undefined && !cur.done_at && b.due_at === undefined && b.skip !== true) {
+    const at = isoOrNull(b.real_time, "real_time");
+    if (at) {
+      Object.assign(set, {
+        due_at: at, next_nag_at: at, nag_count: 0, last_nagged_at: null, place: null, place_fired_at: null, postponed: 0,
+      });
+      realTime = true;
+    }
+  }
   const due = (set.due_at !== undefined ? set.due_at : cur.due_at) as Date | null;
   if (b.heads_up !== undefined) {
     // The user picks how early, removes it (then the rules leave this reminder
@@ -981,7 +996,7 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
       }
     }
   }
-  if (movedLater && putOff && !cur.done_at && set.done_at === undefined) set.postponed = (cur.postponed ?? 0) + 1;
+  if (movedLater && putOff && !realTime && !cur.done_at && set.done_at === undefined) set.postponed = (cur.postponed ?? 0) + 1;
   // Handing it over (or back): the new doer starts from the first notification.
   let handedTo: string | null = null;
   if (isAssignee(b.who)) {
@@ -1132,11 +1147,17 @@ async function progressUpdate(sql: Sql, user: User, id: string, text: string) {
 // ---------------------------------------------------------------- "תקוע?"
 //
 // A reminder put off STUCK_AFTER times or more (״אחר כך״, or its time moved later)
-// shows "תקוע?" in the app. One tap, and only then, Claude breaks it into small steps
-// for its list: the notifications say which step is next, and the first one comes up
-// in half an hour. Breaking it down starts the count over.
+// asks what to do with it: "לוותר, לפרק או לקבוע שעה אמיתית?" (its notifications ask
+// too, and a tap opens the question in the app). Giving up deletes it; a real time
+// (`real_time` in updateReminder) starts the count over. Breaking it down: one tap, and
+// only then, Claude breaks it into small steps for its list; the notifications say which
+// step is next, and the first one comes up in half an hour. That starts the count over too.
 
 export const STUCK_AFTER = 3;
+export const STUCK_QUESTION = "לוותר, לפרק או לקבוע שעה אמיתית?";
+/** Put off STUCK_AFTER times or more, and not done yet. */
+export const isStuck = (r: { postponed?: number | null; done_at?: unknown }) =>
+  !r.done_at && (r.postponed ?? 0) >= STUCK_AFTER;
 const NEXT_STEP = "הצעד הבא: ";
 
 async function routeSteps(sql: Sql, user: User, id: string) {
@@ -2151,21 +2172,37 @@ export function listLine(subtasks: unknown): string {
  * `voice` is the recipient's choice in the settings (VOICES); none is the classic nudnik.
  */
 export function nagBody(
-  r: { id?: string; nag_count: number; nag_lines?: string[] | null; notes: string | null; progress?: string | null; subtasks?: unknown },
+  r: {
+    id?: string; nag_count: number; nag_lines?: string[] | null; notes: string | null; progress?: string | null;
+    subtasks?: unknown; postponed?: number | null;
+  },
   from: string | null = null,
   voice?: string,
 ): string {
   const where = r.progress ? `\n📝 ${r.progress}` : "";
   const list = listLine(r.subtasks);
+  const stuck = stuckLine(r);
   if (r.nag_count === 0) {
     const v = voiceOf(voice);
-    const parts = [from, where || list ? null : r.notes?.slice(0, 80)].filter(Boolean);
-    return (parts.length ? `⏰ ${v.now} · ${parts.join(" · ")}` : `⏰ ${v.alone}`) + where + list;
+    const parts = [from, where || list || stuck ? null : r.notes?.slice(0, 80)].filter(Boolean);
+    return (parts.length ? `⏰ ${v.now} · ${parts.join(" · ")}` : `⏰ ${v.alone}`) + stuck + where + list;
   }
   const old = r.nag_lines?.length ? r.nag_lines : null;
   const line = old && r.nag_count <= old.length ? old[r.nag_count - 1] : nagLine(r.nag_count, r.id, voice);
-  return line + where + list;
+  return line + stuck + where + list;
 }
+
+/** "🤔 נדחה כבר 3 פעמים. לוותר, לפרק או לקבוע שעה אמיתית?" for a reminder put off again and again. */
+export function stuckLine(r: { postponed?: number | null; done_at?: unknown }): string {
+  return isStuck(r) ? `\n🤔 נדחה כבר ${r.postponed} פעמים. ${STUCK_QUESTION}` : "";
+}
+
+/**
+ * Where a tap on a reminder's notification goes: "מה התקדם?" (iPhone shows no buttons or
+ * reply field), or the question of one put off again and again ("תקוע?").
+ */
+export const nagUrl = (r: { id: string; postponed?: number | null; done_at?: unknown }) =>
+  isStuck(r) ? `./?r=${r.id}&stuck=1` : `./?r=${r.id}&update=1`;
 
 // ---------------------------------------------------------------- subtasks
 
@@ -2258,7 +2295,7 @@ export async function runTick(sql: Sql) {
     // The quiet hours and time zone are those of whoever does it (for "both", the partner it was handed to).
     const rows = await tx`
       select r.id, r.user_id, r.assignee_id, r.together, r.title, r.notes, r.nag_lines, r.nag_count, r.nag_every_min,
-             r.priority, r.due_at, r.progress, r.subtasks,
+             r.priority, r.due_at, r.progress, r.subtasks, r.postponed,
              c.emoji, u.tz, u.settings, o.name as owner_name, a.name as assignee_name
       from nudnik.reminders r
       join nudnik.users u on u.id = coalesce(r.assignee_id, r.user_id)
@@ -2324,7 +2361,7 @@ export async function runTick(sql: Sql) {
         title: `${r.emoji ? r.emoji + " " : ""}${r.title}`,
         body: nagBody(r, from, await voiceFor(uid, r)),
         tag: `r-${r.id}`,
-        url: `./?r=${r.id}&update=1`, // a tap opens "מה התקדם?" (iPhone shows no buttons or reply field)
+        url: nagUrl(r),
         id: r.id,
         badge: await badgeFor(uid),
       }, r.id.replaceAll("-", ""));

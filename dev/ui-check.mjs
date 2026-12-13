@@ -354,6 +354,73 @@ await page.waitForTimeout(300);
 await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
 await page.waitForTimeout(400);
 
+// "תקוע?": a note put off three times asks "לוותר, לפרק או לקבוע שעה אמיתית?"
+await fresh();
+const SHED = await page.evaluate(() => window.nudnikDemo.S.reminders.find((r) => r.title === "לסדר את המחסן").id);
+ok((await page.locator(`#view-home .sticky[data-id="${SHED}"] .stamp`).textContent()) === "תקוע?", "put off three times: the fridge says so");
+await page.evaluate((id) => window.nudnikDemo.openDetail(id), SHED);
+await page.waitForTimeout(500);
+const stuckActs = await page.$$eval("#sheet-detail .stuck-act", (bs) => bs.map((b) => b.textContent.trim()));
+ok(stuckActs.join("|") === "לוותר|לפרק|שעה אמיתית", `the note asks, with three answers: ${stuckActs.join("|")}`);
+ok((await page.locator("#sheet-detail .stuck-text").textContent()) === "לוותר, לפרק או לקבוע שעה אמיתית?", "…the question");
+await page.screenshot({ path: `${out}/stuck-note.png` });
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(400);
+// the third "later" asks by itself, in a sheet of its own
+await page.evaluate(() => {
+  const db = JSON.parse(localStorage.getItem("nudnik.demo"));
+  db.reminders.find((x) => x.title === "לקנות חלב וביצים").postponed = 2;
+  localStorage.setItem("nudnik.demo", JSON.stringify(db));
+});
+await page.reload(); await page.waitForTimeout(700);
+row = page.locator("#view-home .rrow-content", { hasText: "לקנות חלב" }).first();
+await row.scrollIntoViewIfNeeded();
+box = await row.boundingBox();
+await longPress(box.x + box.width * 0.6, box.y + box.height / 2);
+await page.locator(".menu button", { hasText: "אחר כך" }).tap();
+await page.waitForTimeout(300);
+await page.locator(".menu button", { hasText: "מחר ב־09:00" }).tap();
+await page.waitForTimeout(700);
+ok(await page.locator("#sheet-stuck[open]").count() === 1, "the third \"later\" asks by itself");
+ok((await page.locator("#sheet-stuck .stuck-question").textContent()) === "לוותר, לפרק או לקבוע שעה אמיתית?"
+  && await page.locator("#sheet-stuck .stuck-row").count() === 3, "…the question and its three answers");
+ok((await page.locator("#sheet-stuck .stuck-keep").textContent()) === "להשאיר למחר 09:00", "…and the way out keeps the new time");
+await page.screenshot({ path: `${out}/stuck-sheet.png` });
+// a real time: kept, and the count starts over
+const realIn = page.locator('#sheet-stuck input[type="datetime-local"]');
+await realIn.fill("2026-12-07T18:30");
+await realIn.evaluate((el) => el.blur());
+await page.waitForTimeout(900);
+const milk = await page.evaluate(() => window.nudnikDemo.S.reminders.find((r) => r.title === "לקנות חלב וביצים"));
+ok(!(await page.locator("#sheet-stuck[open]").count()) && milk.due_at === new Date("2026-12-07T18:30:00+02:00").toISOString()
+  && milk.postponed === 0, `a real time is its time, and the count starts over: ${milk.due_at}, ${milk.postponed}`);
+ok((await page.locator("#toast").textContent()).includes("נקבע למחר 18:30"), "the toast says when");
+// a tapped notification of a note put off again and again opens the question
+await page.goto(`${base}/index.html?demo&r=${SHED}&stuck=1`);
+await page.waitForTimeout(900);
+ok(await page.locator("#sheet-stuck[open]").count() === 1
+  && (await page.locator("#sheet-stuck .progress-title").textContent()) === "לסדר את המחסן", "its notification opens the question");
+// "לפרק": the steps, shown in its list
+await page.locator("#sheet-stuck .stuck-row", { hasText: "לפרק לצעדים" }).tap();
+await page.waitForTimeout(1800);
+const shed = await page.evaluate((id) => window.nudnikDemo.S.reminders.find((r) => r.id === id), SHED);
+ok(await page.locator("#sheet-detail[open]").count() === 1 && shed.subtasks.length >= 3 && shed.postponed === 0,
+  `broken into steps, shown in the note: ${shed.subtasks.length} steps`);
+await page.evaluate(() => document.querySelector("#sheet-detail .circle-btn.primary").click());
+await page.waitForTimeout(400);
+// "לוותר": deleted, with an undo
+await fresh();
+const SHED2 = await page.evaluate(() => window.nudnikDemo.S.reminders.find((r) => r.title === "לסדר את המחסן").id);
+await page.evaluate((id) => window.nudnikDemo.openStuck(id), SHED2);
+await page.waitForTimeout(500);
+await page.locator("#sheet-stuck .stuck-row", { hasText: "לוותר" }).tap();
+await page.waitForTimeout(700);
+ok(!(await page.evaluate((id) => window.nudnikDemo.S.reminders.some((r) => r.id === id), SHED2))
+  && (await page.locator("#toast").textContent()).includes("נמחק"), "giving up deletes it");
+await page.locator("#toast button").tap();
+await page.waitForTimeout(700);
+ok(await page.evaluate(() => window.nudnikDemo.S.reminders.some((r) => r.title === "לסדר את המחסן")), "…and the undo brings it back");
+
 console.log(errors.length ? `page errors: ${errors.join(" | ")}` : "no page errors");
 console.log(fails ? `${fails} FAILED` : "all passed");
 await browser.close();
