@@ -43,7 +43,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 await sql`delete from nudnik.users`;
 const s = await api("/session", "POST", { tz });
 check(s.status === 200, "the account is made", s.data);
-await api("/settings", "PUT", { settings: { heads_up: { enabled: false }, summary: { enabled: false }, wrap: { enabled: false } } });
+await api("/settings", "PUT", { settings: { heads_up: { enabled: false }, summary: { enabled: false }, wrap: { enabled: false }, plan: { enabled: false } } });
 async function make(item: Record<string, unknown>) {
   const res = await api("/reminders", "POST", { items: [item] });
   return res.data.reminders[0];

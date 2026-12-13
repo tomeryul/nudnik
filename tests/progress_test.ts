@@ -99,7 +99,7 @@ check(outOfQuiet("2026-12-04T14:00", { from: "13:00", to: "16:00" }) === "2026-1
 await sql`delete from nudnik.users`;
 const s = await api("/session", "POST", { tz });
 check(s.status === 200, "the account is made", s.data);
-await api("/settings", "PUT", { settings: { quiet: { enabled: false }, summary: { enabled: false }, wrap: { enabled: false } } });
+await api("/settings", "PUT", { settings: { quiet: { enabled: false }, summary: { enabled: false }, wrap: { enabled: false }, plan: { enabled: false } } });
 const userId = (await sql`select id from nudnik.users`)[0].id as string;
 
 async function make(item: Record<string, unknown>) {
