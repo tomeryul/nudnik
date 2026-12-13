@@ -1240,6 +1240,7 @@ a.row:active, button.row:active { background: var(--fill); }
 }
 [dir="rtl"] .toast { padding: 10px 18px 10px 10px; }
 .toast.show { transform: none; opacity: 1; pointer-events: auto; }
+.toast.in-sheet { inset-inline: var(--margin); inset-block-end: calc(max(14px, env(safe-area-inset-bottom)) + 10px); }
 .toast-text { flex: 1; font-size: 0.94rem; font-weight: 600; }
 .toast .btn { min-block-size: 36px; background: rgba(255, 255, 255, .16); color: inherit; padding-inline: 16px; box-shadow: none; }
 
@@ -1457,6 +1458,28 @@ a.row:active, button.row:active { background: var(--fill); }
 .sub-add { flex: 1; min-inline-size: 0; border: 0; outline: none; background: transparent; padding: 0;
   color: var(--ink); font-size: max(16px, 1rem); }
 .sub-add::placeholder { color: var(--ink-3); }
+/* a step's time ("לפרק לצעדים"), under its text: a tap changes it */
+.sub-body { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.sub-when {
+  position: relative; align-self: flex-start; display: inline-flex; align-items: center; gap: 5px;
+  min-block-size: 24px; padding: 2px 9px; border-radius: 7px; background: var(--fill); color: var(--ink-2);
+  font-size: .8rem; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.sub-when svg { inline-size: 12px; block-size: 12px; flex: none; }
+.sub-when.next { color: var(--pen); }
+.sub-text.done + .sub-when { display: none; }
+/* "לפרק לצעדים": Claude suggests steps for a note with nothing left on its list */
+.plan-row { --inset: 50px; gap: 0; min-block-size: 54px; padding-block: 8px; font: inherit; cursor: pointer; }
+.plan-icon {
+  flex: none; display: grid; place-items: center; inline-size: 23px; block-size: 23px; margin-inline: 2px 14px;
+  border-radius: 50%; background: linear-gradient(135deg, #8B7CFF, #5A45E6); color: #fff;
+}
+.plan-icon svg { inline-size: 14px; block-size: 14px; }
+.plan-text { display: flex; flex-direction: column; gap: 1px; min-inline-size: 0; }
+.plan-title { display: inline-flex; align-items: center; gap: 6px; color: var(--pen); font-size: max(16px, 1rem); font-weight: 600; }
+.plan-title .spinner { inline-size: 14px; block-size: 14px; }
+.plan-text small { color: var(--ink-2); font-size: .8rem; line-height: 1.3; }
+.plan-row:disabled { cursor: default; }
 .meta.list-count { color: var(--pen); font-weight: 700; }
 .sticky-list { font-size: 1.05rem; }
 

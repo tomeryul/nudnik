@@ -267,6 +267,22 @@ export function heuristicSteps(task) {
   return [`10 דקות רק להתחיל: ${first}`.slice(0, 60), "לרשום מה עוד חסר כדי לסיים", "לסגור את מה שנשאר", "לוודא שזה גמור ולסמן בוצע"];
 }
 
+// Offline stand-in for "לפרק לצעדים": plain steps, the first in an hour, then one a day at
+// 19:00, the last one before the task's own time (the server checks the times again).
+export function heuristicPlan(task, nowLocal) {
+  const first = (task.open_items || [])[0] || task.title || "";
+  const texts = [`רבע שעה להתחיל: ${first}`.slice(0, 60), "לרשום מה צריך ומה חסר", "לעשות את החלק הגדול", "לסגור את מה שנשאר"];
+  const now = fromLocal(nowLocal);
+  const day = (n) => toLocal(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + n, 19, 0)));
+  const due = task.due_local || null;
+  return texts.map((text, i) => {
+    if (task.timed === false) return { text, when: null };
+    let when = i === 0 ? toLocal(new Date(now.getTime() + 3600e3)) : day(i);
+    if (due && when > due) when = i === texts.length - 1 ? due : null;
+    return { text, when };
+  });
+}
+
 // Offline stand-in for a question in the search: "מה יש לי מחר?", "מתי שילמתי ארנונה?",
 // "תזיז את כל מה שבשישי לראשון". Matches days and words; no understanding beyond that.
 export function heuristicAsk(question, reminders, nowLocal) {

@@ -23,7 +23,8 @@
 //   DELETE /partner              unlink: every shared reminder goes back to whoever made it
 //   POST /place                  iPhone Shortcuts automation: arrived at / left a place (fires waiting reminders)
 //   POST /keychain               no-op target of the "save the personal code" form (iCloud Keychain)
-//   POST /reminders/:id/steps    "תקוע?": Claude breaks a reminder put off again and again into small steps
+//   POST /reminders/:id/steps    "תקוע?": Claude breaks a reminder put off again and again into small steps;
+//                                {plan: true} ("לפרק לצעדים"): a big goal into steps, each with its time
 //   GET  /search?q=              every reminder whose title, notes or list has the words, done ones too (no Claude)
 //   POST /ask                    a question about the reminders ("מה יש לי מחר?"): an answer, and changes to confirm
 import { unzipSync } from "npm:fflate@0.8.2";
@@ -34,7 +35,7 @@ import {
   looksLikeCommand, type Meter, MODEL, NAG_CHOICES, noteForModel, type NowInfo, ORGANIZE_EFFORT, organize, PARSE_EFFORT,
   type ParsedReminder, parseNote, PARSE_THINKING, type PartnerNames, type OrganizePlan, type Place, PLACES, priceCard,
   PROGRESS_EFFORT, readCommands, readProgress, remindersMentioned, type SharedImage, breakSteps, askNudnik, type AskReminder,
-  STEPS_EFFORT, ASK_EFFORT,
+  STEPS_EFFORT, ASK_EFFORT, planSteps, PLAN_EFFORT,
 } from "./ai.ts";
 import { type HeadsUpItem, planHeadsUps } from "./headsup.ts";
 import { hebrewDateText, holidayLines, restWindowEnd, SHABBAT_CITIES } from "./calendar.ts";
@@ -836,8 +837,26 @@ async function updateReminder(sql: Sql, user: User, id: string, b: Record<string
     }
   }
 
+  // An undo ("ביטול" after breaking it into steps) puts back what was there: its list, its
+  // time and where it stood. Moving its time back is not putting it off.
+  if (b.restore === true) {
+    putOff = false;
+    if (b.progress === null || typeof b.progress === "string") set.progress = str(b.progress, 200);
+  }
+
   const now = new Date();
   const curRepeat = asRepeat(cur.repeat);
+  // A planned list ("לפרק לצעדים"): the note comes up at its next step's time, when that is
+  // still ahead. Not when this edit sets the time itself or closes it, nor on a note that
+  // repeats or waits for a place (their steps have no times).
+  if (list && !cur.done_at && !curRepeat && !cur.place && [b.due_at, b.snooze_min, b.snooze_until, b.repeat, b.place, b.done, b.skip, b.unskip]
+    .every((x) => x === undefined)) {
+    const at = list.find((x) => !x.done)?.at;
+    const when = at ? new Date(at) : null;
+    if (when && when > now && (!cur.due_at || when.getTime() !== new Date(cur.due_at).getTime())) {
+      Object.assign(set, { due_at: when, next_nag_at: when, nag_count: 0, last_nagged_at: null });
+    }
+  }
   if (b.due_at !== undefined) {
     const due = isoOrNull(b.due_at, "due_at");
     if (due && cur.due_at && due > new Date(cur.due_at)) movedLater = true;
@@ -1139,7 +1158,8 @@ async function progressUpdate(sql: Sql, user: User, id: string, text: string) {
 export const STUCK_AFTER = 3;
 const NEXT_STEP = "הצעד הבא: ";
 
-async function routeSteps(sql: Sql, user: User, id: string) {
+async function routeSteps(sql: Sql, req: Request, user: User, id: string) {
+  const b = await body(req);
   const [cur]: any[] = await sql`
     select id, title, notes, progress, subtasks, repeat, due_at, done_at, place, postponed from nudnik.reminders
     where id = ${id} and ${VISIBLE_TO(sql, user.id)}`;
@@ -1148,6 +1168,7 @@ async function routeSteps(sql: Sql, user: User, id: string) {
   if (!aiConfigured()) throw new AiError("ai_unavailable");
   const items = cleanSubtasks(cur.subtasks) ?? [];
   await countAiCall(sql, user);
+  if (b.plan === true) return json(await planReminder(sql, user, cur, items));
   const { steps } = await breakSteps({
     title: cur.title,
     notes: cur.notes,
@@ -1175,6 +1196,47 @@ async function routeSteps(sql: Sql, user: User, id: string) {
     where id = ${id}`;
   const res = await updateReminder(sql, user, id, patch, { putOff: false });
   return json({ ...res, steps, next_at: res.reminder.next_nag_at ?? res.reminder.due_at });
+}
+
+// ---------------------------------------------------------------- "לפרק לצעדים"
+//
+// A big goal ("לסדר את הדירה", "לארגן יום הולדת") becomes steps in its list, each with
+// the time to do it (the item's `at`). The note comes up at its next step's time: now
+// at the first one, and with every tick at the one after it (updateReminder). Every step
+// is before the note's own time, so planning only moves it earlier. A repeating note,
+// or one that waits for a place, gets steps without times and keeps its own.
+
+async function planReminder(sql: Sql, user: User, cur: any, items: Subtask[]) {
+  const now = new Date();
+  const q = user.settings.quiet;
+  const timed = !asRepeat(cur.repeat) && !cur.place;
+  const { steps } = await planSteps({
+    title: cur.title,
+    notes: cur.notes,
+    progress: cur.progress && !cur.progress.startsWith(NEXT_STEP) ? cur.progress : null,
+    open_items: items.filter((x) => !x.done).map((x) => x.text),
+    due_local: cur.due_at && new Date(cur.due_at) > now ? localOf(cur.due_at, user.tz) : null,
+    timed,
+  }, nowInfo(user.tz, now), { quiet: q.enabled ? { from: q.from, to: q.to } : null, meter: meter(sql, user.id, "steps") });
+  const made: Subtask[] = steps.map((s) => ({
+    id: newSubtaskId(), text: s.text, done: false,
+    ...(timed && s.at_local ? { at: zonedToUtc(s.at_local, user.tz).toISOString() } : {}),
+  }));
+  // Like "תקוע?": the steps take the place of the first open item, or make the list.
+  const at = items.findIndex((x) => !x.done);
+  const list = at < 0 ? [...items, ...made] : [...items.slice(0, at), ...made, ...items.slice(at + 1)];
+  // Marked first, so the notifications say which step is next, and that follows the ticks.
+  await sql`
+    update nudnik.reminders set progress = ${NEXT_STEP}, progress_at = ${now}, postponed = 0
+    where id = ${cur.id}`;
+  // The list carries the times: updateReminder moves the note to the first step's.
+  const res = await updateReminder(sql, user, cur.id, { subtasks: list }, { putOff: false });
+  return {
+    ...res,
+    steps: made.map((x) => x.text),
+    plan: made.map((x) => ({ text: x.text, at: x.at ?? null })),
+    next_at: res.reminder.next_nag_at ?? res.reminder.due_at,
+  };
 }
 
 // ---------------------------------------------------------------- search and questions
@@ -2174,6 +2236,7 @@ export interface Subtask {
   id: string;
   text: string;
   done: boolean;
+  at?: string; // a step's time ("לפרק לצעדים"), ISO: the note comes up then, once the steps before it are ticked
 }
 export const MAX_SUBTASKS = 60;
 export const SUBTASK_LEN = 200;
@@ -2191,14 +2254,15 @@ export function cleanSubtasks(v: unknown): Subtask[] | null {
     if (!text) continue;
     const id = typeof x?.id === "string" && SUBTASK_ID.test(x.id) && !seen.has(x.id) ? x.id : newSubtaskId();
     seen.add(id);
-    out.push({ id, text, done: x?.done === true });
+    const at = typeof x?.at === "string" && x.at.length <= 40 ? new Date(x.at) : null;
+    out.push(at && !isNaN(at.getTime()) ? { id, text, done: x?.done === true, at: at.toISOString() } : { id, text, done: x?.done === true });
   }
   return out;
 }
 
-/** The list for the next time of a repeating reminder: the same items, none ticked. */
+/** The list for the next time of a repeating reminder: the same items, none ticked (and no step times). */
 export function freshSubtasks(v: unknown): Subtask[] {
-  return (cleanSubtasks(v) ?? []).map((x) => ({ ...x, done: false }));
+  return (cleanSubtasks(v) ?? []).map(({ at: _at, ...x }) => ({ ...x, done: false }));
 }
 
 /** Who gets a reminder's nags: whoever does it (both, for "both"). */
@@ -2242,7 +2306,7 @@ async function rollMissedRepeats(sql: Sql, now: Date) {
       update nudnik.reminders
       set due_at = ${due}, next_nag_at = ${due}, nag_count = 0, last_nagged_at = null, updated_at = now(),
           subtasks = (
-            select coalesce(jsonb_agg(case when jsonb_typeof(x) = 'object' then x || '{"done": false}' else x end order by i), '[]')
+            select coalesce(jsonb_agg(case when jsonb_typeof(x) = 'object' then (x - 'at') || '{"done": false}' else x end order by i), '[]')
             from jsonb_array_elements(subtasks) with ordinality as t(x, i))
       where id = ${r.id} and done_at is null`;
     rolled++;
@@ -2586,7 +2650,7 @@ async function routeAiCheck(sql: Sql, req: Request) {
     model: MODEL,
     defaults: {
       parse: PARSE_EFFORT, parse_thinking: PARSE_THINKING !== false, chat: CHAT_EFFORT, chat_thinking: CHAT_THINKING,
-      organize: ORGANIZE_EFFORT, progress: PROGRESS_EFFORT, steps: STEPS_EFFORT, ask: ASK_EFFORT,
+      organize: ORGANIZE_EFFORT, progress: PROGRESS_EFFORT, steps: STEPS_EFFORT, plan: PLAN_EFFORT, ask: ASK_EFFORT,
     },
   };
   if (b.mode === "command") {
@@ -2652,6 +2716,23 @@ async function routeAiCheck(sql: Sql, req: Request) {
       postponed: Number.isInteger(t.postponed) ? Math.max(0, t.postponed) : STUCK_AFTER,
     }, { effort, system, meter: meter(sql, null, "check") });
     return json({ ...meta, ms: Date.now() - started, ...out });
+  }
+  if (b.mode === "plan") {
+    // { task: { title, notes?, progress?, open_items?: [..], due_local?, timed? }, now_local?, quiet? } — "לפרק לצעדים".
+    // quiet: {from, to} (default 22:30–07:30), or null for none.
+    const now = nowInfo(tz, isLocalDateTime(b.now_local) ? zonedToUtc(b.now_local, tz) : new Date());
+    const t = b.task ?? {};
+    const quiet = b.quiet === null ? null
+      : { from: isHm(b.quiet?.from) ? b.quiet.from : "22:30", to: isHm(b.quiet?.to) ? b.quiet.to : "07:30" };
+    const out = await planSteps({
+      title: str(t.title, 300) ?? "",
+      notes: str(t.notes, 2000),
+      progress: str(t.progress, 200),
+      open_items: (Array.isArray(t.open_items) ? t.open_items : []).map((x: unknown) => str(x, 200)).filter(Boolean) as string[],
+      due_local: isLocalDateTime(t.due_local) && t.due_local > now.local ? t.due_local : null,
+      timed: t.timed !== false,
+    }, now, { quiet, effort, system, meter: meter(sql, null, "check") });
+    return json({ ...meta, now: now.local, ms: Date.now() - started, ...out });
   }
   if (b.mode === "ask") {
     // { text, open: [{ title, due_local?, repeat?, progress?, place? }], done: [{ title, due_local?, done_local }], now_local? }
@@ -2991,7 +3072,7 @@ export async function handle(req: Request): Promise<Response> {
       return await routeProgress(sql, req, user, parts[1]);
     }
     if (parts[0] === "reminders" && parts.length === 3 && isUuid(parts[1]) && parts[2] === "steps" && m === "POST") {
-      return await routeSteps(sql, user, parts[1]);
+      return await routeSteps(sql, req, user, parts[1]);
     }
     if (path === "/search" && m === "GET") return await routeSearch(sql, req, user);
     if (path === "/ask" && m === "POST") return await routeAsk(sql, req, user);

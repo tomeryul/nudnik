@@ -1,6 +1,6 @@
 // Demo backend: same interface as the real API, stored in localStorage.
 // Used when no server is configured (e.g. a design preview).
-import { heuristicAsk, heuristicCommands, heuristicOrganize, heuristicParse, heuristicProgress, heuristicSteps } from "./parse-heuristic.js";
+import { heuristicAsk, heuristicCommands, heuristicOrganize, heuristicParse, heuristicPlan, heuristicProgress, heuristicSteps } from "./parse-heuristic.js";
 import { leadTime, nowLocal, PRIORITY_NAG, toLocalInput } from "./ui.js";
 
 const STORE = "nudnik.demo";
@@ -69,7 +69,8 @@ function demoNext(rule, dueIso) {
 /** A list as the server keeps it: [{id, text, done}] (plain strings come from the parser). */
 const subId = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
 const demoList = (v) => (Array.isArray(v) ? v : [])
-  .map((x) => (typeof x === "string" ? { id: subId(), text: x, done: false } : { id: x.id || subId(), text: String(x.text || ""), done: x.done === true }))
+  .map((x) => (typeof x === "string" ? { id: subId(), text: x, done: false }
+    : { id: x.id || subId(), text: String(x.text || ""), done: x.done === true, ...(x.at ? { at: x.at } : {}) }))
   .filter((x) => x.text.trim()).slice(0, 60);
 
 /** The first time of a new series with no time given: tomorrow at 09:00. */
@@ -204,6 +205,14 @@ export class MockApi {
       const next = (r.subtasks || []).find((x) => !x.done);
       r.progress = next ? NEXT_STEP + next.text : null;
     }
+    // Like the server: an undo puts back where it stood and isn't a put-off.
+    if (patch.restore) { putOff = false; if (patch.progress !== undefined) r.progress = patch.progress; }
+    // Like the server: a planned list moves the note to its next step's time, when still ahead.
+    if ((patch.subtasks !== undefined || patch.check) && !wasDone && !r.repeat && !r.place &&
+      ["due_at", "snooze_min", "snooze_until", "repeat", "place", "done", "skip", "unskip"].every((k) => patch[k] === undefined)) {
+      const at = (r.subtasks || []).find((x) => !x.done)?.at;
+      if (at && new Date(at) > now && at !== r.due_at) Object.assign(r, { due_at: at, next_nag_at: at, nag_count: 0 });
+    }
     if (patch.due_at !== undefined) {
       r.due_at = patch.due_at; r.next_nag_at = patch.due_at; r.nag_count = 0;
       if (patch.due_at) r.place = null;
@@ -265,7 +274,8 @@ export class MockApi {
     return copy({ reminder: r, next, removed, categories: this.cats() });
   }
   /** "תקוע?": steps by rough rules instead of Claude, into the list; the first one in half an hour. */
-  async steps(id) {
+  async steps(id, body = {}) {
+    if (body.plan) return this.plan(id);
     await wait(1100);
     const r = this.db.reminders.find((x) => x.id === id);
     if (!r) throw new Error("not found");
@@ -281,6 +291,26 @@ export class MockApi {
     if (!r.place && (!r.due_at || new Date(r.due_at) > new Date(first))) Object.assign(patch, r.repeat ? { snooze_until: first } : { due_at: first });
     const res = await this.updateReminder(id, patch, { putOff: false });
     return { ...res, steps, next_at: res.reminder.next_nag_at || res.reminder.due_at };
+  }
+  /** "לפרק לצעדים": steps with times by rough rules instead of Claude; the note comes up at the first. */
+  async plan(id) {
+    await wait(1100);
+    const r = this.db.reminders.find((x) => x.id === id);
+    if (!r) throw new Error("not found");
+    const items = r.subtasks || [];
+    const local = (iso) => toLocalInput(new Date(iso));
+    const timed = !r.repeat && !r.place;
+    const due = timed && r.due_at && new Date(r.due_at) > new Date() ? local(r.due_at) : null;
+    const made = heuristicPlan({ title: r.title, open_items: items.filter((x) => !x.done).map((x) => x.text), due_local: due, timed }, local(new Date()))
+      .map((s, i) => ({ id: subId(), text: s.text, done: false,
+        ...(timed && (s.when || i === 0) ? { at: new Date(s.when || Date.now() + 30 * 60000).toISOString() } : {}) }));
+    const at = items.findIndex((x) => !x.done);
+    const list = at < 0 ? [...items, ...made] : [...items.slice(0, at), ...made, ...items.slice(at + 1)];
+    r.progress = NEXT_STEP;
+    r.progress_at = new Date().toISOString();
+    r.postponed = 0;
+    const res = await this.updateReminder(id, { subtasks: list }, { putOff: false });
+    return { ...res, steps: made.map((x) => x.text), plan: made.map((x) => ({ text: x.text, at: x.at || null })), next_at: res.reminder.next_nag_at || res.reminder.due_at };
   }
   /** Like the server's search: every word in the title, notes or list. */
   async search(q) {
