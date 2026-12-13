@@ -75,6 +75,8 @@ class HttpApi {
   applyOrganize(plan) { return this.req("/organize/apply", { method: "POST", body: { plan } }); }
   /** Claude tokens used: today, this month and in all, for this account and the whole app. */
   usage() { return this.req("/usage"); }
+  /** The weekly summary as it stands now: done this week, put off again and again, maybe not needed. No Claude. */
+  weekly() { return this.req("/weekly"); }
   subscribe(subscription) { return this.req("/push/subscribe", { method: "POST", body: { subscription } }); }
   unsubscribe(endpoint) { return this.req("/push/unsubscribe", { method: "POST", body: { endpoint } }); }
   testPush() { return this.req("/push/test", { method: "POST", body: {} }); }

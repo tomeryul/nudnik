@@ -18,11 +18,12 @@ const DEFAULT_SETTINGS = {
   quiet: { enabled: true, from: "22:30", to: "07:30" },
   summary: { enabled: true, at: "08:00" },
   wrap: { enabled: true, at: "21:00" },
+  weekly: { enabled: true, at: "10:00" }, // Fridays
   shabbat: { enabled: false, city: "jerusalem" },
   heads_up: { enabled: true },
   voice: "classic",
 };
-const NESTED = ["quiet", "summary", "wrap", "shabbat", "heads_up"];
+const NESTED = ["quiet", "summary", "wrap", "weekly", "shabbat", "heads_up"];
 /** How the nudnik nags (the server's VOICES): a name, and one line of each to hear it. */
 const VOICES = [
   ["classic", "נודניק קלאסי", "אני לא מוותר. רק לסמן בוצע ונשתוק"],
@@ -71,6 +72,7 @@ const S = {
   placeEvent: null, // the last place automation that reached the server: { place, at }
   usage: null, // Claude tokens used (GET /usage), loaded when Settings opens
   daily: [], // the last morning and evening messages: [{ kind: "summary" | "wrap", title, body, url, sent_at }]
+  weekly: null, // the last Friday summary: { week_of, title, body, url, data: { done, postponed, stale }, sent_at }
 };
 const scrollPos = {};
 
@@ -233,7 +235,7 @@ function saveCache() {
   try {
     localStorage.setItem(CACHE, JSON.stringify({
       categories: S.categories, reminders: S.reminders, settings: S.settings, share: S.share,
-      me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent, daily: S.daily, intake: S.intake,
+      me: S.me, partner: S.partner, invite: S.invite, placeEvent: S.placeEvent, daily: S.daily, weekly: S.weekly, intake: S.intake,
     }));
   } catch { /* storage full or blocked */ }
 }
@@ -539,6 +541,7 @@ function reminderRow(r, now, { showCategory = true, when = null, showWho = true 
   else if (r.due_at && !r.done_at && !when) meta.push(h("span", { class: "meta" }, icon("clock"), formatDue(r.due_at, now)));
   const waiting = waitingMark(r);
   if (waiting) meta.push(h("span", { class: "meta waiting" }, icon("cloudOff"), waiting));
+  if (isStuck(r)) meta.push(h("span", { class: "meta stuck" }, putOffText(r.postponed)));
   if (r.progress && !r.done_at) meta.push(h("span", { class: "meta progress" }, icon("pencil"), h("span", {}, r.progress)));
   if (waitsForPlace(r)) meta.push(h("span", { class: "meta place" }, icon("pin"), placeText(r.place)));
   if (r.repeat && !r.done_at) meta.push(h("span", { class: "meta" }, icon("repeat"), repeatText(r.repeat)));
@@ -723,24 +726,31 @@ async function snooze(id, patch, label) {
     upsertReminder(res.reminder);
     saveCache();
     render();
-    // The third time (and the sixth…) it was put off: maybe it's too big to start.
+    toast(`נודניק ${label}`);
+    // The third time (and the sixth…) it was put off: "לוותר, לפרק או לקבוע שעה אמיתית?"
     const n = res.reminder.postponed || 0;
-    if (n >= STUCK_AFTER && n % STUCK_AFTER === 0 && toDo(res.reminder)) {
-      toast(`נודניק ${label}. כבר ${n} פעמים… תקוע?`, { label: "לפרק לצעדים", run: () => breakIntoSteps(id) });
-    } else toast(`נודניק ${label}`);
+    if (isStuck(res.reminder) && n % STUCK_AFTER === 0) openStuck(id, { fresh: true });
   } catch (e) {
     toast(errorText(e));
   }
 }
 
 // ------------------------------------------------------------ "תקוע?"
-/** From the third time a reminder is put off, the app offers to break it into small steps. */
+/**
+ * From the third time a reminder is put off (״אחר כך״, or its time moved later), the app
+ * asks "לוותר, לפרק או לקבוע שעה אמיתית?": give it up (delete it, or hand it back), break
+ * it into small steps (Claude, one tap), or pick a time to keep (`real_time`: the count
+ * starts over). It asks by itself the third time (and the sixth…), when its notification
+ * is tapped, and on the note. Rules only: asking costs nothing.
+ */
 const STUCK_AFTER = 3;
+const STUCK_QUESTION = "לוותר, לפרק או לקבוע שעה אמיתית?";
 const isStuck = (r) => !r.done_at && (r.postponed || 0) >= STUCK_AFTER && toDo(r);
+const putOffText = (n) => `נדחה כבר ${n} פעמים`;
 
-/** One small call to Claude: the steps go into the reminder's list, and the first one comes up soon. */
+/** One small call to Claude: the steps go into the reminder's list, and the first one comes up soon. True when it worked. */
 async function breakIntoSteps(id, btn) {
-  if (S.config?.ai === false) { toast("Claude עוד לא מחובר"); return; }
+  if (S.config?.ai === false) { toast("Claude עוד לא מחובר"); return false; }
   if (btn) { btn.disabled = true; btn.replaceChildren(h("span", { class: "spinner" }), "מפרק…"); }
   try {
     const res = await api.steps(id);
@@ -755,21 +765,172 @@ async function breakIntoSteps(id, btn) {
     updateBadge();
     const when = res.next_at && new Date(res.next_at) > new Date() ? `, ואזכיר על הראשון ${formatDue(res.next_at)}` : "";
     toast(`${res.steps.length} צעדים קטנים${when}`);
+    return true;
   } catch (e) {
     toast(errorText(e));
     if (btn && D?.id === id) renderDetail();
+    return false;
   }
 }
 
+/** "לוותר": deleted (a repeating one asks: only this time, or all of them), or handed back to the partner who sent it. */
+function giveUp(r) {
+  if (isMine(r)) removeReminder(r.id);
+  else handOver(r.id, "partner");
+}
+
+/** "לקבוע שעה אמיתית": this time's time, picked to be kept. Not putting it off: the count starts over. */
+async function keepRealTime(id, iso) {
+  const r = S.reminders.find((x) => x.id === id);
+  if (!r || !iso) return;
+  const prev = { ...r };
+  Object.assign(r, { due_at: iso, next_nag_at: iso, nag_count: 0, place: null, postponed: 0 });
+  render();
+  try {
+    const res = await net.updateReminder(id, { real_time: iso });
+    upsertReminder(res.reminder);
+    saveCache();
+    render();
+    updateBadge();
+    toast(`נקבע ל${formatDue(iso)}. הפעם בלי ״אחר כך״ 💪`);
+  } catch (e) {
+    Object.assign(r, prev);
+    render();
+    toast(errorText(e));
+  }
+}
+
+/** The time a real time starts from on the wheels: the note's own time when it's ahead, else the next round hour. */
+function realTimeStart(r, now = new Date()) {
+  if (r.due_at && new Date(r.due_at) > now) return new Date(r.due_at);
+  const d = new Date(now);
+  d.setMinutes(0, 0, 0);
+  d.setHours(d.getHours() + 1);
+  return d;
+}
+/** A native date and time field over `target` (a row or a button): a tap opens the wheels; `onKeep` runs when they close. */
+function realTimeInput(r, onPick, onKeep) {
+  let picked = null;
+  return pickerInput({
+    type: "datetime-local", "aria-label": "לקבוע שעה אמיתית",
+    value: toLocalInput(realTimeStart(r)), min: toLocalInput(new Date()),
+  }, {
+    onPick: (v) => {
+      if (!v) return false;
+      picked = new Date(v).toISOString();
+      onPick?.(picked);
+    },
+    onDone: () => { if (picked) onKeep(picked); },
+  });
+}
+
+// The question in a sheet of its own: by itself the third time, and from a tapped notification.
+let SK = null; // { id, busy: "steps" | null, fresh }
+function openStuck(id, { fresh = false } = {}) {
+  const r = S.reminders.find((x) => x.id === id);
+  if (!r) { toast("התזכורת לא נמצאה"); return; }
+  if (!isStuck(r)) { openDetail(id); return; } // already answered (or done): the note itself
+  SK = { id, busy: null, fresh };
+  renderStuck();
+  openSheet($("#sheet-stuck"));
+}
+function closeStuck() {
+  closeSheet($("#sheet-stuck"));
+  SK = null;
+}
+
+function renderStuck() {
+  const d = $("#sheet-stuck");
+  if (!SK) return;
+  const r = S.reminders.find((x) => x.id === SK.id);
+  if (!r || r.done_at) { closeStuck(); return; }
+  const now = new Date();
+  const busy = Boolean(SK.busy);
+  const head = h("div", { class: "sheet-head" },
+    h("div", { class: "sheet-grabber" }),
+    h("div", { class: "sheet-bar" },
+      h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeStuck }, icon("xmark")),
+      h("h2", { id: "stuck-title" }, "תקוע?"),
+      h("span", {})));
+
+  const rc = catById(r.category_id);
+  const overdue = isOverdue(r, now);
+  const when = overdue ? `באיחור של ${formatAgo(r.due_at, now)}` : r.due_at ? formatDue(r.due_at, now) : "בלי מועד";
+  const note = h("div", { class: `hero stuck-note tone-${overdue ? "yellow" : toneOf(rc)}` },
+    rc ? h("div", { class: "hero-cat" }, catTag(rc)) : null,
+    h("div", { class: "progress-title hand" }, r.title),
+    h("div", { class: "stuck-times hand" }, putOffText(r.postponed)),
+    h("div", { class: `hero-status hand ${overdue ? "" : "ok"}` }, SK.fresh && !overdue ? `עכשיו: ${when}` : when));
+
+  const timeText = h("span", {}, formatDue(realTimeStart(r, now).toISOString(), now));
+  const choice = (iconName, color, title, sub, extra = null) => [
+    settingIcon(iconName, color),
+    h("span", { class: "row-title stuck-choice" }, h("strong", {}, title), h("span", { class: "stuck-sub" }, sub)),
+    extra,
+  ];
+  const theirs = !isMine(r);
+  const giveUpRow = h("button", {
+    class: "row stuck-row", disabled: busy,
+    onclick: () => { closeStuck(); giveUp(r); },
+  }, choice("trash", "var(--c-red)", "לוותר",
+    theirs ? `להחזיר ${toP()}`
+      : r.repeat ? "על הפעם הזו, או על כל הפעמים"
+      : "זה כבר לא חשוב: למחוק את הפתק"));
+  const stepsRow = h("button", {
+    class: "row stuck-row", disabled: busy,
+    onclick: async () => {
+      const id = r.id;
+      SK.busy = "steps";
+      renderStuck();
+      const done = await breakIntoSteps(id);
+      if (SK?.id !== id) return;
+      closeStuck();
+      if (done) openDetail(id); // the steps, in its list
+    },
+  }, choice("sparkles", "var(--c-blue)", SK.busy === "steps" ? "מפרק…" : "לפרק לצעדים",
+    "Claude יפרק לצעדים קטנים, ואזכיר על הראשון",
+    SK.busy === "steps" ? h("span", { class: "spinner" }) : null));
+  const timeRow = h("label", { class: `row stuck-row${busy ? " is-busy" : ""}` },
+    ...choice("clock", "var(--c-orange)", "לקבוע שעה אמיתית", "שעה שבאמת מתאימה, בלי עוד ״אחר כך״",
+      h("span", { class: "time-pill" }, timeText)),
+    busy ? null : realTimeInput(r, (iso) => { timeText.textContent = formatDue(iso); },
+      (iso) => { const id = r.id; closeStuck(); keepRealTime(id, iso); }));
+
+  const body = h("div", { class: "sheet-body" },
+    note,
+    h("p", { class: "stuck-question hand", id: "stuck-question" }, STUCK_QUESTION),
+    h("section", { class: "section" },
+      h("div", { class: "list", role: "group", "aria-labelledby": "stuck-question" }, giveUpRow, stepsRow, timeRow)),
+    h("button", { class: "btn btn-plain btn-block stuck-keep", disabled: busy, onclick: closeStuck },
+      SK.fresh && r.due_at ? `להשאיר ל${formatDue(r.due_at, now)}` : "לא עכשיו"));
+  fillSheet(d, `${SK.id}:${SK.busy || ""}`, head, body);
+}
+
+/** On the note: a slip with the question and its three answers. */
 function stuckCard(r) {
-  const btn = h("button", { class: "btn btn-small btn-prominent" }, icon("sparkles"), "לפרק לצעדים");
-  btn.addEventListener("click", () => breakIntoSteps(r.id, btn));
+  const steps = h("button", { class: "stuck-act steps" }, icon("sparkles"), h("span", {}, "לפרק"));
+  steps.addEventListener("click", () => breakIntoSteps(r.id, steps));
+  const giveUpBtn = h("button", {
+    class: "stuck-act give-up",
+    onclick: async () => {
+      if (isMine(r)) { deleteFromDetail(r); return; }
+      const id = r.id;
+      await saveDetail({ quiet: true });
+      handOver(id, "partner");
+    },
+  }, icon(isMine(r) ? "trash" : "handBack"), h("span", {}, "לוותר"));
+  const time = h("label", { class: "stuck-act real-time" }, icon("clock"), h("span", {}, "שעה אמיתית"),
+    realTimeInput(r, null, async (iso) => {
+      const id = r.id;
+      await saveDetail({ quiet: true }); // the note's own edits first
+      keepRealTime(id, iso);
+    }));
   return h("div", { class: "stuck-card" },
     h("div", { class: "stuck-head" },
       h("strong", { class: "hand" }, "תקוע?"),
-      h("span", { class: "stuck-count" }, `נדחה כבר ${r.postponed} פעמים`)),
-    h("p", { class: "stuck-text" }, "Claude יפרק את זה לצעדים קטנים, ואזכיר על הראשון."),
-    btn);
+      h("span", { class: "stuck-count" }, putOffText(r.postponed))),
+    h("p", { class: "stuck-text" }, STUCK_QUESTION),
+    h("div", { class: "stuck-acts" }, giveUpBtn, steps, time));
 }
 
 /** Hands a reminder over: to the partner, back to me, or to both of us. */
@@ -1004,7 +1165,7 @@ function stickyNote(r, now, i) {
     icon("bell"), String(r.nag_count)) : null;
   const open = h("button", { class: "sticky-open", onclick: () => openDetail(r.id) },
     h("span", { class: "sticky-top" },
-      h("span", { class: "stamp" }, overdue ? "באיחור" : "חשוב"),
+      h("span", { class: "stamp" }, isStuck(r) ? "תקוע?" : overdue ? "באיחור" : "חשוב"),
       label ? h("span", { class: "sticky-cat" }, label) : null),
     h("span", { class: "sticky-title hand" }, r.title),
     h("span", { class: "sticky-when hand" },
@@ -1148,7 +1309,7 @@ function renderHome() {
     body.push(otherDay(sel, now));
   } else {
     const g = groupReminders(now);
-    body.push(dailyNote(now));
+    body.push(weeklyNote(now), dailyNote(now));
     if (g.fridge.length) {
       body.push(h("h2", { class: "fridge-label" }, icon("bellRing"), "על המקרר"),
         h("div", { class: "fridge" }, g.fridge.map((r, i) => stickyNote(r, now, i))));
@@ -1438,6 +1599,178 @@ function dailyMessage(d, latest) {
   msg.append(toggle, body);
   setFolded(!dailyOpen.has(d.sent_at));
   return msg;
+}
+
+// ============================================================ the weekly summary (Fridays)
+// Fridays at 10:00 נודניק sends what was done this week, what keeps being put off, and what
+// is maybe not needed anymore (rules on the server, no Claude). It stays on home over the
+// weekend as a little note; its button opens the list, to delete, close or move each one.
+const WEEK_SEEN = "nudnik.weekSeen"; // the sent_at of the weekly note that was put away
+const weekSeen = () => { try { return localStorage.getItem(WEEK_SEEN); } catch { return null; } };
+let W = null; // the open weekly sheet: { data, handled: ids acted on here (kept, moved, broken down) }
+
+/** "3 ימים", "שבועיים", "חודש", as the server says it (weekly.ts spanText). */
+function spanText(d) {
+  if (d < 7) return d === 1 ? "יום" : d === 2 ? "יומיים" : `${d} ימים`;
+  if (d < 28) { const w = Math.round(d / 7); return w === 1 ? "שבוע" : w === 2 ? "שבועיים" : `${w} שבועות`; }
+  const m = Math.round(d / 30);
+  return m <= 1 ? "חודש" : m === 2 ? "חודשיים" : `${m} חודשים`;
+}
+const weekWhy = (it) => it.why === "postponed" ? `נדחה ${it.n === 2 ? "פעמיים" : `${it.n} פעמים`}`
+  : it.why === "overdue" ? `באיחור של ${spanText(it.n)}` : `בלי תאריך כבר ${spanText(it.n)}`;
+
+/** The summary's notes that are still open on the phone, each with why it is there. */
+function weekItems(list, handled = new Set()) {
+  return (list || []).map((it) => ({ it, r: S.reminders.find((x) => x.id === it.id) }))
+    .filter(({ it, r }) => r && !r.done_at && !handled.has(it.id));
+}
+
+/**
+ * The weekly note on home, under the date: on the day it came and the day after, until
+ * it is put away (✕, this phone only). Three numbers, what was done, and the way in.
+ */
+function weeklyNote(now) {
+  const w = S.weekly;
+  if (!w?.data || weekSeen() === w.sent_at) return null;
+  const age = dayDiff(new Date(w.sent_at), now);
+  if (age > 0 || age < -1) return null;
+  const d = w.data;
+  const put = weekItems(d.postponed).length;
+  const stale = weekItems(d.stale).length;
+  const stat = (n, label, cls) => h("div", { class: `week-stat ${cls}` },
+    h("b", { class: "hand" }, String(n)), h("span", {}, label));
+  const note = h("section", { class: "daily weekly", "aria-label": "סיכום השבוע" },
+    h("div", { class: "daily-head" },
+      h("span", { class: "daily-icon", "aria-hidden": "true" }, icon("calendar")),
+      h("h2", { class: "daily-title hand" }, "סיכום השבוע"),
+      h("button", {
+        class: "week-close", "aria-label": "להסתיר את סיכום השבוע",
+        onclick: () => {
+          try { localStorage.setItem(WEEK_SEEN, w.sent_at); } catch { /* ignore */ }
+          note.classList.add("leaving");
+          setTimeout(render, 260);
+        },
+      }, icon("xmark"))),
+    h("div", { class: "week-stats" },
+      stat(d.done.count, d.done.count === 1 ? "נסגר" : "נסגרו", "done"),
+      stat(put, "נדחו שוב ושוב", "put"),
+      stat(stale, "אולי למחוק", "stale")),
+    d.done.titles?.length
+      ? h("p", { class: "daily-body week-done" }, "השבוע: ", d.done.titles.slice(0, 3).join(", "),
+        d.done.count > 3 ? ` ועוד ${d.done.count - 3}` : "")
+      : null,
+    h("div", { class: "daily-foot" },
+      h("button", { class: "daily-go", onclick: () => openWeek(d) },
+        put + stale ? "לעבור על זה" : "לראות הכל",
+        put + stale ? h("span", { class: "daily-count" }, String(put + stale)) : null, icon("chevron")),
+      h("span", { class: "daily-sign hand", "aria-hidden": "true" }, "נודניק", icon("bell"))));
+  return note;
+}
+
+function openWeek(data) {
+  W = { data, handled: new Set() };
+  renderWeek();
+  openSheet($("#sheet-week"));
+}
+function closeWeek() { closeSheet($("#sheet-week")); W = null; }
+
+/** The summary as it stands right now (Settings, or a link with no kept summary). */
+async function showWeekNow(btn) {
+  if (btn) { btn.disabled = true; btn.replaceChildren(h("span", { class: "spinner" }), "מסכם…"); }
+  try {
+    const res = await api.weekly();
+    openWeek(res.data);
+  } catch (e) { toast(errorText(e)); }
+  if (btn) { btn.disabled = false; btn.replaceChildren("לראות את סיכום השבוע עכשיו"); }
+}
+
+/** Each choice takes the note off this list: kept, done, deleted, moved, or broken into steps. */
+async function weekAct(r, act, rowEl, btn) {
+  if (!W) return;
+  const leave = () => {
+    W?.handled.add(r.id);
+    rowEl?.classList.add("leaving");
+    setTimeout(() => W && renderWeek(), 300);
+  };
+  if (act === "keep") { leave(); toast(`נשאר: ${r.title}`); return; }
+  if (act === "steps") {
+    await breakIntoSteps(r.id, btn);
+    // Broken down, its count starts over; on a failure it stays on the list.
+    if (S.reminders.find((x) => x.id === r.id)?.postponed === 0) leave(); else if (W) renderWeek();
+    return;
+  }
+  leave();
+  if (act === "done") return setDone(r.id, true);
+  if (act === "delete") return removeReminder(r.id, null);
+  try {
+    const res = await net.updateReminder(r.id, { due_at: laterDay(r, 1).toISOString() });
+    upsertReminder(res.reminder);
+    saveCache();
+    render();
+    updateBadge();
+    toast(`${r.title}: מחר`);
+  } catch (e) { toast(errorText(e)); }
+  if (W) renderWeek();
+}
+
+function renderWeek() {
+  const dlg = $("#sheet-week");
+  if (!W) return;
+  const d = W.data;
+  const choice = (label, iconName, run, cls = "") =>
+    h("button", { class: `tri-btn ${cls}`, onclick: run }, icon(iconName), h("span", {}, label));
+  const row = ({ it, r }, kind) => {
+    const el = h("div", { class: "triage-row" });
+    const act = (a) => (e) => weekAct(r, a, el, e?.currentTarget);
+    el.append(
+      h("div", { class: "triage-top" },
+        h("button", { class: "triage-title", onclick: () => { closeWeek(); openDetail(r.id); } },
+          h("span", { class: "hand" }, r.title),
+          h("span", { class: `triage-when ${kind === "stale" ? "" : "late"}` }, weekWhy(it))),
+        kind === "put" && isMine(r)
+          ? h("button", { class: "triage-del", onclick: act("delete"), "aria-label": `למחוק: ${r.title}` }, icon("trash")) : null),
+      h("div", { class: "triage-actions" }, kind === "stale"
+        ? [choice("למחוק", "trash", act("delete"), "danger"), choice("בוצע", "check", act("done"), "done"),
+          choice("להשאיר", "pin", act("keep"))]
+        // Put off again and again: done, smaller steps, or one more day (not another week of it).
+        : [choice("בוצע", "check", act("done"), "done"),
+          S.config?.ai !== false && toDo(r) ? choice("לפרק לצעדים", "sparkles", act("steps")) : null,
+          r.repeat ? null : choice("מחר", "sun", act("tomorrow"))]));
+    return el;
+  };
+  const stale = weekItems(d.stale, W.handled);
+  const put = weekItems(d.postponed, W.handled);
+  const n = d.done.count;
+  const body = h("div", { class: "sheet-body" },
+    h("div", { class: "week-hero" },
+      h("div", { class: "sticky tone-green week-big", style: { "--tilt": "-2deg" } },
+        h("b", { class: "hand" }, String(n)),
+        h("span", {}, n === 1 ? "פתק נסגר השבוע" : "פתקים נסגרו השבוע"),
+        d.done.last_week ? h("small", {}, `בשבוע שעבר: ${d.done.last_week}`) : null),
+      d.done.titles?.length
+        ? h("ul", { class: "week-done-list" }, d.done.titles.map((t) => h("li", {}, icon("check"), h("span", {}, t))))
+        : h("p", { class: "hint" }, "השבוע עוד לא נסגר פתק. יש עוד סופ״ש 🙂")));
+  if (stale.length) {
+    body.append(h("h3", { class: "week-head" }, icon("trash"), "אולי כבר לא צריך"),
+      h("p", { class: "hint week-hint" }, "לא נגעו בהם הרבה זמן, או שנדחו שוב ושוב. מה שלא צריך, מוחקים (אפשר לבטל)."),
+      h("div", { class: "triage-list" }, stale.map((x) => row(x, "stale"))));
+  }
+  if (put.length) {
+    body.append(h("h3", { class: "week-head" }, icon("repeat"), "נדחה שוב ושוב"),
+      h("p", { class: "hint week-hint" }, "אולי צריך זמן אחר, או לפרק לצעדים קטנים."),
+      h("div", { class: "triage-list" }, put.map((x) => row(x, "put"))));
+  }
+  if (!stale.length && !put.length) {
+    body.append(h("div", { class: "empty week-clean" },
+      h("p", { class: "hand week-clean-title" }, "אין מה לנקות"),
+      h("p", {}, "שום דבר לא נגרר מהשבוע. סופ״ש נעים 🌿")));
+  }
+  fillSheet(dlg, "week", h("div", { class: "sheet-head" },
+    h("div", { class: "sheet-grabber" }),
+    h("div", { class: "sheet-bar" },
+      h("button", { class: "circle-btn", "aria-label": "סגירה", onclick: closeWeek }, icon("xmark")),
+      h("h2", { id: "week-title" }, "סיכום השבוע"),
+      h("button", { class: "circle-btn primary", "aria-label": "סיום", onclick: closeWeek }, icon("check")))), body);
 }
 
 // ============================================================ the coming week: seven days pinned at the top of home
@@ -2144,14 +2477,18 @@ function renderSettings() {
         "תזכורת מוקדמת: מה שצריך להתכונן אליו (טיסה, תור, תשלום) מקבל עוד התראה יום או כמה ימים לפני.")),
 
     h("section", { class: "section" },
-      h("h3", { class: "list-header" }, "בוקר וערב"),
+      h("h3", { class: "list-header" }, "בוקר, ערב ושישי"),
       h("div", { class: "list" },
         switchTimeRow("תוכנית בוקר", s.summary.enabled, s.summary.at, settingIcon("sun", "var(--c-yellow)"),
           (on) => changeSettings({ summary: { enabled: on } }), (val) => ({ summary: { at: val } })),
         switchTimeRow("סיכום ערב", s.wrap.enabled, s.wrap.at, settingIcon("moon", "var(--c-purple)"),
-          (on) => changeSettings({ wrap: { enabled: on } }), (val) => ({ wrap: { at: val } }))),
+          (on) => changeSettings({ wrap: { enabled: on } }), (val) => ({ wrap: { at: val } })),
+        switchTimeRow("סיכום שבועי בשישי", s.weekly?.enabled !== false, s.weekly?.at || "10:00", settingIcon("calendar", "var(--c-green)"),
+          (on) => changeSettings({ weekly: { enabled: on } }), (val) => ({ weekly: { at: val } })),
+        h("button", { class: "row action week-now", onclick: (e) => showWeekNow(e.currentTarget) }, "לראות את סיכום השבוע עכשיו")),
       h("p", { class: "list-footer" },
-        "בבוקר: מה שמחכה היום, וזמן למה שעוד בלי מועד. בערב: לסמן מה נעשה ולהעביר את השאר הלאה.")),
+        "בבוקר: מה שמחכה היום, וזמן למה שעוד בלי מועד. בערב: לסמן מה נעשה ולהעביר את השאר הלאה. ",
+        "בשישי: מה נעשה השבוע, מה נדחה שוב ושוב, ומה אולי כבר אפשר למחוק.")),
 
     h("section", { class: "section" },
       h("h3", { class: "list-header" }, "נודניק לשניים"),
@@ -4751,10 +5088,16 @@ function syncHero() {
 function handleDeepLink(href = location.href) {
   const u = new URL(href, location.href);
   // A notification tapped while a note is open in the app: that note keeps its edits.
-  if (D && ["r", "plan", "wrap", "shared"].some((k) => u.searchParams.has(k))) saveDetail({ quiet: true });
+  if (D && ["r", "plan", "wrap", "week", "shared"].some((k) => u.searchParams.has(k))) saveDetail({ quiet: true });
   if (u.searchParams.get("shared")) {
     history.replaceState(null, "", location.pathname);
     navigate(() => { S.tab = "cats"; S.catId = "partner"; });
+    return;
+  }
+  if (u.searchParams.has("week")) {
+    history.replaceState(null, "", location.pathname);
+    if (S.weekly?.data) openWeek(S.weekly.data);
+    else showWeekNow();
     return;
   }
   const mode = u.searchParams.has("plan") ? "plan" : u.searchParams.has("wrap") ? "wrap" : null;
@@ -4769,6 +5112,7 @@ function handleDeepLink(href = location.href) {
   history.replaceState(null, "", location.pathname);
   if (action === "done") setDone(id, true);
   else if (action === "snooze") snooze(id, { snooze_min: 10 }, "בעוד 10 דקות");
+  else if (u.searchParams.has("stuck")) openStuck(id); // put off again and again: "לוותר, לפרק או לקבוע שעה אמיתית?"
   else if (u.searchParams.has("update")) openProgress(id); // a reminder's notification: "מה התקדם?"
   else openDetail(id);
 }
@@ -4788,6 +5132,7 @@ async function refresh() {
     S.invite = st.invite ?? null;
     S.placeEvent = st.place_event ?? null;
     S.daily = Array.isArray(st.daily) ? st.daily : [];
+    S.weekly = st.weekly?.data ? st.weekly : null;
     S.intake = st.intake ?? null;
     S.loaded = true;
     saveCache();
@@ -4911,6 +5256,7 @@ async function boot() {
   makeSheet($("#sheet-compose"), { onRequestClose: closeCompose });
   makeSheet($("#sheet-detail"), { onRequestClose: () => saveDetail() });
   makeSheet($("#sheet-progress"), { onRequestClose: closeProgress });
+  makeSheet($("#sheet-stuck"), { onRequestClose: closeStuck });
   makeSheet($("#sheet-organize"), { onRequestClose: () => { O = null; closeSheet($("#sheet-organize")); } });
   makeSheet($("#sheet-category"));
   makeSheet($("#sheet-join"));
@@ -4976,6 +5322,6 @@ if (isDemo) {
   window.nudnikDemo = {
     S, render, showView, navigate, openDetail, openProgress, openTriage, startOrganize, openCategoryEditor,
     openPartnerSheet, openShareSheet, openKeySheet, openJoinSheet, openUsageSheet, openCompose, openSearch, askNudnik,
-    breakIntoSteps, openIntakeSheet, gmailScript, api,
+    breakIntoSteps, openStuck, openWeek, showWeekNow, openIntakeSheet, gmailScript, api,
   };
 }
